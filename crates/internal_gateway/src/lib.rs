@@ -795,10 +795,6 @@ async fn proxy_handler(
         }
     }
 
-    if gw.circuit_breaker.is_circuit_open(&target_app_id.0) {
-        return Err(StatusCode::SERVICE_UNAVAILABLE);
-    }
-
     let (parts, body) = req.into_parts();
     let path_and_query = parts
         .uri
@@ -822,6 +818,10 @@ async fn proxy_handler(
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
 
+    let admission = gw
+        .circuit_breaker
+        .admit(&target_app_id.0)
+        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
     let result: Result<Response<axum::body::Body>, StatusCode> = match forward_request(
         target_endpoint,
         method.clone(),
@@ -835,12 +835,12 @@ async fn proxy_handler(
         Ok(resp) => {
             gw.rate_limiter
                 .record_success(&caller_identity.app_id, peer_addr.ip());
-            gw.circuit_breaker.record_success(&target_app_id.0);
+            admission.complete(true);
             Ok(resp)
         }
         Err(e) => {
             tracing::warn!(status = %e, "[INTERNAL-GW] upstream error");
-            gw.circuit_breaker.record_failure(&target_app_id.0);
+            admission.complete(false);
             Err(e)
         }
     };

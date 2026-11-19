@@ -303,6 +303,8 @@ fn edge_forwards_verified_identity_without_a_route_transform() {
             trace_id: None,
             request_span: tracing::Span::none(),
             route_config: Some(crate::gateway::config::GatewayRouteConfig::default()),
+            circuit_admission: None,
+            circuit_response_status: None,
             user_identity: authenticated.then(|| crate::gateway::oidc::UserIdentity {
                 sub: "verified-user".into(),
                 email: None,

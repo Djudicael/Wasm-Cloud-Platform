@@ -21,7 +21,7 @@ A circuit breaker prevents cascading failures by stopping requests to an unhealt
 
 - **Closed**: Requests flow normally. Failures are counted.
 - **Open**: All requests are rejected immediately with `503 Service Unavailable`.
-- **Half-Open**: One probe request is allowed through to test recovery.
+- **Half-Open**: The first eligible request after the reset timeout reserves the only probe for that application on the node. The proxy, internal gateway, and scheduler share this reservation. Concurrent requests are rejected while the probe runs. Only the probe can close the circuit. A failed or interrupted probe reopens it and starts another reset interval.
 
 ## When to Use a Circuit Breaker
 

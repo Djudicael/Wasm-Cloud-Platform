@@ -48,6 +48,8 @@ pub struct RequestCtx {
     /// Gateway configuration for the matched route.
     pub route_config: Option<crate::gateway::config::GatewayRouteConfig>,
 
+    pub(crate) circuit_admission: Option<crate::gateway::circuit_breaker::CircuitAdmission>,
+    pub(crate) circuit_response_status: Option<u16>,
     /// Authenticated user identity (set by auth middleware).
     pub user_identity: Option<crate::gateway::oidc::UserIdentity>,
 }
@@ -105,6 +107,8 @@ impl ProxyHttp for WasmProxy {
             request_span: tracing::Span::none(),
             route_config: None,
             user_identity: None,
+            circuit_admission: None,
+            circuit_response_status: None,
         }
     }
 
@@ -153,10 +157,9 @@ impl ProxyHttp for WasmProxy {
     async fn logging(
         &self,
         session: &mut Session,
-        _e: Option<&pingora_core::Error>,
+        error: Option<&pingora_core::Error>,
         ctx: &mut Self::CTX,
     ) {
-        let _ = _e;
-        forwarding::logging(self, session, ctx).await;
+        forwarding::logging(self, session, ctx, error.is_none()).await;
     }
 }

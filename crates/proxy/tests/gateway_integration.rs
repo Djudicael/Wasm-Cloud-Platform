@@ -161,7 +161,8 @@ async fn test_full_gateway_pipeline_cors_preflight() {
 /// Test: circuit breaker opens after failures and recovers.
 #[tokio::test]
 async fn test_full_gateway_pipeline_circuit_breaker() {
-    let cb_manager = proxy::gateway::circuit_breaker::CircuitBreakerManager::new();
+    let cb_manager =
+        std::sync::Arc::new(proxy::gateway::circuit_breaker::CircuitBreakerManager::new());
 
     let app_id = "test-app:v1";
 
@@ -187,14 +188,9 @@ async fn test_full_gateway_pipeline_circuit_breaker() {
     // Use test helper to simulate time passing for reset timeout
     cb_manager.set_last_state_change(app_id, Instant::now() - Duration::from_secs(31));
 
-    // Now it should transition to half-open and allow one request
-    assert!(
-        !cb_manager.is_circuit_open(app_id),
-        "circuit should be half-open after timeout"
-    );
-
-    // If the probe succeeds, circuit closes
-    cb_manager.record_success(app_id);
+    let probe = cb_manager.admit(app_id).expect("recovery probe");
+    assert!(cb_manager.admit(app_id).is_none());
+    probe.complete(true);
     assert!(
         !cb_manager.is_circuit_open(app_id),
         "circuit should be closed after probe success"
@@ -206,15 +202,11 @@ async fn test_full_gateway_pipeline_circuit_breaker() {
     }
     assert!(cb_manager.is_circuit_open(app_id));
 
-    // Half-open again
     cb_manager.set_last_state_change(app_id, Instant::now() - Duration::from_secs(31));
-    assert!(
-        !cb_manager.is_circuit_open(app_id),
-        "circuit should be half-open"
-    );
-
-    // Probe fails → back to open
-    cb_manager.record_failure(app_id);
+    cb_manager
+        .admit(app_id)
+        .expect("recovery probe")
+        .complete(false);
     assert!(
         cb_manager.is_circuit_open(app_id),
         "circuit should re-open after probe failure"

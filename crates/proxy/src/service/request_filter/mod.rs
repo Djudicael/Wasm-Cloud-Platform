@@ -92,10 +92,10 @@ pub(super) async fn request_filter(
     if apply_rate_limits(proxy, session, ctx, endpoint_rule.as_ref()).await? {
         return Ok(true);
     }
-    if enforce_circuit_breaker(proxy, session, ctx).await? {
+    if enforce_backpressure(proxy, session).await? {
         return Ok(true);
     }
-    if enforce_backpressure(proxy, session).await? {
+    if enforce_circuit_breaker(proxy, session, ctx).await? {
         return Ok(true);
     }
 

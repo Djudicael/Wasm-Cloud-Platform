@@ -343,10 +343,6 @@ impl Scheduler {
             self.record(app, &schedule.id, "rate_limited", 1, scheduled_at_ms);
             return;
         }
-        if self.circuit_breaker.is_circuit_open(&app.0) {
-            self.record(app, &schedule.id, "circuit_open", 1, scheduled_at_ms);
-            return;
-        }
         // Admission/cold start is allowed to finish so all spawned resources
         // are owned by Supervisor. The declared timeout bounds guest execution.
         if let Err(error) = self.supervisor.schedule_is_current(app, &schedule).await {
@@ -354,6 +350,10 @@ impl Scheduler {
             self.record(app, &schedule.id, "cancelled", 1, scheduled_at_ms);
             return;
         }
+        let Some(admission) = self.circuit_breaker.admit(&app.0) else {
+            self.record(app, &schedule.id, "circuit_open", 1, scheduled_at_ms);
+            return;
+        };
         let addr = match self.supervisor.ensure_instance(app).await {
             Ok(addr) => addr,
             Err(error) => {
@@ -379,7 +379,6 @@ impl Scheduler {
         let outcome = match result {
             Ok(Ok(status)) if (200..300).contains(&status) => {
                 self.rate_limiter.record_success(&app.0, source_ip);
-                self.circuit_breaker.record_success(&app.0);
                 "success"
             }
             Ok(Err(error)) => {
@@ -393,9 +392,7 @@ impl Scheduler {
             Ok(Ok(_)) => "failure",
             Err(_) => "timeout",
         };
-        if outcome != "success" {
-            self.circuit_breaker.record_failure(&app.0);
-        }
+        admission.complete(outcome == "success");
         self.record(app, &schedule.id, outcome, 1, scheduled_at_ms);
     }
 }

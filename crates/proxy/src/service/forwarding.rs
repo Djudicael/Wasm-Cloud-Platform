@@ -134,7 +134,7 @@ pub(super) fn upstream_request_filter(
 }
 
 pub(super) async fn upstream_response_filter(
-    proxy: &WasmProxy,
+    _proxy: &WasmProxy,
     session: &mut Session,
     upstream_response: &mut ResponseHeader,
     ctx: &mut RequestCtx,
@@ -151,18 +151,23 @@ pub(super) async fn upstream_response_filter(
         }
     }
 
-    if let Some(ref app_id) = ctx.app_id {
-        let status = upstream_response.status.as_u16();
-        proxy
-            .gateway
-            .circuit_breaker
-            .record_response(&app_id.0, status);
-    }
+    ctx.circuit_response_status = Some(upstream_response.status.as_u16());
 
     Ok(())
 }
 
-pub(super) async fn logging(proxy: &WasmProxy, session: &mut Session, ctx: &mut RequestCtx) {
+pub(super) async fn logging(
+    proxy: &WasmProxy,
+    session: &mut Session,
+    ctx: &mut RequestCtx,
+    succeeded: bool,
+) {
+    let admission = ctx.circuit_admission.take();
+    if let (Some(admission), Some(status), true) =
+        (admission, ctx.circuit_response_status.take(), succeeded)
+    {
+        admission.response(status);
+    }
     let latency_ms = ctx.start.elapsed().as_millis();
     let status = session
         .response_written()

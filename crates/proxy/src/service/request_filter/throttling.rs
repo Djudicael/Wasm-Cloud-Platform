@@ -81,10 +81,11 @@ pub(super) async fn apply_rate_limits(
 pub(super) async fn enforce_circuit_breaker(
     proxy: &WasmProxy,
     session: &mut Session,
-    ctx: &RequestCtx,
+    ctx: &mut RequestCtx,
 ) -> PingoraResult<bool> {
     if let Some(ref app_id) = ctx.app_id {
-        if proxy.gateway.is_circuit_open(app_id) {
+        ctx.circuit_admission = proxy.gateway.circuit_breaker.admit(&app_id.0);
+        if ctx.circuit_admission.is_none() {
             proxy.gateway.metrics.circuit_breaker_rejected_total.inc();
             crate::gateway::errors::send_gateway_error(
                 session,
