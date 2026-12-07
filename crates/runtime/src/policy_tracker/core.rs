@@ -122,7 +122,7 @@ impl PolicyEnforcer {
         {
             return;
         }
-        let _ = self.counters.outbound_connections_active.fetch_update(
+        let _ = self.counters.outbound_connections_active.try_update(
             Ordering::AcqRel,
             Ordering::Acquire,
             |current| Some(current.saturating_sub(owned)),

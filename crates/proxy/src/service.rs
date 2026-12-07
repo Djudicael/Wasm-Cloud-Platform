@@ -16,6 +16,7 @@ use super::{
     upstream::UpstreamRegistry,
 };
 use async_trait::async_trait;
+use axum::body::Bytes;
 use common::types::AppId;
 #[cfg(test)]
 use helpers::canonical_host;
@@ -26,7 +27,8 @@ use pingora_proxy::{ProxyHttp, Session};
 use std::sync::Arc;
 
 /// Default maximum request body size in bytes (10 MB).
-/// Requests with `Content-Length` exceeding this limit are rejected with 413.
+/// Requests exceeding this limit via `Content-Length` or streaming body chunks
+/// are rejected with 413.
 pub const DEFAULT_MAX_BODY_SIZE_BYTES: usize = 10 * 1024 * 1024;
 const REMOTE_STEER_FUEL_THRESHOLD_PERCENT: f32 = 80.0;
 
@@ -39,6 +41,10 @@ pub struct RequestCtx {
     pub strip_prefix: bool,
     /// The path prefix that was matched by the router.
     pub matched_prefix: Option<String>,
+    /// RFC 3986 normalized request path used for routing, ACLs, and forwarding.
+    pub normalized_path: Option<String>,
+    /// Cumulative request body bytes observed across streaming chunks.
+    pub body_bytes_received: usize,
     /// Trace ID extracted from the incoming `traceparent` header, or generated.
     pub trace_id: Option<String>,
     /// Server span covering the complete Pingora request lifecycle.
@@ -77,8 +83,8 @@ pub struct WasmProxy {
             + Sync,
     >,
 
-    /// Maximum request body size in bytes. Requests with `Content-Length`
-    /// exceeding this limit are rejected immediately with 413.
+    /// Maximum request body size in bytes. Requests exceeding this limit via
+    /// `Content-Length` or streaming body chunks are rejected with 413.
     /// Default: 10 MB (10 * 1024 * 1024 = 10_485_760).
     pub max_body_size_bytes: usize,
 }
@@ -103,6 +109,8 @@ impl ProxyHttp for WasmProxy {
             start: std::time::Instant::now(),
             strip_prefix: false,
             matched_prefix: None,
+            normalized_path: None,
+            body_bytes_received: 0,
             trace_id: None,
             request_span: tracing::Span::none(),
             route_config: None,
@@ -119,6 +127,30 @@ impl ProxyHttp for WasmProxy {
         ctx: &mut Self::CTX,
     ) -> PingoraResult<bool> {
         request_filter::request_filter(self, session, ctx).await
+    }
+
+    /// Enforce maximum request body size on chunked / HTTP/2 streaming bodies.
+    async fn request_body_filter(
+        &self,
+        _session: &mut Session,
+        body: &mut Option<Bytes>,
+        _end_of_stream: bool,
+        ctx: &mut Self::CTX,
+    ) -> PingoraResult<()> {
+        if let Some(chunk) = body.as_ref() {
+            ctx.body_bytes_received = ctx.body_bytes_received.saturating_add(chunk.len());
+            if ctx.body_bytes_received > self.max_body_size_bytes {
+                tracing::warn!(
+                    received = ctx.body_bytes_received,
+                    max = self.max_body_size_bytes,
+                    "streaming request body exceeded maximum size, rejecting with 413"
+                );
+                return Err(pingora_core::Error::new(
+                    pingora_core::ErrorType::HTTPStatus(413),
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// Step 2: Select the upstream (with cold-start if needed).

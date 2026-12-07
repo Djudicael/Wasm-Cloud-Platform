@@ -2,7 +2,7 @@ use crate::{tables, Store};
 use common::auth::AuthConfig;
 use common::error::PlatformError;
 use common::types::{ApiKeyRecord, ClusterNodeRecord, GatewayRouteConfig};
-use redb::ReadableDatabase;
+use redb::{ReadableDatabase, ReadableTable};
 
 impl Store {
     pub fn save_meta(&self, key: &str, value: &str) -> Result<(), redb::Error> {
@@ -18,7 +18,8 @@ impl Store {
     pub fn load_meta(&self, key: &str) -> Result<Option<String>, redb::Error> {
         let tx = self.db.begin_read()?;
         let table = tx.open_table(tables::SCHEMA_META)?;
-        Ok(table.get(key)?.map(|v| v.value().to_string()))
+        let res = table.get(key)?.map(|v| v.value().to_string());
+        Ok(res)
     }
 
     pub fn delete_meta(&self, key: &str) -> Result<(), redb::Error> {
@@ -61,12 +62,13 @@ impl Store {
         let table = tx
             .open_table(tables::SCHEMA_META)
             .map_err(|e| PlatformError::storage_with_msg("failed to open SCHEMA_META table", e))?;
-        match table
+        let raw = table
             .get(Self::AUTH_CONFIG_KEY)
             .map_err(|e| PlatformError::storage_with_msg("failed to read auth config", e))?
-        {
+            .map(|v| v.value().to_string());
+        match raw {
             Some(v) => {
-                let config: AuthConfig = serde_json::from_str(v.value()).map_err(|e| {
+                let config: AuthConfig = serde_json::from_str(&v).map_err(|e| {
                     PlatformError::storage_with_msg(
                         "failed to deserialize persisted auth config - falling back to TOML file",
                         e,
@@ -128,12 +130,13 @@ impl Store {
         let table = tx.open_table(tables::CLUSTER_NODES).map_err(|e| {
             PlatformError::storage_with_msg("failed to open CLUSTER_NODES table", e)
         })?;
-        match table
+        let raw = table
             .get(node_id)
             .map_err(|e| PlatformError::storage_with_msg("failed to read cluster node", e))?
-        {
+            .map(|value| value.value().to_string());
+        match raw {
             Some(value) => {
-                let node = serde_json::from_str(value.value()).map_err(|e| {
+                let node = serde_json::from_str(&value).map_err(|e| {
                     PlatformError::storage_with_msg("failed to deserialize cluster node", e)
                 })?;
                 Ok(Some(node))
@@ -143,7 +146,6 @@ impl Store {
     }
 
     pub fn list_cluster_nodes(&self) -> Result<Vec<ClusterNodeRecord>, PlatformError> {
-        use redb::ReadableTable;
         let tx = self
             .db
             .begin_read()
@@ -207,12 +209,13 @@ impl Store {
         let table = tx.open_table(tables::GATEWAY_CONFIGS).map_err(|e| {
             PlatformError::storage_with_msg("failed to open GATEWAY_CONFIGS table", e)
         })?;
-        match table
+        let raw = table
             .get(app_id)
             .map_err(|e| PlatformError::storage_with_msg("failed to read gateway config", e))?
-        {
+            .map(|v| v.value().to_string());
+        match raw {
             Some(v) => {
-                let config: GatewayRouteConfig = serde_json::from_str(v.value()).map_err(|e| {
+                let config: GatewayRouteConfig = serde_json::from_str(&v).map_err(|e| {
                     PlatformError::storage_with_msg("failed to deserialize gateway config", e)
                 })?;
                 Ok(Some(config))
@@ -241,7 +244,6 @@ impl Store {
     }
 
     pub fn list_gateway_configs(&self) -> Result<Vec<(String, GatewayRouteConfig)>, PlatformError> {
-        use redb::ReadableTable;
         let tx = self
             .db
             .begin_read()
@@ -294,12 +296,13 @@ impl Store {
         let table = tx
             .open_table(tables::API_KEYS)
             .map_err(|e| PlatformError::storage_with_msg("failed to open API_KEYS table", e))?;
-        match table
+        let raw = table
             .get(app_id)
             .map_err(|e| PlatformError::storage_with_msg("failed to read api keys", e))?
-        {
+            .map(|v| v.value().to_string());
+        match raw {
             Some(v) => {
-                let keys: Vec<ApiKeyRecord> = serde_json::from_str(v.value()).map_err(|e| {
+                let keys: Vec<ApiKeyRecord> = serde_json::from_str(&v).map_err(|e| {
                     PlatformError::storage_with_msg("failed to deserialize api keys", e)
                 })?;
                 Ok(keys)

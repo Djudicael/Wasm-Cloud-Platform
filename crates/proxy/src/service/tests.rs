@@ -300,6 +300,8 @@ fn edge_forwards_verified_identity_without_a_route_transform() {
             start: std::time::Instant::now(),
             strip_prefix: false,
             matched_prefix: None,
+            normalized_path: None,
+            body_bytes_received: 0,
             trace_id: None,
             request_span: tracing::Span::none(),
             route_config: Some(crate::gateway::config::GatewayRouteConfig::default()),

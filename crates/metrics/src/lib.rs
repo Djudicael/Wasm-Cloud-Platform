@@ -58,7 +58,7 @@ impl WasmLogRecord {
             app_id: app_id.to_string(),
             instance_id: instance_id.to_string(),
             stream: stream.to_string(),
-            node_timestamp: chrono::Utc::now().to_rfc3339(),
+            node_timestamp: jiff::Timestamp::now().to_string(),
             message,
             structured,
             trace_id,

@@ -304,9 +304,7 @@ impl TestReport {
             steps: Vec::new(),
             total_duration_secs: 0.0,
             ttr_ms: None,
-            started_at: Some(
-                chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
-            ),
+            started_at: Some(format!("{:.3}", jiff::Timestamp::now())),
             completed_at: None,
             run_id: Some(uuid::Uuid::new_v4().to_string()),
         }
@@ -364,8 +362,7 @@ impl TestReport {
     /// called explicitly.
     pub fn finalize(&mut self) {
         if self.completed_at.is_none() {
-            self.completed_at =
-                Some(chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
+            self.completed_at = Some(format!("{:.3}", jiff::Timestamp::now()));
         }
         if self.total_duration_secs == 0.0 {
             self.total_duration_secs = self

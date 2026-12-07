@@ -10,22 +10,21 @@ required-features = ["ebpf"]
 
 [features]
 default = []
-ebpf = ["dep:aya", "dep:aya-log"]
+ebpf = ["dep:aya", "dep:aya-log", "dep:anyhow"]
 
 [dependencies]
-aya = { version = "0.14.0", optional = true }
-aya-log = { version = "0.3.0", optional = true }
+aya = { workspace = true, optional = true }
+aya-log = { workspace = true, optional = true }
 common = { version = "0.1.0", path = "../common" }
-metrics = { version = "0.1.0", path = "../metrics" }
-prometheus = { version = "0.14.0", features = ["process"] }
-tokio = { version = "1.53.1", features = ["full"] }
-tracing = "0.1"
-serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
-anyhow = "1.0"
+prometheus = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+anyhow = { workspace = true, optional = true }
 thiserror = { workspace = true }
 libc = "0.2.189"
 
 [dev-dependencies]
-tokio = { version = "1.53.1", features = ["full", "test-util"] }
+tokio = { workspace = true, features = ["full", "test-util"] }
 tracing-subscriber.workspace = true

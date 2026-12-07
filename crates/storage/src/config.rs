@@ -22,12 +22,16 @@ impl Store {
                 .insert(config.id.0.as_str(), json.as_str())
                 .map_err(PlatformError::storage_source)?;
         }
-        let artifact = tx
-            .open_table(crate::tables::ARTIFACT_HASHES)
-            .map_err(PlatformError::storage_source)?
-            .get(config.id.0.as_str())
-            .map_err(PlatformError::storage_source)?
-            .map(|v| v.value().to_owned());
+        let artifact = {
+            let hash_table = tx
+                .open_table(crate::tables::ARTIFACT_HASHES)
+                .map_err(PlatformError::storage_source)?;
+            let found = hash_table
+                .get(config.id.0.as_str())
+                .map_err(PlatformError::storage_source)?
+                .map(|v| v.value().to_owned());
+            found
+        };
         if let Some(artifact) = artifact {
             crate::deployment_history::record(&tx, config, &artifact)?;
         }
@@ -42,13 +46,13 @@ impl Store {
         let table = tx
             .open_table(CONFIGS)
             .map_err(PlatformError::storage_source)?;
-        match table
+        let raw = table
             .get(id.0.as_str())
             .map_err(PlatformError::storage_source)?
-        {
+            .map(|v| v.value().to_string());
+        match raw {
             Some(v) => {
-                let config =
-                    serde_json::from_str(v.value()).map_err(PlatformError::storage_source)?;
+                let config = serde_json::from_str(&v).map_err(PlatformError::storage_source)?;
                 Ok(Some(config))
             }
             None => Ok(None),

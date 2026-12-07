@@ -39,6 +39,7 @@ fn start_epoch_thread(engine: &Engine) {
 #[derive(Clone)]
 pub struct WasmRuntime {
     pub engine: Arc<Engine>,
+    artifact_hmac_key: Option<[u8; 32]>,
 }
 
 impl WasmRuntime {
@@ -56,21 +57,39 @@ impl WasmRuntime {
         start_epoch_thread(&engine);
         Ok(WasmRuntime {
             engine: Arc::new(engine),
+            artifact_hmac_key: None,
         })
     }
 
-    /// Compile raw `.wasm` bytes to a serializable artifact.
-    /// Run this in `tokio::task::spawn_blocking` — it is CPU-intensive.
-    pub fn compile(&self, wasm_bytes: &[u8]) -> Result<Vec<u8>, PlatformError> {
-        compiler::compile(&self.engine, wasm_bytes)
+    /// Bind compiled artifact HMAC-SHA256 authentication to an explicit 32-byte key.
+    pub fn with_artifact_hmac_key(mut self, key: [u8; 32]) -> Self {
+        self.artifact_hmac_key = Some(key);
+        self
     }
 
-    /// Prepare a stored artifact for execution (near-instant).
+    /// Compile raw `.wasm` bytes to a serializable authenticated artifact.
+    /// Run this in `tokio::task::spawn_blocking` — it is CPU-intensive.
+    pub fn compile(&self, wasm_bytes: &[u8]) -> Result<Vec<u8>, PlatformError> {
+        match self.artifact_hmac_key.as_ref() {
+            Some(key) => compiler::compile_authenticated(&self.engine, wasm_bytes, key),
+            None => compiler::compile(&self.engine, wasm_bytes),
+        }
+    }
+
+    /// Prepare a stored artifact for execution (near-instant) after HMAC verification.
     pub fn prepare(
         &self,
         artifact_bytes: &[u8],
         config: AppConfig,
     ) -> Result<PreparedModule, PlatformError> {
-        PreparedModule::from_artifact(self.engine.clone(), artifact_bytes, config)
+        match self.artifact_hmac_key.as_ref() {
+            Some(key) => PreparedModule::from_authenticated_artifact(
+                self.engine.clone(),
+                artifact_bytes,
+                key,
+                config,
+            ),
+            None => PreparedModule::from_artifact(self.engine.clone(), artifact_bytes, config),
+        }
     }
 }

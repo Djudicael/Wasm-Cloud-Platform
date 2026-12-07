@@ -1,6 +1,7 @@
 // crates/runtime/src/executor.rs
 use crate::limits::{
-    configure_request_store, configure_service_store, read_fuel_remaining, IoStats, MemoryLimiter,
+    configure_async_request_store, configure_service_store, read_fuel_remaining, IoStats,
+    MemoryLimiter,
 };
 use crate::policy_tracker::{PolicyCounters, PolicyEnforcer};
 mod http_policy;
@@ -408,14 +409,34 @@ impl std::fmt::Debug for PreparedModule {
 }
 
 impl PreparedModule {
+    /// Build from an HMAC-authenticated artifact + app config using an explicit key.
+    pub fn from_authenticated_artifact(
+        engine: Arc<Engine>,
+        artifact_bytes: &[u8],
+        hmac_key: &[u8; 32],
+        config: AppConfig,
+    ) -> Result<Self, PlatformError> {
+        let module = unsafe {
+            crate::compiler::deserialize_authenticated(&engine, artifact_bytes, hmac_key)
+        }?;
+        Self::from_component(engine, module, config)
+    }
+
     /// Build from a deserialized artifact + app config.
     pub fn from_artifact(
         engine: Arc<Engine>,
         artifact_bytes: &[u8],
         config: AppConfig,
     ) -> Result<Self, PlatformError> {
-        // SAFETY: artifact was produced by our own compiler::compile()
         let module = unsafe { crate::compiler::deserialize(&engine, artifact_bytes) }?;
+        Self::from_component(engine, module, config)
+    }
+
+    fn from_component(
+        engine: Arc<Engine>,
+        module: Component,
+        config: AppConfig,
+    ) -> Result<Self, PlatformError> {
         common::triggers::validate(&config.triggers).map_err(PlatformError::ConfigValidation)?;
         let execution_model = detect_component_execution_model(&engine, &module, &config)?;
         if !config.triggers.is_empty()
@@ -723,7 +744,7 @@ impl PreparedModule {
                                                         .map_err(|e| std::io::Error::other(e.to_string()))?;
                                                         let mut store = Store::new(&engine, state);
                                                         store.limiter(|s| &mut s.limiter);
-                                                        configure_request_store(&mut store, config.fuel_quota, config.request_timeout_ms)
+                                                        configure_async_request_store(&mut store, config.fuel_quota, config.request_timeout_ms)
                                                             .map_err(|e| std::io::Error::other(e.to_string()))?;
                                                     let mut store = observations::ObservedStore::new(store, Some(report.capture()), config.fuel_quota.0);
 
@@ -819,7 +840,11 @@ impl PreparedModule {
                                         });
 
                                         let io = TokioIo::new(client);
-                                        let result = http2::Builder::new(TokioExecutor::new())
+                                        let mut h2_builder = http2::Builder::new(TokioExecutor::new());
+                                        h2_builder
+                                            .max_concurrent_streams(256)
+                                            .max_header_list_size(64 * 1024);
+                                        let result = h2_builder
                                             .serve_connection(io, service)
                                             .await;
 

@@ -349,7 +349,7 @@ impl StreamConsumer<StoreState> for Send {
             }
             _ => {}
         }
-        let bytes = src.remaining();
+        let bytes = src.remaining()?;
         if bytes.is_empty() {
             return Poll::Ready(Ok(StreamResult::Completed));
         }
@@ -401,7 +401,7 @@ impl StreamProducer<StoreState> for Receive {
             close(&mut self.result, Err(ErrorCode::Timeout));
             return Poll::Ready(Ok(StreamResult::Dropped));
         }
-        if dst.remaining(&mut store) == Some(0) {
+        if dst.remaining(&mut store)? == Some(0) {
             return self
                 .stream
                 .io
@@ -418,7 +418,8 @@ impl StreamProducer<StoreState> for Receive {
             _ => {}
         }
         let mut dst = dst.as_direct(store, 64 * 1024);
-        match self.stream.io.try_read(dst.remaining()) {
+        let buf = dst.remaining()?;
+        match self.stream.io.try_read(buf) {
             Ok(0) => {
                 close(&mut self.result, Ok(()));
                 Poll::Ready(Ok(StreamResult::Dropped))

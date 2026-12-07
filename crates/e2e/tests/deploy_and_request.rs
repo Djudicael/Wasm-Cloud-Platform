@@ -1305,6 +1305,9 @@ async fn test_deploy_via_oci_artifact_ref_rejected_by_signature_policy() {
     .await
     .expect("Failed to start node");
 
+    let signing_key = SigningKey::from_bytes(&[17u8; 32]);
+    let trusted_public_key_b64 = STANDARD.encode(signing_key.verifying_key().to_bytes());
+
     let deploy_port = reserve_test_port().expect("Failed to reserve deploy ingress port");
     let deploy_artifact_port = reserve_test_port().expect("Failed to reserve deploy artifact port");
     let deploy_ingress = DeployIngressProcess::start_with_env(
@@ -1314,6 +1317,10 @@ async fn test_deploy_via_oci_artifact_ref_rejected_by_signature_policy() {
         deploy_artifact_port,
         &[
             ("WASM_DEPLOY_INGRESS_REQUIRE_SIGNATURE", "true"),
+            (
+                "WASM_DEPLOY_INGRESS_TRUSTED_PUBLIC_KEYS",
+                trusted_public_key_b64.as_str(),
+            ),
             (
                 "WASM_DEPLOY_INGRESS_ALLOWED_REPOSITORIES",
                 "example-org/other-app",
@@ -1334,8 +1341,6 @@ async fn test_deploy_via_oci_artifact_ref_rejected_by_signature_policy() {
 
     let node_api = format!("http://127.0.0.1:{}", node.admin_port);
     let deploy_api = format!("http://127.0.0.1:{}", deploy_ingress.deploy_port);
-
-    let signing_key = SigningKey::from_bytes(&[17u8; 32]);
     let signed_claims = serde_json::to_vec(&serde_json::json!({
         "sha256": wasm_hash,
         "issuer": "https://token.actions.githubusercontent.com",

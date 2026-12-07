@@ -4,10 +4,11 @@
 //! which are enforced at the WASI host layer.
 
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::path::{Component, Path};
 mod network_profiles;
 pub use network_profiles::{
-    canonical_http_host, is_mesh_address, is_mesh_http_host, NetworkAdmissionConfig, NetworkProfile,
+    canonical_http_host, is_mesh_address, is_mesh_http_host, is_reserved_or_metadata_ip,
+    NetworkAdmissionConfig, NetworkProfile,
 };
 
 /// Network policy for a single Wasm app instance.
@@ -282,18 +283,111 @@ impl PolicyConfig {
     }
 }
 
-fn validate_filesystem_policy(filesystem: &FilesystemPolicy) -> Result<(), String> {
-    for path in &filesystem.allowed_paths {
-        let trimmed = path.trim();
-        if trimmed.is_empty() {
-            return Err("allowed_paths cannot contain empty entries".to_string());
-        }
-        if !Path::new(trimmed).is_absolute() {
+const SENSITIVE_HOST_ROOTS: &[&str] = &[
+    "/proc", "/sys", "/etc", "/dev", "/boot", "/root", "/run", "/var/run",
+];
+
+fn is_sensitive_host_path(path: &Path) -> bool {
+    if path == Path::new("/") {
+        return true;
+    }
+    SENSITIVE_HOST_ROOTS.iter().any(|root| {
+        let root_path = Path::new(root);
+        path == root_path || path.starts_with(root_path)
+    })
+}
+
+/// Validate a single host directory intended for WASI preopen.
+///
+/// Rejects empty paths, relative paths, `..` traversal components, null bytes,
+/// sensitive system roots (`/`, `/proc`, `/sys`, `/etc`, `/dev`, `/boot`, `/root`,
+/// `/run`, `/var/run`), and symlinks (when the path exists on disk).
+pub fn validate_preopen_path(raw_path: &str) -> Result<(), String> {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() {
+        return Err("allowed_paths cannot contain empty entries".to_string());
+    }
+    if trimmed.contains('\0') {
+        return Err("allowed_paths cannot contain NUL bytes".to_string());
+    }
+    let path = Path::new(trimmed);
+    if !path.is_absolute() {
+        return Err(format!(
+            "allowed_paths must use absolute host paths: {:?}",
+            raw_path
+        ));
+    }
+    for component in path.components() {
+        if matches!(component, Component::ParentDir) {
             return Err(format!(
-                "allowed_paths must use absolute host paths: {:?}",
-                path
+                "allowed_paths must not contain '..' traversal components: {:?}",
+                raw_path
             ));
         }
+    }
+    if is_sensitive_host_path(path) {
+        return Err(format!(
+            "allowed_paths prohibits sensitive host root path: {:?}",
+            raw_path
+        ));
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "allowed_paths must not target a symlink: {:?}",
+                raw_path
+            ));
+        }
+        if let Ok(canonical) = std::fs::canonicalize(path) {
+            if is_sensitive_host_path(&canonical) {
+                return Err(format!(
+                    "allowed_paths canonicalizes to a sensitive host root: {:?}",
+                    raw_path
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Validate a host directory intended for WASI preopen and, when the node
+/// defines `allowed_roots`, require that both the requested path and its
+/// canonicalized target (if present on disk) reside under one of those roots.
+pub fn validate_preopen_path_under_roots(
+    raw_path: &str,
+    allowed_roots: &[String],
+) -> Result<(), String> {
+    validate_preopen_path(raw_path)?;
+    if allowed_roots.is_empty() {
+        return Ok(());
+    }
+    let path = Path::new(raw_path.trim());
+    let under_any = |candidate: &Path| {
+        allowed_roots.iter().any(|root| {
+            let root_path = Path::new(root.trim());
+            candidate == root_path || candidate.starts_with(root_path)
+        })
+    };
+    if !under_any(path) {
+        return Err(format!(
+            "allowed_paths entry {:?} is outside node allowed_preopen_roots",
+            raw_path
+        ));
+    }
+    if let Ok(canonical) = std::fs::canonicalize(path) {
+        if !under_any(&canonical) {
+            return Err(format!(
+                "allowed_paths entry {:?} canonicalizes outside node allowed_preopen_roots",
+                raw_path
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_filesystem_policy(filesystem: &FilesystemPolicy) -> Result<(), String> {
+    for path in &filesystem.allowed_paths {
+        validate_preopen_path(path)?;
     }
 
     let has_writable_preopen = !filesystem.allowed_paths.is_empty()
@@ -330,7 +424,7 @@ pub enum PolicyProfile {
     StaticSite,
     /// Database proxy: inbound allowed, outbound TCP to database CIDRs only.
     DatabaseProxy,
-    /// Unrestricted: everything allowed (for trusted internal apps).
+    /// Unrestricted: broad network allowed for trusted internal apps; filesystem preopens remain explicit.
     Unrestricted,
 }
 
@@ -454,7 +548,8 @@ impl PolicyProfile {
                     max_fs_read_bytes: Some(0),
                     allow_file_create: Some(true),
                     allow_file_delete: Some(true),
-                    allowed_paths: Some(vec!["/".to_string()]),
+                    // Never preopen host root "/" by default; operators must supply explicit paths.
+                    allowed_paths: Some(Vec::new()),
                 }),
             },
         }
@@ -726,6 +821,27 @@ mod tests {
     }
 
     #[test]
+    fn test_resolve_rejects_sensitive_and_traversal_paths() {
+        for forbidden in ["/", "/etc", "/etc/passwd", "/proc", "/sys", "/tmp/../etc"] {
+            let config = PolicyConfig {
+                network: None,
+                filesystem: Some(FilesystemPolicyConfig {
+                    max_open_fds: None,
+                    max_fs_write_bytes: Some(0),
+                    max_fs_read_bytes: Some(0),
+                    allow_file_create: Some(false),
+                    allow_file_delete: Some(false),
+                    allowed_paths: Some(vec![forbidden.to_string()]),
+                }),
+            };
+            assert!(
+                config.resolve(8080).is_err(),
+                "{forbidden} should be rejected"
+            );
+        }
+    }
+
+    #[test]
     fn test_resolve_accepts_explicit_writable_absolute_path() {
         let config = PolicyConfig {
             network: None,
@@ -798,6 +914,6 @@ mod tests {
         assert_eq!(filesystem.max_fs_read_bytes, Some(0));
         assert_eq!(filesystem.allow_file_create, Some(true));
         assert_eq!(filesystem.allow_file_delete, Some(true));
-        assert_eq!(filesystem.allowed_paths, Some(vec!["/".to_string()]));
+        assert_eq!(filesystem.allowed_paths, Some(Vec::new()));
     }
 }

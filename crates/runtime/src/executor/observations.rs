@@ -103,7 +103,7 @@ pub(super) fn accounting(
     counters: Arc<PolicyCounters>,
 ) -> HttpExecutionObserver {
     Arc::new(move |sample| {
-        let _ = counters.http_fuel_consumed.fetch_update(
+        let _ = counters.http_fuel_consumed.try_update(
             std::sync::atomic::Ordering::Relaxed,
             std::sync::atomic::Ordering::Relaxed,
             |total| Some(total.saturating_add(sample.fuel_consumed)),

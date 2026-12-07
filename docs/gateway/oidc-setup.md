@@ -87,7 +87,7 @@ Or set via environment variables:
 
 ## Step 7: Verify JWKS Endpoint
 
-The platform fetches signing keys from Keycloak's JWKS endpoint:
+The platform fetches signing keys from the OIDC issuer's JWKS endpoint using a bounded, no-redirect HTTPS client (non-loopback `http://` URLs are rejected). Unknown-`kid` JWKS refreshes are single-flight and rate-limited, `nbf` claims and non-empty `sub` claims are enforced, and incoming request paths are normalized (RFC 3986) before route, endpoint-rule, and scope matching:
 
 ```bash
 curl https://keycloak.example.com/realms/my-realm/protocol/openid-connect/certs

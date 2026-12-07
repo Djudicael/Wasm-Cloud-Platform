@@ -3,6 +3,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::RwLock;
 
+use crate::gateway::path::{normalize_request_path, path_matches_prefix};
+
 /// Result of resolving a route against a host + path.
 #[derive(Debug, Clone)]
 pub struct ResolvedRoute {
@@ -28,7 +30,7 @@ struct RouteEntry {
 /// 1. Exact host match
 /// 2. Strip "www." prefix and retry
 /// 3. Among all entries for the matched host, find the longest `path_prefix`
-///    that is a prefix of the request path
+///    that matches the normalized request path on a segment boundary
 ///
 /// Example:
 ///   Route 1: host="api.myapp.com", path_prefix="/v1" → app-v1
@@ -97,10 +99,11 @@ impl HostRouter {
 
     /// Resolve a request to its target app by host and path.
     ///
-    /// Uses longest-prefix-match on the path among all routes for the matched
-    /// host.  Falls back to stripping `"www."` from the host if no exact match
-    /// is found.
+    /// Normalizes the path per RFC 3986 and uses longest-prefix-match on strict
+    /// path-segment boundaries among all routes for the matched host. Falls back
+    /// to stripping `"www."` from the host if no exact match is found.
     pub async fn resolve(&self, host: &str, path: &str) -> Option<ResolvedRoute> {
+        let normalized_path = normalize_request_path(path).ok()?;
         let routes = self.routes.read().await;
 
         // Try exact host match, then www-stripped
@@ -111,7 +114,7 @@ impl HostRouter {
                 // Entries are sorted longest-prefix-first, so the first match
                 // is the most specific one.
                 for entry in entries {
-                    if path.starts_with(&entry.path_prefix) {
+                    if path_matches_prefix(&normalized_path, &entry.path_prefix) {
                         return Some(ResolvedRoute {
                             app_id: entry.app_id.clone(),
                             strip_prefix: entry.strip_prefix,
@@ -232,6 +235,10 @@ mod tests {
         // /other → default
         let r = router.resolve("api.myapp.com", "/other").await.unwrap();
         assert_eq!(r.app_id.0, "api-default:v1");
+
+        // /v10 must not match /v1 (segment boundary enforcement)
+        let r = router.resolve("api.myapp.com", "/v10/users").await.unwrap();
+        assert_eq!(r.app_id.0, "api-default:v1");
     }
 
     #[tokio::test]
@@ -261,6 +268,16 @@ mod tests {
         // /api/v1/endpoint should match /api
         let r = router.resolve("app.com", "/api/v1/endpoint").await.unwrap();
         assert_eq!(r.app_id.0, "api:v1");
+
+        // Path traversal /api/v1/../v2/endpoint normalizes to /api/v2/endpoint
+        let r = router
+            .resolve("app.com", "/api/v1/../v2/endpoint")
+            .await
+            .unwrap();
+        assert_eq!(r.app_id.0, "api-v2:v1");
+
+        // Encoded slash is rejected
+        assert!(router.resolve("app.com", "/api/%2fv2").await.is_none());
     }
 
     #[tokio::test]

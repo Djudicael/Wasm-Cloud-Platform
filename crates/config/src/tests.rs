@@ -23,6 +23,9 @@ fn production_config_with_non_exportable_key() -> NodeConfig {
     config.admin.tls_key = Some("/run/secrets/admin.key".to_string());
     config.nats.url = "tls://nats.internal:4222".to_string();
     config.nats.creds_file = Some("/run/secrets/nats.creds".to_string());
+    config.nats.auth_hmac_key_env = Some("WASM_CLUSTER_HMAC_KEY".to_string());
+    config.runtime.upgrade_signing_public_key =
+        Some("1111111111111111111111111111111111111111111111111111111111111111".to_string());
     config.runtime.key_source = "vault-transit".to_string();
     config.runtime.key_vault_url = Some("https://vault.internal".to_string());
     config.runtime.key_vault_token_env = Some("VAULT_TOKEN".to_string());
@@ -90,12 +93,30 @@ fn production_rejects_local_secret_defaults() {
     assert!(error.contains("runtime.key_source"));
     assert!(error.contains("nats.creds_file"));
     assert!(error.contains("tls:// NATS"));
+    assert!(error.contains("upgrade_signing_public_key"));
+    assert!(error.contains("nats.auth_hmac_key_env"));
 }
 
 #[test]
 fn production_accepts_non_exportable_external_key_policy() {
     let config = production_config_with_non_exportable_key();
     assert!(validate_config(&config).is_ok());
+}
+
+#[test]
+fn production_toml_template_passes_production_validation_with_real_secrets() {
+    let template = include_str!("../../../config/production.toml");
+    let mut config: NodeConfig =
+        toml::from_str(template).expect("config/production.toml must deserialize cleanly");
+    assert_eq!(config.node.environment, DeploymentEnvironment::Production);
+    // Replace documented placeholder secrets with valid 64-hex production credentials.
+    config.auth.read_token =
+        Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_string());
+    config.auth.write_token =
+        Some("fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210".to_string());
+    config.runtime.upgrade_signing_public_key =
+        Some("1111111111111111111111111111111111111111111111111111111111111111".to_string());
+    validate_config(&config).expect("config/production.toml should satisfy production validation");
 }
 
 #[test]

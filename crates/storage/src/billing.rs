@@ -39,6 +39,7 @@ impl Store {
         }
         Ok(out)
     }
+
     fn parse_billing_key(key: &str) -> Option<(&str, u64)> {
         let (node_id, seq_str) = key.rsplit_once(':')?;
         let seq = seq_str.parse::<u64>().ok()?;
@@ -60,6 +61,40 @@ impl Store {
             table
                 .insert(key.as_str(), json.as_str())
                 .map_err(PlatformError::storage_source)?;
+        }
+        tx.commit().map_err(PlatformError::storage_source)
+    }
+
+    /// Persist a batch of billing records atomically in a single write transaction.
+    pub fn write_billing_records_batch(
+        &self,
+        records: &[BillingRecord],
+    ) -> Result<(), PlatformError> {
+        if records.is_empty() {
+            return Ok(());
+        }
+        let serialized: Vec<(String, String)> = records
+            .iter()
+            .map(|record| {
+                let key = format!("{}:{}", record.node_id, record.seq);
+                let json = serde_json::to_string(record).map_err(PlatformError::storage_source)?;
+                Ok((key, json))
+            })
+            .collect::<Result<_, PlatformError>>()?;
+
+        let tx = self
+            .db
+            .begin_write()
+            .map_err(PlatformError::storage_source)?;
+        {
+            let mut table = tx
+                .open_table(BILLING)
+                .map_err(PlatformError::storage_source)?;
+            for (key, json) in &serialized {
+                table
+                    .insert(key.as_str(), json.as_str())
+                    .map_err(PlatformError::storage_source)?;
+            }
         }
         tx.commit().map_err(PlatformError::storage_source)
     }
@@ -233,14 +268,11 @@ impl Store {
             .open_table(crate::tables::SCHEMA_META)
             .map_err(PlatformError::storage_source)?;
 
-        match table.get("billing_export_watermark") {
-            Ok(Some(v)) => {
-                let val = v.value();
-                Ok(val.parse::<u64>().unwrap_or(0))
-            }
-            Ok(None) => Ok(0),
-            Err(_) => Ok(0),
-        }
+        let val = match table.get("billing_export_watermark") {
+            Ok(Some(v)) => v.value().parse::<u64>().unwrap_or(0),
+            Ok(None) | Err(_) => 0,
+        };
+        Ok(val)
     }
 
     pub fn set_billing_export_watermark(&self, seq: u64) -> Result<(), PlatformError> {

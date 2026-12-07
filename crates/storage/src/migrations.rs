@@ -1,14 +1,15 @@
 use crate::{tables, Store, CURRENT_SCHEMA_VERSION};
-use redb::ReadableDatabase;
+use redb::{ReadableDatabase, ReadableTable};
 
 impl Store {
     pub(crate) fn read_schema_version(&self) -> Result<u32, redb::Error> {
         let tx = self.db.begin_read()?;
         let table = tx.open_table(tables::SCHEMA_META)?;
-        Ok(table
+        let ver = table
             .get("version")?
             .map(|v| v.value().parse::<u32>().unwrap_or(0))
-            .unwrap_or(0))
+            .unwrap_or(0);
+        Ok(ver)
     }
 
     pub(crate) fn write_schema_version(&self, version: u32) -> Result<(), redb::Error> {
@@ -74,7 +75,6 @@ impl Store {
 
     fn migrate_v1_to_v2(&self) -> Result<(), redb::Error> {
         use crate::tables::CONFIGS;
-        use redb::ReadableTable;
 
         let tx = self.db.begin_read()?;
         let table = tx.open_table(CONFIGS)?;
@@ -116,7 +116,6 @@ impl Store {
 
     fn migrate_v2_to_v3(&self) -> Result<(), redb::Error> {
         use crate::tables::CONFIGS;
-        use redb::ReadableTable;
 
         let tx = self.db.begin_read()?;
         let table = tx.open_table(CONFIGS)?;

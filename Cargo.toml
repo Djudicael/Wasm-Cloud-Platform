@@ -24,7 +24,7 @@ members = [
     "apps/grpc-echo",
     "apps/http-hello-component",
     "apps/wasi-grpc-echo",
-    "apps/http-p3-probe"
+    "apps/http-p3-probe",
 ]
 
 [workspace.package]
@@ -32,61 +32,86 @@ license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
 # Async
-tokio        = { version = "1.53.1", features = ["full"] }
+tokio = { version = "1.54.1", features = ["full"] }
 
 # Serialization
-serde        = { version = "1.0", features = ["derive"] }
-serde_json   = "1.0"
-ciborium     = "0.2"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+ciborium = "0.2"
 
 # Error handling
-thiserror    = "2.0"
-anyhow       = "1.0"
+thiserror = "2.0"
+anyhow = "1.0"
 
 # Logging / Tracing
-tracing               = "0.1"
-tracing-subscriber    = { version = "0.3", features = ["env-filter", "json"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 
 # Wasm runtime
-wasmtime              = "48.0.1"
-wasmtime-wasi         = "48.0.1"
-wasmtime-wasi-http    = "48.0.1"
+wasmtime = "51.0.1"
+wasmtime-wasi = "51.0.1"
+wasmtime-wasi-http = "51.0.1"
 
 # Proxy
-pingora               = { version = "0.8.1", features = ["rustls"] }
-pingora-proxy         = "0.8.1"
-pingora-load-balancing = "0.8.1"
-pingora-core          = "0.8.1"
+pingora = { version = "0.9.1", features = ["rustls"] }
+pingora-proxy = "0.9.1"
+pingora-core = "0.9.1"
 
 # Storage
-redb = "4.1.0"
+redb = "5.0.1"
 
-# Messaging
-async-nats = "0.50.0"
+# Messaging (aws-lc-rs TLS backend instead of ring for Post-Quantum TLS;
+# nkeys kept for NATS .creds file authentication)
+async-nats = { version = "0.53.0", default-features = false, features = [
+    "server_2_10",
+    "server_2_11",
+    "server_2_12",
+    "server_2_14",
+    "service",
+    "aws-lc-rs",
+    "jetstream",
+    "nkeys",
+    "crypto",
+    "object-store",
+    "kv",
+    "websockets",
+    "nuid",
+] }
 
 # Encryption
-aes-gcm          = "0.11.0"
+aes-gcm = "0.11.1"
 
 # Metrics
-prometheus      = { version = "0.14.0", features = ["process"] }
+prometheus = { version = "0.14.0", features = ["process"] }
 
 # HTTP (admin API)
 axum = "0.8.9"
 
 # CLI
-clap = { version = "4.6.6", features = ["derive", "env"] }
+clap = { version = "4.6.10", features = ["derive", "env"] }
 
 # Utils
-uuid   = { version = "1", features = ["v4", "serde"] }
-chrono = { version = "0.4.45", features = ["serde"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+jiff = { version = "1.1.0", features = ["serde"] }
 
-# Testing
-reqwest = { version = "0.13.4", features = ["json"] }
+# Testing / HTTP client (rustls + aws-lc-rs + prefer-post-quantum)
+reqwest = { version = "0.13.5", features = ["json"] }
 
-# Crypto
-sha2 = "0.11"
+# TLS & Crypto (Post-Quantum X25519MLKEM768 via aws-lc-rs, no ring)
+rustls = { version = "0.23.48", default-features = false, features = [
+    "aws_lc_rs",
+    "prefer-post-quantum",
+    "logging",
+    "std",
+    "tls12",
+] }
+aws-lc-rs = "1.19.0"
+sha2 = "0.11.3"
+hmac = "0.13.0"
+hkdf = "0.13.0"
+subtle = "2.6.1"
 hex = "0.4"
-jsonwebtoken = { version = "11.0.0", features = ["aws_lc_rs"] }
+jsonwebtoken = { version = "12.0.0", features = ["aws_lc_rs"] }
 
 # URL parsing
 url = "2"
@@ -95,8 +120,8 @@ url = "2"
 dashmap = "6.2.1"
 
 # eBPF monitoring
-aya = "0.14.0"
-aya-log = "0.3.0"
+aya = "0.16.0"
+aya-log = "0.4.0"
 
 [profile.release]
 opt-level = "s"

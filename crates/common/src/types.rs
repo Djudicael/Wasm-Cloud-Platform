@@ -45,8 +45,18 @@ impl ClusterNodeRecord {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
 pub struct AppId(pub String);
+
+impl<'de> Deserialize<'de> for AppId {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        AppId::new_validate(&raw).map_err(serde::de::Error::custom)
+    }
+}
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 pub struct Route {
@@ -87,13 +97,48 @@ impl AppId {
         if s.is_empty() {
             return Err("AppId cannot be empty");
         }
-        if s.contains(' ') || s.contains('\n') || s.contains('\t') {
-            return Err("AppId cannot contain whitespace");
+        if s.len() > 256 {
+            return Err("AppId exceeds maximum length of 256 bytes");
         }
-        if s.contains('>') || s.contains('*') {
-            return Err("AppId cannot contain > or * (invalid in NATS subjects)");
+        if !s
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'/' | b':'))
+        {
+            return Err("AppId contains invalid characters (allowed: ASCII [a-zA-Z0-9._-], optional single '/' and ':')");
         }
-        // Allow '/' and ':' for qualified format
+        if s.contains("..") {
+            return Err("AppId cannot contain '..' path traversal sequence");
+        }
+
+        let rest = if let Some((ns, tail)) = s.split_once('/') {
+            if ns.is_empty() || tail.is_empty() {
+                return Err("AppId namespace and name parts cannot be empty around '/'");
+            }
+            if tail.contains('/') {
+                return Err("AppId may contain at most one '/' separator");
+            }
+            if ns.contains(':') || ns == "." || ns == ".." {
+                return Err("AppId namespace segment is invalid");
+            }
+            tail
+        } else {
+            s
+        };
+
+        if let Some((name, version)) = rest.split_once(':') {
+            if name.is_empty() || version.is_empty() {
+                return Err("AppId name and version parts cannot be empty around ':'");
+            }
+            if version.contains(':') {
+                return Err("AppId may contain at most one ':' separator");
+            }
+            if name == "." || version == "." {
+                return Err("AppId segments cannot be '.'");
+            }
+        } else if rest == "." {
+            return Err("AppId cannot be '.'");
+        }
+
         Ok(AppId(s.to_string()))
     }
 
@@ -781,4 +826,59 @@ fn default_jwks_refresh_secs() -> u64 {
 }
 fn default_clock_skew_secs() -> u64 {
     30
+}
+
+#[cfg(test)]
+mod app_id_tests {
+    use super::AppId;
+
+    #[test]
+    fn accepts_valid_app_ids() {
+        for valid in [
+            "hello:v1",
+            "default/api-users:v2",
+            "prod/oidc_hub:v0.1.0-rc1",
+            "simple-app",
+            "ns/app",
+        ] {
+            assert!(AppId::new_validate(valid).is_ok(), "should accept {valid}");
+            let json = serde_json::to_string(valid).unwrap();
+            let parsed: AppId = serde_json::from_str(&json).unwrap();
+            assert_eq!(parsed.as_str(), valid);
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_and_traversal_app_ids() {
+        for invalid in [
+            "",
+            "..",
+            "../etc:v1",
+            "ns/../app:v1",
+            "ns/a/b:v1",
+            "ns:x/app:v1",
+            "app:v1:v2",
+            "app name:v1",
+            "app>wild:v1",
+            "app*:v1",
+            "/app:v1",
+            "ns/",
+            ":v1",
+            "app:",
+            r"app\bad:v1",
+            "app\0:v1",
+        ] {
+            assert!(
+                AppId::new_validate(invalid).is_err(),
+                "should reject {invalid:?}"
+            );
+            let json = serde_json::to_string(invalid).unwrap();
+            assert!(
+                serde_json::from_str::<AppId>(&json).is_err(),
+                "serde should reject {invalid:?}"
+            );
+        }
+        let too_long = "a".repeat(257);
+        assert!(AppId::new_validate(&too_long).is_err());
+    }
 }

@@ -113,7 +113,7 @@ impl DistributedRateLimiter {
         let payload = serde_json::to_string(&RateLimitEntry {
             node_id: self.node_id.clone(),
             consumed,
-            timestamp: chrono::Utc::now().timestamp_millis(),
+            timestamp: jiff::Timestamp::now().as_millisecond(),
         })
         .map_err(|e| format!("serialize: {e}"))?;
 
@@ -139,7 +139,7 @@ impl DistributedRateLimiter {
 
         let mut total_consumed: u64 = 0;
         let mut node_count: u64 = 0;
-        let now = chrono::Utc::now().timestamp_millis();
+        let now = jiff::Timestamp::now().as_millisecond();
         let stale_threshold = (self.config.sync_interval_ms as i64) * 5;
 
         for key in keys {

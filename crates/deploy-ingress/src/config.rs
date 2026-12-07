@@ -111,6 +111,8 @@ pub struct Args {
         default_value_t = false
     )]
     pub require_signature: bool,
+    #[arg(long, env = "WASM_DEPLOY_INGRESS_TRUSTED_PUBLIC_KEYS")]
+    pub trusted_public_keys: Option<String>,
     #[arg(long, env = "WASM_DEPLOY_INGRESS_ALLOWED_ISSUERS")]
     pub allowed_issuers: Option<String>,
     #[arg(long, env = "WASM_DEPLOY_INGRESS_ALLOWED_IDENTITIES")]
@@ -198,7 +200,16 @@ impl Args {
                 "production requires artifact signatures and digest-pinned OCI references"
             );
         }
+        let has_trusted_keys = !parse_csv_list(self.trusted_public_keys.as_deref()).is_empty();
+        let has_sigstore_anchor = !parse_csv_list(self.allowed_issuers.as_deref()).is_empty()
+            && !parse_csv_list(self.allowed_identities.as_deref()).is_empty();
+        if !has_trusted_keys && !has_sigstore_anchor {
+            anyhow::bail!(
+                "production signature verification requires trusted_public_keys or both allowed_issuers and allowed_identities"
+            );
+        }
         let has_signature_scope = [
+            self.trusted_public_keys.as_deref(),
             self.allowed_issuers.as_deref(),
             self.allowed_identities.as_deref(),
             self.allowed_repositories.as_deref(),
@@ -262,11 +273,43 @@ mod tests {
             "--advertised-artifact-url",
             "https://ingress.internal/artifacts",
             "--require-signature",
+            "--trusted-public-keys",
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
             "--allowed-repositories",
             "example/platform",
             "--require-oci-digest-refs",
         ])
         .unwrap();
         assert!(args.validate_security_policy().is_ok());
+    }
+
+    #[test]
+    fn production_rejects_signature_policy_without_trust_anchor() {
+        let args = Args::try_parse_from([
+            "ingress",
+            "--environment",
+            "production",
+            "--auth-enabled",
+            "--auth-read-token",
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "--auth-write-token",
+            "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
+            "--key-source",
+            "file",
+            "--key-file",
+            "/run/secrets/deploy-ingress-kek",
+            "--nats-url",
+            "tls://nats.internal:4222",
+            "--nats-creds",
+            "/run/secrets/nats.creds",
+            "--advertised-artifact-url",
+            "https://ingress.internal/artifacts",
+            "--require-signature",
+            "--allowed-repositories",
+            "example/platform",
+            "--require-oci-digest-refs",
+        ])
+        .unwrap();
+        assert!(args.validate_security_policy().is_err());
     }
 }

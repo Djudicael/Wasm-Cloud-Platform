@@ -10,6 +10,7 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow = { workspace = true }
+argon2 = "0.6.0"
 axum = { workspace = true }
 clap = { workspace = true, features = ["env"] }
 serde = { workspace = true }
@@ -17,14 +18,15 @@ serde_json = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
-chrono = { workspace = true }
+jiff = { workspace = true }
 reqwest = { workspace = true }
+rustls = { workspace = true }
 hex = { workspace = true }
 sha2 = { workspace = true }
 async-nats = { workspace = true }
 base64 = "0.23.1"
 ed25519-dalek = "3.0.0"
-sigstore-verify = "0.11.0"
+sigstore-verify = "0.18.0"
 
 common = { version = "0.1.0", path = "../common" }
 storage = { version = "0.1.0", path = "../storage" }

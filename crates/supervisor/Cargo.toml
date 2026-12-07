@@ -12,7 +12,7 @@ async-trait = "0.1.92"
 tokio = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
-chrono = { workspace = true }
+jiff = { workspace = true }
 common = { version = "0.1.0", path = "../common" }
 runtime = { version = "0.1.0", path = "../runtime" }
 storage = { version = "0.1.0", path = "../storage" }
@@ -25,6 +25,8 @@ proxy = { version = "0.1.0", path = "../proxy" }
 uuid.workspace = true
 reqwest = { workspace = true }
 libc = "0.2.189"
+sha2 = { workspace = true }
+hex = { workspace = true }
 
 [dev-dependencies]
 tempfile = "3.27.0"

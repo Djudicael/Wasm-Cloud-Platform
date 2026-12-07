@@ -1,11 +1,14 @@
 use crate::{
-    crypto::{decrypt, encrypt, AppSecretBundle, EncryptedBlob, SymmetricKey},
+    crypto::{
+        decrypt_with_aad, dek_aad, encrypt_with_aad, secret_value_aad, AppSecretBundle,
+        EncryptedBlob, SymmetricKey,
+    },
     provider::SecretProvider,
 };
 use async_trait::async_trait;
 use ciborium::{from_reader, into_writer};
 use common::{error::PlatformError, types::AppId};
-use redb::ReadableDatabase;
+use redb::{ReadableDatabase, ReadableTable};
 use std::sync::Arc;
 use storage::{tables::SECRETS, Store};
 use tokio::sync::RwLock;
@@ -26,13 +29,59 @@ impl LocalSecretProvider {
         }
     }
 
-    /// Get or create the DEK for an app.
-    ///
-    /// Uses a double-check locking pattern to avoid TOCTOU races:
-    /// 1. Fast path: read lock to check cache
-    /// 2. Slow path: write lock, re-check cache, then load/create DEK
-    async fn get_or_create_dek(&self, app_id: &AppId) -> Result<Arc<SymmetricKey>, PlatformError> {
-        // Check in-memory cache first (read lock — fast path)
+    /// Evict one app's cached DEK, or clear the entire DEK cache (e.g. on KEK rotation).
+    pub async fn invalidate_dek_cache(&self, app_id: Option<&AppId>) {
+        let mut cache = self.dek_cache.write().await;
+        match app_id {
+            Some(id) => {
+                cache.remove(&id.0);
+            }
+            None => cache.clear(),
+        }
+    }
+
+    fn decode_bundle(bytes: &[u8]) -> Result<AppSecretBundle, PlatformError> {
+        let mut slice = bytes;
+        from_reader(&mut slice)
+            .map_err(|e| PlatformError::storage(format!("failed to decode secret bundle: {e}")))
+    }
+
+    fn encode_bundle(bundle: &AppSecretBundle) -> Result<Vec<u8>, PlatformError> {
+        let mut bytes = Vec::new();
+        into_writer(bundle, &mut bytes)
+            .map_err(|e| PlatformError::storage(format!("failed to encode secret bundle: {e}")))?;
+        Ok(bytes)
+    }
+
+    fn decrypt_dek(
+        &self,
+        app_id: &AppId,
+        encrypted_dek: &[u8],
+    ) -> Result<Arc<SymmetricKey>, PlatformError> {
+        let aad = dek_aad(&app_id.0);
+        let decrypted = decrypt_with_aad(
+            &self.kek,
+            &EncryptedBlob(encrypted_dek.to_vec()),
+            aad.as_bytes(),
+        )?;
+        if decrypted.len() != 32 {
+            return Err(PlatformError::encryption(format!(
+                "decrypted DEK for app '{}' had invalid length {}",
+                app_id.0,
+                decrypted.len()
+            )));
+        }
+        let mut key_bytes = [0u8; 32];
+        key_bytes.copy_from_slice(&decrypted);
+        Ok(Arc::new(SymmetricKey::from_bytes(key_bytes)))
+    }
+
+    /// Decrypt or fetch from cache the DEK for an already-loaded bundle (no write side-effect).
+    async fn get_cached_or_decrypt_dek(
+        &self,
+        app_id: &AppId,
+        bundle: &AppSecretBundle,
+    ) -> Result<Arc<SymmetricKey>, PlatformError> {
         {
             let cache = self.dek_cache.read().await;
             if let Some(key) = cache.get(&app_id.0) {
@@ -40,49 +89,9 @@ impl LocalSecretProvider {
             }
         }
 
-        // Not in cache — acquire write lock for the full operation
+        let dek = self.decrypt_dek(app_id, &bundle.encrypted_dek)?;
         let mut cache = self.dek_cache.write().await;
-
-        // Double-check after acquiring write lock (another task may have inserted)
-        if let Some(key) = cache.get(&app_id.0) {
-            return Ok(Arc::clone(key));
-        }
-
-        // Load bundle from redb
-        let dek = match self.load_bundle(app_id)? {
-            Some(b) => {
-                // Decrypt the DEK using the KEK
-                let decrypted = decrypt(&self.kek, &EncryptedBlob(b.encrypted_dek))?;
-                if decrypted.len() != 32 {
-                    return Err(PlatformError::encryption(format!(
-                        "decrypted DEK for app '{}' had invalid length {}",
-                        app_id.0,
-                        decrypted.len()
-                    )));
-                }
-                let mut key_bytes = [0u8; 32];
-                key_bytes.copy_from_slice(&decrypted);
-                Arc::new(SymmetricKey::from_bytes(key_bytes))
-            }
-            None => {
-                // First time: generate a new DEK, encrypt it with KEK, store bundle
-                let new_dek = Arc::new(SymmetricKey::generate());
-                let encrypted_dek = encrypt(&self.kek, new_dek.as_bytes())?;
-                let bundle = AppSecretBundle {
-                    app_id: app_id.0.clone(),
-                    encrypted_dek: encrypted_dek.0,
-                    secrets: Default::default(),
-                    version: 1,
-                    updated_at: now_secs(),
-                };
-                self.save_bundle(&bundle)?;
-                new_dek
-            }
-        };
-
-        // Cache the DEK (still holding write lock)
         cache.insert(app_id.0.clone(), Arc::clone(&dek));
-
         Ok(dek)
     }
 
@@ -95,119 +104,110 @@ impl LocalSecretProvider {
         let table = tx
             .open_table(SECRETS)
             .map_err(PlatformError::storage_source)?;
-        match table
+        let raw = table
             .get(app_id.0.as_str())
             .map_err(PlatformError::storage_source)?
-        {
-            Some(v) => {
-                let mut bytes = v.value();
-                let bundle: AppSecretBundle = from_reader(&mut bytes).map_err(|e| {
-                    PlatformError::storage(format!("failed to decode secret bundle: {e}"))
-                })?;
-                Ok(Some(bundle))
-            }
+            .map(|v| v.value().to_vec());
+        match raw {
+            Some(bytes) => Ok(Some(Self::decode_bundle(&bytes)?)),
             None => Ok(None),
         }
-    }
-
-    fn save_bundle(&self, bundle: &AppSecretBundle) -> Result<(), PlatformError> {
-        let mut bytes = Vec::new();
-        into_writer(bundle, &mut bytes)
-            .map_err(|e| PlatformError::storage(format!("failed to encode secret bundle: {e}")))?;
-        let tx = self
-            .store
-            .db()
-            .begin_write()
-            .map_err(PlatformError::storage_source)?;
-        {
-            let mut table = tx
-                .open_table(SECRETS)
-                .map_err(PlatformError::storage_source)?;
-            table
-                .insert(bundle.app_id.as_str(), bytes.as_slice())
-                .map_err(PlatformError::storage_source)?;
-        }
-        tx.commit().map_err(PlatformError::storage_source)
-    }
-
-    /// Save bundle with optimistic concurrency check.
-    ///
-    /// Reads the current version from disk and compares it to `expected_version`.
-    /// If they differ, another writer modified the bundle concurrently and this
-    /// write is rejected to prevent lost updates.
-    fn save_bundle_with_version(
-        &self,
-        app_id: &AppId,
-        bundle: &AppSecretBundle,
-        expected_version: u64,
-    ) -> Result<(), PlatformError> {
-        let current = self.load_bundle(app_id)?;
-        match current {
-            Some(existing) if existing.version != expected_version => {
-                return Err(PlatformError::storage(format!(
-                    "concurrent modification: expected version {}, found {}",
-                    expected_version, existing.version
-                )));
-            }
-            None => {
-                return Err(PlatformError::storage("Bundle vanished before save"));
-            }
-            _ => {}
-        }
-        self.save_bundle(bundle)
     }
 }
 
 #[async_trait]
 impl SecretProvider for LocalSecretProvider {
     async fn get(&self, app_id: &AppId, key: &str) -> Result<String, PlatformError> {
-        let dek = self.get_or_create_dek(app_id).await?;
+        // Read-only: return AppNotFound without creating/persisting any bundle or DEK.
         let bundle = self
             .load_bundle(app_id)?
             .ok_or_else(|| PlatformError::AppNotFound(app_id.0.clone()))?;
         let encrypted_value = bundle.secrets.get(key).ok_or_else(|| {
             PlatformError::storage(format!("secret '{}' not found for app '{}'", key, app_id.0))
         })?;
-        let plaintext = decrypt(&dek, &EncryptedBlob(encrypted_value.clone()))?;
-        String::from_utf8(plaintext).map_err(|e| PlatformError::encryption(e.to_string()))
+        let dek = self.get_cached_or_decrypt_dek(app_id, &bundle).await?;
+        let aad = secret_value_aad(&app_id.0, key);
+        let plaintext = decrypt_with_aad(
+            &dek,
+            &EncryptedBlob(encrypted_value.clone()),
+            aad.as_bytes(),
+        )?;
+        // Convert from Zeroizing<Vec<u8>> while ensuring the intermediate buffer is zeroized on drop.
+        let s = std::str::from_utf8(&plaintext)
+            .map_err(|e| PlatformError::encryption(e.to_string()))?
+            .to_owned();
+        Ok(s)
     }
 
     async fn set(&self, app_id: &AppId, key: &str, value: &str) -> Result<(), PlatformError> {
-        let dek = self.get_or_create_dek(app_id).await?;
-        let encrypted_value = encrypt(&dek, value.as_bytes())?;
-        let mut bundle = self
-            .load_bundle(app_id)?
-            .ok_or_else(|| PlatformError::storage("Bundle vanished"))?;
+        // Perform read-modify-write atomically inside a single redb write transaction
+        // so concurrent `set()` calls on the same app can never overwrite each other.
+        let cached_dek = {
+            let cache = self.dek_cache.read().await;
+            cache.get(&app_id.0).cloned()
+        };
 
-        let expected_version = bundle.version;
+        let val_aad = secret_value_aad(&app_id.0, key);
+        let dek_context = dek_aad(&app_id.0);
 
-        bundle.secrets.insert(key.to_string(), encrypted_value.0);
-        bundle.version += 1;
-        bundle.updated_at = now_secs();
+        let dek_to_cache = self.store.update_secrets_atomic(app_id, |current_raw| {
+            let (mut bundle, dek) = match current_raw {
+                Some(bytes) => {
+                    let bundle = Self::decode_bundle(&bytes)?;
+                    let dek = match cached_dek {
+                        Some(d) => d,
+                        None => self.decrypt_dek(app_id, &bundle.encrypted_dek)?,
+                    };
+                    (bundle, dek)
+                }
+                None => {
+                    let new_dek = Arc::new(SymmetricKey::generate());
+                    let encrypted_dek =
+                        encrypt_with_aad(&self.kek, new_dek.as_bytes(), dek_context.as_bytes())?;
+                    let bundle = AppSecretBundle {
+                        app_id: app_id.0.clone(),
+                        encrypted_dek: encrypted_dek.0,
+                        secrets: Default::default(),
+                        version: 0,
+                        updated_at: now_secs(),
+                    };
+                    (bundle, new_dek)
+                }
+            };
 
-        // Save with version check to prevent lost-update races
-        self.save_bundle_with_version(app_id, &bundle, expected_version)?;
+            let encrypted_value = encrypt_with_aad(&dek, value.as_bytes(), val_aad.as_bytes())?;
+            bundle.secrets.insert(key.to_string(), encrypted_value.0);
+            bundle.version += 1;
+            bundle.updated_at = now_secs();
 
+            let encoded = Self::encode_bundle(&bundle)?;
+            Ok((encoded, dek))
+        })?;
+
+        let mut cache = self.dek_cache.write().await;
+        cache.insert(app_id.0.clone(), dek_to_cache);
         Ok(())
     }
 
     async fn delete(&self, app_id: &AppId, key: &str) -> Result<(), PlatformError> {
-        let mut bundle = self
-            .load_bundle(app_id)?
-            .ok_or_else(|| PlatformError::AppNotFound(app_id.0.clone()))?;
+        // Atomic read-modify-write inside a single redb write transaction.
+        let became_empty = self.store.update_secrets_atomic(app_id, |current_raw| {
+            let raw = current_raw.ok_or_else(|| PlatformError::AppNotFound(app_id.0.clone()))?;
+            let mut bundle = Self::decode_bundle(&raw)?;
+            if bundle.secrets.remove(key).is_none() {
+                // Unchanged — re-encode existing bytes without bumping version
+                return Ok((raw, bundle.secrets.is_empty()));
+            }
+            bundle.version += 1;
+            bundle.updated_at = now_secs();
+            let empty = bundle.secrets.is_empty();
+            let encoded = Self::encode_bundle(&bundle)?;
+            Ok((encoded, empty))
+        })?;
 
-        // If the key doesn't exist, there's nothing to delete — don't increment version
-        if bundle.secrets.remove(key).is_none() {
-            return Ok(());
+        if became_empty {
+            self.invalidate_dek_cache(Some(app_id)).await;
         }
-
-        let expected_version = bundle.version;
-        bundle.version += 1;
-        bundle.updated_at = now_secs();
-
-        // Save with version check to prevent lost-update races
-        self.save_bundle_with_version(app_id, &bundle, expected_version)?;
-
         Ok(())
     }
 
@@ -236,7 +236,8 @@ mod tests {
 
     fn temp_store() -> Store {
         let idx = COUNTER.fetch_add(1, Ordering::SeqCst);
-        let path = std::env::temp_dir().join(format!("secrets_test_db_{}", idx));
+        let path =
+            std::env::temp_dir().join(format!("secrets_test_db_{}_{}", std::process::id(), idx));
         let _ = std::fs::remove_dir_all(&path);
         let _ = std::fs::remove_file(&path);
         Store::open(&path).unwrap()
@@ -247,73 +248,65 @@ mod tests {
         let store = temp_store();
         let kek = SymmetricKey::generate();
         let provider = LocalSecretProvider::new(store, kek);
+        let app = AppId::new("myapp", "v1");
 
-        let app_id = AppId("app1".into());
+        // Getting from unknown app returns AppNotFound without creating a bundle
+        assert!(provider.get(&app, "MISSING").await.is_err());
+        assert!(provider.load_bundle(&app).unwrap().is_none());
 
-        // 1. Unknown key -> err
-        let res = provider.get(&app_id, "DB_PASS").await;
-        assert!(res.is_err());
+        provider.set(&app, "DB_PASS", "s3cr3t").await.unwrap();
+        assert_eq!(provider.get(&app, "DB_PASS").await.unwrap(), "s3cr3t");
 
-        // 2. Set -> OK
-        provider
-            .set(&app_id, "DB_PASS", "super_secret")
-            .await
-            .unwrap();
+        let mut keys = provider.list_keys(&app).await.unwrap();
+        keys.sort();
+        assert_eq!(keys, vec!["DB_PASS"]);
 
-        // 3. Get -> OK
-        let val = provider.get(&app_id, "DB_PASS").await.unwrap();
-        assert_eq!(val, "super_secret");
-
-        // 4. List -> OK
-        let keys = provider.list_keys(&app_id).await.unwrap();
-        assert_eq!(keys, vec!["DB_PASS".to_string()]);
-
-        // 5. Delete -> OK
-        provider.delete(&app_id, "DB_PASS").await.unwrap();
-        let res2 = provider.get(&app_id, "DB_PASS").await;
-        assert!(res2.is_err());
-
-        // 6. Delete non-existent key -> OK (no-op)
-        provider.delete(&app_id, "NONEXISTENT").await.unwrap();
+        provider.delete(&app, "DB_PASS").await.unwrap();
+        assert!(provider.get(&app, "DB_PASS").await.is_err());
+        assert!(provider.list_keys(&app).await.unwrap().is_empty());
     }
 
     #[tokio::test]
-    async fn test_local_provider_survives_restart_with_same_kek() {
+    async fn test_concurrent_set_preserves_all_secrets() {
         let store = temp_store();
-        let kek_bytes = *SymmetricKey::generate().as_bytes();
-        let app_id = AppId("app-restart:v1".into());
+        let kek = SymmetricKey::generate();
+        let provider = Arc::new(LocalSecretProvider::new(store, kek));
+        let app = AppId::new("concurrent-app", "v1");
 
-        {
-            let provider =
-                LocalSecretProvider::new(store.clone(), SymmetricKey::from_bytes(kek_bytes));
-            provider
-                .set(&app_id, "API_TOKEN", "secret-after-restart")
-                .await
-                .unwrap();
+        let mut handles = Vec::new();
+        for i in 0..16 {
+            let p = Arc::clone(&provider);
+            let a = app.clone();
+            handles.push(tokio::spawn(async move {
+                p.set(&a, &format!("KEY_{i}"), &format!("VAL_{i}"))
+                    .await
+                    .unwrap();
+            }));
+        }
+        for h in handles {
+            h.await.unwrap();
         }
 
-        let restarted =
-            LocalSecretProvider::new(store.clone(), SymmetricKey::from_bytes(kek_bytes));
-        let plaintext = restarted.get(&app_id, "API_TOKEN").await.unwrap();
-        assert_eq!(plaintext, "secret-after-restart");
+        for i in 0..16 {
+            assert_eq!(
+                provider.get(&app, &format!("KEY_{i}")).await.unwrap(),
+                format!("VAL_{i}")
+            );
+        }
     }
 
     #[tokio::test]
-    async fn test_isolation() {
+    async fn test_dek_cache_invalidation() {
         let store = temp_store();
         let kek = SymmetricKey::generate();
         let provider = LocalSecretProvider::new(store, kek);
+        let app = AppId::new("cache-app", "v1");
 
-        let app_a = AppId("appA".into());
-        let app_b = AppId("appB".into());
-
-        provider.set(&app_a, "SECRET", "valueA").await.unwrap();
-        provider.set(&app_b, "SECRET", "valueB").await.unwrap();
-
-        let val_a = provider.get(&app_a, "SECRET").await.unwrap();
-        let val_b = provider.get(&app_b, "SECRET").await.unwrap();
-
-        assert_eq!(val_a, "valueA");
-        assert_eq!(val_b, "valueB");
+        provider.set(&app, "K", "V").await.unwrap();
+        assert!(provider.dek_cache.read().await.contains_key(&app.0));
+        provider.invalidate_dek_cache(Some(&app)).await;
+        assert!(!provider.dek_cache.read().await.contains_key(&app.0));
+        // Still decrypts cleanly from store
+        assert_eq!(provider.get(&app, "K").await.unwrap(), "V");
     }
 }

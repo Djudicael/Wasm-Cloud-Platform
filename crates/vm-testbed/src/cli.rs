@@ -1475,7 +1475,26 @@ fn process_alive(pid: u32) -> bool {
     Path::new("/proc").join(pid.to_string()).exists()
 }
 
+fn is_expected_vm_process(pid: u32) -> bool {
+    let cmdline_path = Path::new("/proc").join(pid.to_string()).join("cmdline");
+    let Ok(bytes) = std::fs::read(&cmdline_path) else {
+        return false;
+    };
+    let cmdline = String::from_utf8_lossy(&bytes).to_ascii_lowercase();
+    cmdline.contains("firecracker")
+        || cmdline.contains("wasm-node")
+        || cmdline.contains("vm-testbed")
+}
+
 fn signal_pid(pid: u32, signal: &str) -> Result<()> {
+    if !is_expected_vm_process(pid) {
+        tracing::warn!(
+            pid,
+            signal,
+            "Refusing to signal PID whose /proc/<pid>/cmdline no longer matches a testbed VM"
+        );
+        return Ok(());
+    }
     let status = Command::new("kill")
         .args([signal, &pid.to_string()])
         .status()

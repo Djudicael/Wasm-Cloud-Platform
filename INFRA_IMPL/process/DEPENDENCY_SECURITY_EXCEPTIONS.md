@@ -1,6 +1,6 @@
 # Dependency security exception register
 
-Reviewed: `2026-09-06`
+Reviewed: `2026-12-07`
 
 Owner: platform maintainers
 
@@ -11,17 +11,27 @@ that file by SHA-256 and copies the exact exception list reported by
 
 An exception is neither a claim that an advisory is false nor a permanent
 waiver. Review all entries before every signed promotion, on any relevant
-dependency update, and no later than `2026-10-06`. Remove an entry immediately
+dependency update, and no later than `2027-01-07`. Remove an entry immediately
 when its dependency disappears or a compatible upstream fix is available.
 
 | Advisory | Locked path and classification | Reachability and temporary control | Removal condition |
 |---|---|---|---|
-| `RUSTSEC-2024-0437` | `protobuf 2.28.0` through `pingora-core 0.8.1 -> prometheus 0.13.4`; denial-of-service vulnerability in recursive parsing. | The Pingora path gathers platform-created metric families and uses `TextEncoder`; the transitive protobuf code constructs/encodes messages. It does not parse attacker-provided protobuf. Keep metrics endpoints access-controlled and size/rate limited. | Upgrade Pingora to a version that no longer selects vulnerable protobuf, or patch the dependency graph, then rerun gateway and metrics tests. |
-| `RUSTSEC-2026-0253` | `lru 0.16.4` through Pingora pool/cache; conditional use-after-free if a key's `Drop` implementation panics during `LruCache::pop()`. | Exercised Pingora cache keys are integer cache identifiers (`u64`/`u128`) and connection identifiers, whose drop cannot panic. Do not introduce a panicking-drop key into this path. Cargo Deny is configured to inspect unsound advisories in transitive dependencies. | Upgrade when Pingora accepts `lru >=0.18.2`, or carry a reviewed patch, then run proxy cache/pool, load, and fault tests. |
-| `RUSTSEC-2025-0069` | `daemonize 0.5.0` via Pingora; unmaintained. | Maintenance/supply-chain debt, not a published vulnerability. The platform is supervised externally in the supported deployment model. | Pingora removes/replaces it, or the platform removes that dependency path. |
-| `RUSTSEC-2024-0388` | `derivative 2.2.0` via Pingora; unmaintained. | Maintenance/supply-chain debt; keep it pinned by `Cargo.lock` and covered by source/build attestations. | Upstream removes/replaces it or a reviewed patch is adopted. |
-| `RUSTSEC-2024-0384` | `instant 0.1.13` through the current WASI dependency graph; unmaintained. | Maintenance/supply-chain debt; WASI targets are compiled explicitly and exercised by the application validation. | The upstream dependency graph removes/replaces it. |
-| `RUSTSEC-2025-0134` | `rustls-pemfile 2.2.0` through `pingora-rustls 0.8.1`; unmaintained. | Maintenance/supply-chain debt. Production TLS material remains validated by the platform's fail-closed TLS configuration and integration tests. | Upgrade Pingora to a release that uses the replacement API, or patch that dependency path, then rerun proxy TLS tests. |
+| `RUSTSEC-2026-0620` | `curve25519-dalek 4.1.3` through `async-nats 0.53.0 -> nkeys 0.4.5 -> ed25519-dalek 2.0`; AVX-512 backend arithmetic bug under nightly Rust. | Advisory applies only when compiled with nightly Rust on AVX-512 CPUs; its documented workaround is compiling on stable Rust. The workspace toolchain is pinned to stable `1.100.1` in `rust-toolchain.toml`, and direct workspace `ed25519-dalek 3.0.0` / `x25519-dalek 3.0.0` already resolve to `curve25519-dalek 5.1.0`. The `async-nats` `"nkeys"` feature is retained solely for NATS `.creds` file authentication (`ConnectOptions::with_credentials_file`). | Upgrade `async-nats` once it adopts `nkeys >= 0.6` (which uses `ed25519-dalek 3.0.0` / `curve25519-dalek 5.x`), then remove this exception and rerun NATS auth tests. |
+| `RUSTSEC-2026-0543` | `chrono 0.4.45` (transitive-only via `pingora-core 0.9.1`; all direct workspace crates migrated to `jiff 1.1.0`); unmaintained. | Maintenance/supply-chain debt, not a published vulnerability. Pinned by `Cargo.lock` and covered by source/build attestations. | Upgrade Pingora once `pingora-core` removes its `chrono` dependency. |
+| `RUSTSEC-2024-0449` | `unsafe-libyaml 0.2.11` through `pingora-core 0.9.1 -> serde_yaml 0.9.34+deprecated`; unmaintained. | Maintenance/supply-chain debt, not a published vulnerability. The platform constructs Pingora configuration programmatically in Rust rather than parsing untrusted YAML through `serde_yaml`. | Upgrade Pingora once `pingora-core` removes `serde_yaml` / `unsafe-libyaml`. |
+| `RUSTSEC-2024-0388` | `derivative 2.2.0` through `pingora-core 0.9.1` / `pingora-load-balancing 0.9.1`; unmaintained. | Maintenance/supply-chain debt; pinned by `Cargo.lock` and covered by source/build attestations. | Upgrade Pingora once it replaces `derivative`. |
+| `RUSTSEC-2025-0134` | `rustls-pemfile 2.2.0` through `pingora-rustls 0.9.1`; unmaintained. | Maintenance/supply-chain debt. Production TLS material remains validated by fail-closed TLS configuration and integration tests. | Upgrade Pingora once `pingora-rustls` migrates to `rustls-pki-types` PEM parsing. |
+
+## Recently resolved exceptions (removed 2026-12-07)
+
+The following previously tracked advisories were eliminated by upgrading to
+Pingora `0.9.1` and `wasi-pg-client 0.3.0` (dropping `wstd` / `instant`) on
+Rust `1.100.1`:
+
+- `RUSTSEC-2024-0437` (`protobuf` via `pingora-core 0.8.1`)
+- `RUSTSEC-2026-0253` (`lru 0.16.4` via Pingora)
+- `RUSTSEC-2025-0069` (`daemonize` via Pingora)
+- `RUSTSEC-2024-0384` (`instant` via `wstd` / `wasi-pg-client 0.2`)
 
 ## Rejected exception
 
@@ -38,6 +48,7 @@ Run in WSL/Linux:
 ```bash
 export CARGO_TARGET_DIR=/tmp/wasm-cloud-platform-target
 cargo audit --deny warnings
+cargo deny check advisories bans sources
 
 cd /tmp
 cargo audit \
@@ -45,7 +56,7 @@ cargo audit \
   --json --deny warnings > wcp-unfiltered-audit.json
 ```
 
-The first command enforces the approved policy. The second deliberately runs
+The first two commands enforce the approved policy. The third deliberately runs
 outside the repository so `.cargo/audit.toml` cannot filter the review view.
 Compare every unfiltered finding with this register before signing or
 promoting a release.

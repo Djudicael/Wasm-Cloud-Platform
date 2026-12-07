@@ -1,7 +1,7 @@
 use crate::Store;
 use common::billing::BillingRecord;
 use common::types::{AppConfig, AppId, ClusterNodeRecord, FuelQuota, MemoryPages};
-use redb::ReadableDatabase;
+use redb::{ReadableDatabase, ReadableTable};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tempfile::NamedTempFile;
 

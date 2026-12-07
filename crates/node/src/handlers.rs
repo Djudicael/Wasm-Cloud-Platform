@@ -93,6 +93,8 @@ pub struct EventDispatcher {
     pub artifact_server_url: String,
     pub artifact_transfer_authority: ArtifactTransferAuthority,
     pub upgrade_signing_public_key: Option<String>,
+    pub allowed_preopen_roots: Vec<String>,
+    pub production_environment: bool,
     pub secret_provider: Arc<dyn SecretProvider>,
     pub secret_transport_keypair: Arc<BootstrapKeyPair>,
     pub(crate) bootstrap_session: Option<Arc<Mutex<BootstrapSessionState>>>,
@@ -292,6 +294,7 @@ impl EventDispatcher {
                 new_protocol_version,
             } => {
                 self.handle_node_upgrade_complete(node_id, new_binary_version, new_protocol_version)
+                    .await
             }
             Event::NodeDraining {
                 node_id,
@@ -396,6 +399,20 @@ impl EventDispatcher {
 
         self.supervisor.check_resource_limits(&config)?;
         self.validate_local_placement(&config)?;
+        if let Some(paths) = config
+            .policy
+            .as_ref()
+            .and_then(|p| p.filesystem.as_ref())
+            .and_then(|fs| fs.allowed_paths.as_ref())
+        {
+            for path in paths {
+                common::policy::validate_preopen_path_under_roots(
+                    path,
+                    &self.allowed_preopen_roots,
+                )
+                .map_err(PlatformError::config_validation)?;
+            }
+        }
 
         let sha256 = expected_hash
             .clone()
@@ -435,6 +452,17 @@ impl EventDispatcher {
                 );
                 return Ok(());
             };
+            if size_bytes > deploy_intent::MAX_REMOTE_ARTIFACT_BYTES {
+                return Err(PlatformError::security(format!(
+                    "deploy event artifact size {} exceeds limit {}",
+                    size_bytes,
+                    deploy_intent::MAX_REMOTE_ARTIFACT_BYTES
+                )));
+            }
+            let parsed_artifact_url = Url::parse(&artifact_url).map_err(|e| {
+                PlatformError::config_validation(format!("invalid deploy artifact URL: {e}"))
+            })?;
+            deploy_intent::validate_remote_artifact_url(&parsed_artifact_url)?;
             let bytes = fetch_artifact(
                 &artifact_url,
                 Some(self.node_id.as_str()),
@@ -598,6 +626,7 @@ impl EventDispatcher {
                 node_id: &self.node_id,
                 cluster_node_stale_after_secs: self.cluster_node_stale_after_secs,
                 upgrade_signing_public_key: self.upgrade_signing_public_key.as_deref(),
+                production_environment: self.production_environment,
                 bus: &self.bus,
             },
             event,
@@ -798,6 +827,20 @@ impl EventDispatcher {
     ) -> Result<(), PlatformError> {
         self.supervisor.check_resource_limits(&config)?;
         self.validate_local_placement(&config)?;
+        if let Some(paths) = config
+            .policy
+            .as_ref()
+            .and_then(|p| p.filesystem.as_ref())
+            .and_then(|fs| fs.allowed_paths.as_ref())
+        {
+            for path in paths {
+                common::policy::validate_preopen_path_under_roots(
+                    path,
+                    &self.allowed_preopen_roots,
+                )
+                .map_err(PlatformError::config_validation)?;
+            }
+        }
         self.store.save_config(&config)?;
         self.apply_rate_limit(&app_id, &config);
         info!(app = %app_id.0, "config updated");
@@ -838,7 +881,7 @@ impl EventDispatcher {
         }
     }
 
-    fn handle_node_upgrade_complete(
+    async fn handle_node_upgrade_complete(
         &self,
         node_id: String,
         new_binary_version: String,
@@ -850,6 +893,21 @@ impl EventDispatcher {
             protocol = new_protocol_version,
             "node upgrade completed"
         );
+        upgrade_runtime::handle_node_upgrade_complete(
+            UpgradeContext {
+                supervisor: &self.supervisor,
+                store: &self.store,
+                node_id: &self.node_id,
+                cluster_node_stale_after_secs: self.cluster_node_stale_after_secs,
+                upgrade_signing_public_key: self.upgrade_signing_public_key.as_deref(),
+                production_environment: self.production_environment,
+                bus: &self.bus,
+            },
+            node_id,
+            new_binary_version,
+            new_protocol_version,
+        )
+        .await;
         Ok(())
     }
 
@@ -950,15 +1008,24 @@ impl EventDispatcher {
     }
 }
 
-/// Fetch an artifact from a URL and verify its SHA-256 hash.
+/// Fetch an artifact from a URL with timeouts, no-redirect policy, streaming
+/// size cap, URL validation, and SHA-256 verification.
 async fn fetch_artifact(
     url: &str,
     requester_node_id: Option<&str>,
     artifact_transfer_manifest: Option<&SignedArtifactTransferManifest>,
     expected_sha256: &str,
 ) -> Result<Vec<u8>, String> {
-    let client = reqwest::Client::new();
-    let mut request = client.get(url);
+    let parsed = Url::parse(url).map_err(|e| format!("invalid artifact URL: {e}"))?;
+    deploy_intent::validate_remote_artifact_url(&parsed).map_err(|e| e.to_string())?;
+
+    let client = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .timeout(std::time::Duration::from_secs(60))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| format!("failed to build HTTP client: {e}"))?;
+    let mut request = client.get(parsed);
     if let Some(manifest) = artifact_transfer_manifest {
         let header_value = manifest.encode_header_value()?;
         request = request.header(ARTIFACT_TRANSFER_MANIFEST_HEADER, header_value);
@@ -970,7 +1037,7 @@ async fn fetch_artifact(
         }
     }
 
-    let response = request
+    let mut response = request
         .send()
         .await
         .map_err(|e| format!("download failed: {e}"))?;
@@ -979,17 +1046,41 @@ async fn fetch_artifact(
         return Err(format!("download failed with HTTP {}", response.status()));
     }
 
-    let bytes = response
-        .bytes()
+    let max_bytes = deploy_intent::MAX_REMOTE_ARTIFACT_BYTES;
+    if let Some(content_length) = response.content_length() {
+        if content_length > max_bytes {
+            return Err(format!(
+                "artifact download exceeds maximum size: {} bytes > {} bytes",
+                content_length, max_bytes
+            ));
+        }
+    }
+
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
         .await
-        .map_err(|e| format!("failed to read artifact response body: {e}"))?;
+        .map_err(|e| format!("failed to read artifact response body: {e}"))?
+    {
+        if (bytes.len() as u64).saturating_add(chunk.len() as u64) > max_bytes {
+            return Err(format!(
+                "artifact download exceeds maximum size: {} bytes",
+                max_bytes
+            ));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+
     let actual_sha256 = hex::encode(sha2::Sha256::digest(&bytes));
-    if actual_sha256 != expected_sha256 {
+    if !common::crypto::constant_time_eq(
+        actual_sha256.as_bytes(),
+        expected_sha256.to_ascii_lowercase().as_bytes(),
+    ) {
         return Err(format!(
             "artifact hash mismatch: expected {}, got {}",
             expected_sha256, actual_sha256
         ));
     }
 
-    Ok(bytes.to_vec())
+    Ok(bytes)
 }

@@ -25,8 +25,8 @@ mod rate_limit;
 mod tests;
 
 pub use admin_utils::{
-    check_admin_tls_requirement, check_config_file_permissions, validate_rotation_request,
-    RotateTokenRequest,
+    check_admin_tls_requirement, check_config_file_permissions, validate_rotation_against_current,
+    validate_rotation_request, RotateTokenRequest,
 };
 pub use client_ip::extract_client_ip;
 pub use core::{

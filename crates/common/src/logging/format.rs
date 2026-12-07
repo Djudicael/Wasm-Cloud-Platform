@@ -99,9 +99,7 @@ where
         let mut record = serde_json::Map::new();
         record.insert(
             "timestamp".to_string(),
-            serde_json::Value::String(
-                chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Micros, true),
-            ),
+            serde_json::Value::String(format!("{:.6}", jiff::Timestamp::now())),
         );
         record.insert(
             "level".to_string(),

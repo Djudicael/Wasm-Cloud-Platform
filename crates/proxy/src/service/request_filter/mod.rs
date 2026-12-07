@@ -12,6 +12,7 @@ use pingora_core::Result as PingoraResult;
 use pingora_proxy::Session;
 
 use super::{RequestCtx, WasmProxy};
+use crate::gateway::path::normalize_request_path;
 use auth::{authenticate_request, authorize_request, resolve_effective_auth};
 use routing::{find_endpoint_rule, handle_cors_preflight, initialize_request_span, resolve_route};
 use throttling::{apply_rate_limits, enforce_backpressure, enforce_circuit_breaker};
@@ -29,7 +30,16 @@ pub(super) async fn request_filter(
         .unwrap_or("")
         .to_string();
     let normalized_host = super::extract_request_host(session);
-    let path = session.req_header().uri.path().to_string();
+    let raw_path = session.req_header().uri.path();
+    let path = match normalize_request_path(raw_path) {
+        Ok(normalized) => normalized,
+        Err(reason) => {
+            tracing::warn!(raw_path, reason, "rejecting malformed request path");
+            session.respond_error(400).await?;
+            return Ok(true);
+        }
+    };
+    ctx.normalized_path = Some(path.clone());
 
     if normalized_host.is_empty() || path == "/_platform/health" {
         return Ok(false);

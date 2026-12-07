@@ -1,7 +1,65 @@
 use common::{config::RuntimeSection, error::PlatformError};
+use hmac::{Hmac, KeyInit, Mac};
+use sha2::Sha256;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use wasmtime::component::Component;
 use wasmtime::{Cache, Config, Engine, InstanceAllocationStrategy, PoolingAllocationConfig};
+
+const ARTIFACT_ENVELOPE_MAGIC: &[u8; 4] = b"WCPA";
+const ARTIFACT_MAC_LEN: usize = 32;
+
+fn default_process_artifact_key() -> &'static [u8; 32] {
+    static KEY: OnceLock<[u8; 32]> = OnceLock::new();
+    KEY.get_or_init(|| {
+        let mut key = [0u8; 32];
+        key[..16].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
+        key[16..].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
+        key
+    })
+}
+
+fn compute_artifact_mac(key: &[u8; 32], payload: &[u8]) -> [u8; ARTIFACT_MAC_LEN] {
+    let mut mac =
+        <Hmac<Sha256> as KeyInit>::new_from_slice(key).expect("HMAC-SHA256 accepts 32-byte key");
+    mac.update(ARTIFACT_ENVELOPE_MAGIC);
+    mac.update(payload);
+    let result = mac.finalize().into_bytes();
+    let mut tag = [0u8; ARTIFACT_MAC_LEN];
+    tag.copy_from_slice(&result);
+    tag
+}
+
+pub fn wrap_authenticated_artifact(payload: &[u8], key: &[u8; 32]) -> Vec<u8> {
+    let tag = compute_artifact_mac(key, payload);
+    let mut out =
+        Vec::with_capacity(ARTIFACT_ENVELOPE_MAGIC.len() + ARTIFACT_MAC_LEN + payload.len());
+    out.extend_from_slice(ARTIFACT_ENVELOPE_MAGIC);
+    out.extend_from_slice(&tag);
+    out.extend_from_slice(payload);
+    out
+}
+
+pub fn unwrap_authenticated_artifact<'a>(
+    envelope: &'a [u8],
+    key: &[u8; 32],
+) -> Result<&'a [u8], PlatformError> {
+    let header_len = ARTIFACT_ENVELOPE_MAGIC.len() + ARTIFACT_MAC_LEN;
+    if envelope.len() < header_len || &envelope[..4] != ARTIFACT_ENVELOPE_MAGIC {
+        return Err(PlatformError::runtime(
+            "compiled artifact missing WCPA authentication envelope",
+        ));
+    }
+    let stored_tag = &envelope[4..header_len];
+    let payload = &envelope[header_len..];
+    let expected_tag = compute_artifact_mac(key, payload);
+    if !common::crypto::constant_time_eq(stored_tag, &expected_tag) {
+        return Err(PlatformError::runtime(
+            "compiled artifact HMAC authentication failed",
+        ));
+    }
+    Ok(payload)
+}
 
 fn configure_code_cache(
     config: &mut Config,
@@ -19,9 +77,28 @@ fn configure_code_cache(
             e
         ))
     })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&cache_dir_path, std::fs::Permissions::from_mode(0o700)).map_err(
+            |e| {
+                PlatformError::runtime(format!(
+                    "failed to restrict permissions on Wasmtime cache directory {}: {}",
+                    cache_dir_path.display(),
+                    e
+                ))
+            },
+        )?;
+    }
 
     let config_path = cache_dir_path.join("wasmtime-cache-config.toml");
-    let config_body = format!("[cache]\ndirectory = '{}'\n", cache_dir_path.display());
+    let escaped_dir = cache_dir_path
+        .to_string_lossy()
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
+        .replace('\r', "\\r");
+    let config_body = format!("[cache]\ndirectory = \"{escaped_dir}\"\n");
     std::fs::write(&config_path, config_body).map_err(|e| {
         PlatformError::runtime(format!(
             "failed to write Wasmtime cache config {}: {}",
@@ -100,24 +177,29 @@ pub fn build_engine(runtime: Option<&RuntimeSection>) -> Result<Engine, Platform
         .map_err(|e| PlatformError::runtime(format!("Failed to create Wasmtime Engine: {}", e)))
 }
 
-/// Compile raw `.wasm` bytes into a native artifact.
+/// Compile raw `.wasm` bytes into an HMAC-authenticated native artifact.
 /// This is CPU-intensive — run on a blocking thread (tokio::task::spawn_blocking).
-///
-/// Returns: serialized artifact bytes (store in redb).
 pub fn compile(engine: &Engine, wasm_bytes: &[u8]) -> Result<Vec<u8>, PlatformError> {
+    compile_authenticated(engine, wasm_bytes, default_process_artifact_key())
+}
+
+/// Compile raw `.wasm` bytes into an HMAC-authenticated native artifact using an explicit key.
+pub fn compile_authenticated(
+    engine: &Engine,
+    wasm_bytes: &[u8],
+    hmac_key: &[u8; 32],
+) -> Result<Vec<u8>, PlatformError> {
     let component = Component::new(engine, wasm_bytes)
         .map_err(|e| PlatformError::runtime(format!("compile error: {e}")))?;
 
-    // Serialize the compiled component to bytes (portable Artifact format).
     let artifact = component
         .serialize()
         .map_err(|e| PlatformError::runtime(format!("serialize error: {e}")))?;
 
-    Ok(artifact.to_vec())
+    Ok(wrap_authenticated_artifact(&artifact, hmac_key))
 }
 
-/// Deserialize a stored artifact back to a Component.
-/// This is near-instant (<1ms for most apps).
+/// Deserialize a stored artifact back to a Component after verifying its HMAC envelope.
 ///
 /// # Safety
 /// `artifact_bytes` must be produced by `compile()` with a compatible engine.
@@ -125,6 +207,45 @@ pub unsafe fn deserialize(
     engine: &Engine,
     artifact_bytes: &[u8],
 ) -> Result<Component, PlatformError> {
-    Component::deserialize(engine, artifact_bytes)
+    deserialize_authenticated(engine, artifact_bytes, default_process_artifact_key())
+}
+
+/// Verify the `WCPA` HMAC-SHA256 envelope before deserializing native machine code.
+///
+/// # Safety
+/// `artifact_bytes` must have been produced by `compile_authenticated()` with `hmac_key`
+/// and a compatible engine.
+pub unsafe fn deserialize_authenticated(
+    engine: &Engine,
+    artifact_bytes: &[u8],
+    hmac_key: &[u8; 32],
+) -> Result<Component, PlatformError> {
+    let payload = unwrap_authenticated_artifact(artifact_bytes, hmac_key)?;
+    Component::deserialize(engine, payload)
         .map_err(|e| PlatformError::runtime(format!("deserialize error: {e}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn authenticated_artifact_rejects_raw_and_tampered_bytes() {
+        let key = [0x42u8; 32];
+        let payload = b"compiled-elf-bytes";
+        let mut envelope = wrap_authenticated_artifact(payload, &key);
+        assert_eq!(
+            unwrap_authenticated_artifact(&envelope, &key).unwrap(),
+            payload
+        );
+
+        let last = envelope.len() - 1;
+        envelope[last] ^= 0xff;
+        assert!(unwrap_authenticated_artifact(&envelope, &key).is_err());
+
+        assert!(unwrap_authenticated_artifact(payload, &key).is_err());
+
+        let valid = wrap_authenticated_artifact(payload, &key);
+        assert!(unwrap_authenticated_artifact(&valid, &[0x99u8; 32]).is_err());
+    }
 }

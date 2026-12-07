@@ -6,6 +6,7 @@ use common::{error::PlatformError, types::AppConfig};
 use redb::{ReadableDatabase, ReadableTable};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+
 fn app_key(app: &str) -> String {
     hex::encode(Sha256::digest(app.as_bytes()))
 }
@@ -19,6 +20,7 @@ pub struct Revision {
     pub recorded_at_ms: u64,
     pub sequence: u64,
 }
+
 pub(crate) fn record(
     tx: &redb::WriteTransaction,
     config: &AppConfig,
@@ -69,6 +71,7 @@ pub(crate) fn record(
         .map_err(PlatformError::storage_source)?;
     Ok(())
 }
+
 impl Store {
     pub fn deployment_revision(
         &self,
@@ -80,6 +83,7 @@ impl Store {
             .map(|raw| serde_json::from_str(&raw).map_err(PlatformError::storage_source))
             .transpose()
     }
+
     pub fn deployment_history(
         &self,
         app: &str,
@@ -91,6 +95,7 @@ impl Store {
             .map(|(_, raw)| serde_json::from_str(&raw).map_err(PlatformError::storage_source))
             .collect()
     }
+
     pub fn deployment_history_before(
         &self,
         app: &str,
@@ -113,7 +118,7 @@ impl Store {
         let table = tx
             .open_table(SCHEMA_META)
             .map_err(PlatformError::storage_source)?;
-        table
+        let result = table
             .range(prefix.as_str()..end.as_str())
             .map_err(PlatformError::storage_source)?
             .rev()
@@ -122,8 +127,10 @@ impl Store {
                 let (_, raw) = e.map_err(PlatformError::storage_source)?;
                 serde_json::from_str(raw.value()).map_err(PlatformError::storage_source)
             })
-            .collect()
+            .collect();
+        result
     }
+
     pub fn meta_prefix(
         &self,
         prefix: &str,
@@ -142,7 +149,7 @@ impl Store {
             .open_table(SCHEMA_META)
             .map_err(PlatformError::storage_source)?;
         let end = format!("{prefix}\u{10ffff}");
-        table
+        let result = table
             .range(prefix..end.as_str())
             .map_err(PlatformError::storage_source)?
             .rev()
@@ -151,6 +158,7 @@ impl Store {
                 e.map(|(k, v)| (k.value().to_owned(), v.value().to_owned()))
                     .map_err(PlatformError::storage_source)
             })
-            .collect()
+            .collect();
+        result
     }
 }

@@ -35,7 +35,10 @@ pub(super) async fn resolve_effective_auth(
                     .and_then(|v| v.to_str().ok());
                 if let Some(key) = api_key {
                     let app_id = ctx.app_id.as_ref().map(|a| a.0.as_str()).unwrap_or("");
-                    let path = session.req_header().uri.path();
+                    let path = ctx
+                        .normalized_path
+                        .as_deref()
+                        .unwrap_or_else(|| session.req_header().uri.path());
                     if !proxy.gateway.validate_api_key(app_id, key, path).await {
                         crate::gateway::errors::send_gateway_error(
                             session,
@@ -109,6 +112,22 @@ pub(super) async fn authorize_request(
     endpoint_rule: Option<&common::types::EndpointRule>,
 ) -> PingoraResult<bool> {
     let Some(identity) = ctx.user_identity.as_ref() else {
+        // Fail closed when an endpoint rule mandates JWT scopes even if its
+        // effective auth policy did not produce a verified user identity.
+        if endpoint_rule.is_some_and(|rule| !rule.required_scopes.is_empty()) {
+            tracing::warn!(
+                "endpoint requires JWT scopes but no authenticated user identity is present"
+            );
+            proxy.gateway.metrics.authz_denied_total.inc();
+            crate::gateway::errors::send_gateway_error(
+                session,
+                403,
+                "forbidden",
+                "endpoint requires authenticated scopes",
+            )
+            .await?;
+            return Ok(true);
+        }
         return Ok(false);
     };
 

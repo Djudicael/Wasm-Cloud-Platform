@@ -68,6 +68,10 @@ pub(crate) fn merge_config(base: NodeConfig, overlay: NodeConfig) -> NodeConfig 
             ca_cert: overlay.nats.ca_cert.or(base.nats.ca_cert),
             client_cert: overlay.nats.client_cert.or(base.nats.client_cert),
             client_key: overlay.nats.client_key.or(base.nats.client_key),
+            auth_hmac_key_env: overlay
+                .nats
+                .auth_hmac_key_env
+                .or(base.nats.auth_hmac_key_env),
         },
         proxy: ProxySection {
             http_port: overlay.proxy.http_port,
@@ -120,6 +124,16 @@ pub(crate) fn merge_config(base: NodeConfig, overlay: NodeConfig) -> NodeConfig 
                     base.runtime.network_admission.denied_cidrs
                 } else {
                     overlay.runtime.network_admission.denied_cidrs
+                },
+                allowed_preopen_roots: if overlay
+                    .runtime
+                    .network_admission
+                    .allowed_preopen_roots
+                    .is_empty()
+                {
+                    base.runtime.network_admission.allowed_preopen_roots
+                } else {
+                    overlay.runtime.network_admission.allowed_preopen_roots
                 },
             },
             port_start: overlay.runtime.port_start,
@@ -389,6 +403,9 @@ pub(crate) fn apply_env_overrides(mut config: NodeConfig) -> NodeConfig {
     }
     if let Ok(v) = std::env::var("WASM_NODE_NATS_CLIENT_KEY") {
         config.nats.client_key = Some(v);
+    }
+    if let Ok(v) = std::env::var("WASM_NODE_NATS_AUTH_HMAC_KEY_ENV") {
+        config.nats.auth_hmac_key_env = Some(v);
     }
     if let Ok(v) = std::env::var("WASM_NODE_PROXY_HTTP_PORT") {
         if let Ok(port) = v.parse() {

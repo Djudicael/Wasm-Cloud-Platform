@@ -295,7 +295,7 @@ async fn liveness_probe(State(state): State<Arc<HealthState>>) -> Response {
     let response = NodeHealthReport {
         status,
         node_id: state.node_id.clone(),
-        timestamp: chrono::Utc::now().to_rfc3339(),
+        timestamp: jiff::Timestamp::now().to_string(),
         uptime_secs: state.started_at.elapsed().as_secs(),
         startup_complete: state
             .startup_complete
@@ -346,7 +346,7 @@ async fn readiness_probe(State(state): State<Arc<HealthState>>) -> Response {
             "rejecting requests — node at capacity".to_string()
         },
         latency_ms: None,
-        last_check: chrono::Utc::now().to_rfc3339(),
+        last_check: jiff::Timestamp::now().to_string(),
     });
 
     let status = compute_status_for_probe(&dependencies, ProbeType::Readiness);
@@ -354,7 +354,7 @@ async fn readiness_probe(State(state): State<Arc<HealthState>>) -> Response {
     let response = NodeHealthReport {
         status,
         node_id: state.node_id.clone(),
-        timestamp: chrono::Utc::now().to_rfc3339(),
+        timestamp: jiff::Timestamp::now().to_string(),
         uptime_secs: state.started_at.elapsed().as_secs(),
         startup_complete: state
             .startup_complete
@@ -398,7 +398,7 @@ async fn detailed_status(State(state): State<Arc<HealthState>>) -> Json<NodeHeal
             "rejecting requests — node at capacity".to_string()
         },
         latency_ms: None,
-        last_check: chrono::Utc::now().to_rfc3339(),
+        last_check: jiff::Timestamp::now().to_string(),
     });
 
     let status = compute_status_for_probe(&dependencies, ProbeType::Readiness);
@@ -406,7 +406,7 @@ async fn detailed_status(State(state): State<Arc<HealthState>>) -> Json<NodeHeal
     Json(NodeHealthReport {
         status,
         node_id: state.node_id.clone(),
-        timestamp: chrono::Utc::now().to_rfc3339(),
+        timestamp: jiff::Timestamp::now().to_string(),
         uptime_secs: state.started_at.elapsed().as_secs(),
         startup_complete: state
             .startup_complete

@@ -116,7 +116,7 @@ async fn execute(
     .map_err(|e| e.to_string())?;
     let mut store = Store::new(&context.engine, state);
     store.limiter(|s| &mut s.limiter);
-    configure_request_store(
+    configure_async_request_store(
         &mut store,
         context.config.fuel_quota,
         context.config.request_timeout_ms,

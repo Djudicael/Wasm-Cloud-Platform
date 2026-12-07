@@ -20,7 +20,7 @@ impl Store {
                 .open_table(HEALTH_PROBE_TABLE)
                 .map_err(|e| PlatformError::storage(format!("health probe open: {}", e)))?;
             table
-                .insert("probe", chrono::Utc::now().to_rfc3339().as_str())
+                .insert("probe", jiff::Timestamp::now().to_string().as_str())
                 .map_err(|e| PlatformError::storage(format!("health probe insert: {}", e)))?;
         }
 

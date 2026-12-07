@@ -56,7 +56,7 @@ fn route_response(path: &str) -> (u16, &'static str, String) {
 
 #[cfg(target_family = "wasm")]
 fn run_query() -> Result<String, String> {
-    wstd::runtime::block_on(execute_query(&database_url()))
+    wit_bindgen::block_on(execute_query(&database_url()))
 }
 
 #[cfg(not(target_family = "wasm"))]

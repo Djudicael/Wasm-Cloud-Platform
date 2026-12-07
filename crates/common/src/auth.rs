@@ -83,6 +83,22 @@ impl std::fmt::Debug for AuthConfig {
 
 /// Production bearer tokens are fixed-size random values, not human passwords
 /// or repository-local placeholders.
+/// Extract a non-empty bearer token from an RFC 7235 `Authorization` header
+/// value (`Bearer <token>`, case-insensitive scheme).
+pub fn extract_bearer_token(header: &str) -> Option<&str> {
+    let header = header.trim();
+    let (scheme, rest) = header.split_once(|c: char| c.is_ascii_whitespace())?;
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return None;
+    }
+    let token = rest.trim();
+    if token.is_empty() {
+        None
+    } else {
+        Some(token)
+    }
+}
+
 pub fn validate_production_bearer_token(label: &str, token: Option<&str>) -> Result<(), String> {
     let token = token.ok_or_else(|| format!("{label} is required in production"))?;
     if token.len() != 64 || !token.bytes().all(|byte| byte.is_ascii_hexdigit()) {
@@ -224,18 +240,7 @@ impl AuthConfig {
     /// Expected format: `Bearer <token>`
     /// Returns `None` if the header is missing or malformed.
     fn extract_bearer_token(header: Option<&str>) -> Option<String> {
-        let header = header?;
-        let prefix = "Bearer ";
-        if let Some(stripped) = header.strip_prefix(prefix) {
-            let token = stripped.trim().to_string();
-            if token.is_empty() {
-                None
-            } else {
-                Some(token)
-            }
-        } else {
-            None
-        }
+        header.and_then(extract_bearer_token).map(str::to_string)
     }
 
     /// Validate the auth configuration at startup.
@@ -468,6 +473,18 @@ mod tests {
     fn test_extract_bearer_token_with_whitespace() {
         let result = AuthConfig::extract_bearer_token(Some("Bearer   abc123  "));
         assert_eq!(result, Some("abc123".to_string()));
+    }
+
+    #[test]
+    fn test_extract_bearer_token_case_insensitive_scheme() {
+        assert_eq!(
+            AuthConfig::extract_bearer_token(Some("bearer abc123")),
+            Some("abc123".to_string())
+        );
+        assert_eq!(
+            AuthConfig::extract_bearer_token(Some("BEARER\tabc123")),
+            Some("abc123".to_string())
+        );
     }
 
     #[test]

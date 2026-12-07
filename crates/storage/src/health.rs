@@ -39,7 +39,7 @@ impl RedbHealthChecker {
             status,
             message,
             latency_ms: Some(latency_ms),
-            last_check: chrono::Utc::now().to_rfc3339(),
+            last_check: jiff::Timestamp::now().to_string(),
         }
     }
 }
@@ -68,7 +68,7 @@ pub fn check_disk_space(
         status,
         message,
         latency_ms: None,
-        last_check: chrono::Utc::now().to_rfc3339(),
+        last_check: jiff::Timestamp::now().to_string(),
     }
 }
 

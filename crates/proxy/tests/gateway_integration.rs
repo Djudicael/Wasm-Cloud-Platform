@@ -71,8 +71,8 @@ async fn test_full_gateway_pipeline_authenticated_route() {
         "sub": "user-123",
         "iss": "https://test-issuer.example.com",
         "aud": "test-audience",
-        "exp": (chrono::Utc::now() + chrono::Duration::hours(1)).timestamp(),
-        "iat": chrono::Utc::now().timestamp(),
+        "exp": (jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1)).as_second(),
+        "iat": jiff::Timestamp::now().as_second(),
     });
     let token = create_test_jwt(&claims, kid, &encoding_key);
 
@@ -87,8 +87,8 @@ async fn test_full_gateway_pipeline_authenticated_route() {
         "sub": "user-123",
         "iss": "https://test-issuer.example.com",
         "aud": "test-audience",
-        "exp": (chrono::Utc::now() - chrono::Duration::hours(1)).timestamp(),
-        "iat": (chrono::Utc::now() - chrono::Duration::hours(2)).timestamp(),
+        "exp": (jiff::Timestamp::now() - jiff::SignedDuration::from_hours(1)).as_second(),
+        "iat": (jiff::Timestamp::now() - jiff::SignedDuration::from_hours(2)).as_second(),
     });
     let expired_token = create_test_jwt(&expired_claims, kid, &encoding_key);
     let result = provider.validate_token(&expired_token).await;
@@ -99,8 +99,8 @@ async fn test_full_gateway_pipeline_authenticated_route() {
         "sub": "user-123",
         "iss": "https://test-issuer.example.com",
         "aud": "wrong-audience",
-        "exp": (chrono::Utc::now() + chrono::Duration::hours(1)).timestamp(),
-        "iat": chrono::Utc::now().timestamp(),
+        "exp": (jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1)).as_second(),
+        "iat": jiff::Timestamp::now().as_second(),
     });
     let wrong_aud_token = create_test_jwt(&wrong_aud_claims, kid, &encoding_key);
     let result = provider.validate_token(&wrong_aud_token).await;
@@ -253,7 +253,7 @@ async fn test_full_gateway_pipeline_rate_limit_distributed() {
     let entry = proxy::gateway::distributed_limiter::RateLimitEntry::new(
         "node-1".to_string(),
         10,
-        chrono::Utc::now().timestamp_millis(),
+        jiff::Timestamp::now().as_millisecond(),
     );
     let json = serde_json::to_string(&entry).unwrap();
     let deserialized: proxy::gateway::distributed_limiter::RateLimitEntry =

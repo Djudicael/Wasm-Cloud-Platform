@@ -1,4 +1,4 @@
-use common::auth::AuthConfig;
+use common::auth::{validate_production_bearer_token, AuthConfig};
 use serde::Deserialize;
 
 /// Request body for token rotation endpoint.
@@ -38,6 +38,48 @@ pub fn validate_rotation_request(req: &RotateTokenRequest) -> Result<String, Str
             "new token must be at least 16 characters (got {})",
             new_token.len()
         ));
+    }
+
+    if new_token
+        .bytes()
+        .any(|b| b <= 0x20 || b == 0x7f || !b.is_ascii())
+    {
+        return Err("new token must contain only printable non-whitespace ASCII characters".into());
+    }
+
+    if let Some(first) = new_token.chars().next() {
+        if new_token.chars().all(|c| c == first) {
+            return Err("new token must not be a repeated-character placeholder".into());
+        }
+    }
+
+    Ok(new_token)
+}
+
+/// Validate a token rotation request against the current [`AuthConfig`].
+///
+/// Enforces production bearer-token strength when `require_production_strength`
+/// is true, and prevents setting `read_token` equal to `write_token`.
+pub fn validate_rotation_against_current(
+    req: &RotateTokenRequest,
+    current: &AuthConfig,
+    require_production_strength: bool,
+) -> Result<String, String> {
+    let new_token = validate_rotation_request(req)?;
+
+    if require_production_strength {
+        validate_production_bearer_token(&req.token_type, Some(&new_token))?;
+    }
+
+    let other_token = match req.token_type.as_str() {
+        "read" => current.write_token.as_deref(),
+        "write" => current.read_token.as_deref(),
+        _ => None,
+    };
+    if let Some(other) = other_token {
+        if common::crypto::constant_time_eq(new_token.as_bytes(), other.as_bytes()) {
+            return Err("read_token and write_token must be distinct".to_string());
+        }
     }
 
     Ok(new_token)
@@ -120,5 +162,39 @@ mod redaction_tests {
         let output = format!("{request:?}");
         assert!(!output.contains(sentinel));
         assert!(output.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn rotation_against_current_rejects_duplicate_and_weak_prod_tokens() {
+        let read = AuthConfig::generate_token();
+        let write = AuthConfig::generate_token();
+        let cfg = AuthConfig {
+            enabled: true,
+            read_token: Some(read.clone()),
+            write_token: Some(write.clone()),
+            ..Default::default()
+        };
+
+        // Rotating read_token to equal write_token must fail
+        let dup = RotateTokenRequest {
+            token_type: "read".to_string(),
+            new_token: Some(write),
+        };
+        assert!(validate_rotation_against_current(&dup, &cfg, false).is_err());
+
+        // Weak non-64-hex token fails when production strength is required
+        let weak = RotateTokenRequest {
+            token_type: "write".to_string(),
+            new_token: Some("short_but_over_16_chars".to_string()),
+        };
+        assert!(validate_rotation_against_current(&weak, &cfg, true).is_err());
+        assert!(validate_rotation_against_current(&weak, &cfg, false).is_ok());
+
+        // Repeated character placeholder fails even outside production
+        let repeated = RotateTokenRequest {
+            token_type: "write".to_string(),
+            new_token: Some("a".repeat(64)),
+        };
+        assert!(validate_rotation_against_current(&repeated, &cfg, false).is_err());
     }
 }

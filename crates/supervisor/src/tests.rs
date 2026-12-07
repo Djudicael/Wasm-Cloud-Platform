@@ -1181,6 +1181,7 @@ async fn restrictive_network_contract_is_enforced_at_supervisor_admission() {
         .configure_network_admission(common::policy::NetworkAdmissionConfig {
             protected_namespaces: vec!["agents".into()],
             denied_cidrs: vec!["172.20.0.10/32".into()],
+            allowed_preopen_roots: Vec::new(),
         })
         .unwrap();
     let mut app = AppConfig::default_for(AppId::new_namespaced("agents", "harness", "v1"));

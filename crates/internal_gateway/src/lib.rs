@@ -1,6 +1,6 @@
 use axum::{
     extract::{ConnectInfo, State},
-    http::{HeaderMap, Request, StatusCode, Uri},
+    http::{HeaderMap, HeaderName, Request, StatusCode, Uri},
     response::Response,
     routing::any,
     Router,
@@ -9,10 +9,13 @@ use futures::future::BoxFuture;
 use hyper::body::Incoming;
 use hyper::client::conn::{http1, http2};
 use hyper_util::rt::{TokioExecutor, TokioIo};
+use proxy::gateway::path::{
+    find_most_specific_endpoint_rule, normalize_request_path, path_with_query,
+};
 use proxy::service::DEFAULT_MAX_BODY_SIZE_BYTES;
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use std::time::Instant;
 use supervisor::audit::{write_audit_event, AuditEvent, AuditEventType};
@@ -27,6 +30,51 @@ mod tests;
 
 /// Default request timeout for forwarded requests (30 seconds).
 const FORWARDING_TIMEOUT: Duration = Duration::from_secs(30);
+
+fn cached_audit_log_path() -> &'static str {
+    static PATH: OnceLock<String> = OnceLock::new();
+    PATH.get_or_init(|| {
+        std::env::var("WASM_NODE_AUDIT_LOG")
+            .unwrap_or_else(|_| "/var/log/wasm-node/audit.jsonl".to_string())
+    })
+}
+
+fn cached_node_id() -> &'static str {
+    static NODE_ID: OnceLock<String> = OnceLock::new();
+    NODE_ID.get_or_init(|| std::env::var("NODE_ID").unwrap_or_else(|_| "unknown".to_string()))
+}
+
+/// Remove RFC 9110 §7.6.1 hop-by-hop headers (plus any headers listed in the
+/// `Connection` header) before forwarding upstream, including over h2c where
+/// hop-by-hop headers are protocol errors.
+fn strip_hop_by_hop_headers(headers: &mut HeaderMap) {
+    let mut connection_tokens: Vec<HeaderName> = Vec::new();
+    for val in headers.get_all(http::header::CONNECTION) {
+        if let Ok(s) = val.to_str() {
+            for token in s.split(',') {
+                let trimmed = token.trim();
+                if let Ok(name) = HeaderName::from_bytes(trimmed.as_bytes()) {
+                    connection_tokens.push(name);
+                }
+            }
+        }
+    }
+    for name in connection_tokens {
+        headers.remove(&name);
+    }
+    for header in [
+        "connection",
+        "keep-alive",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "te",
+        "trailer",
+        "transfer-encoding",
+        "upgrade",
+    ] {
+        headers.remove(header);
+    }
+}
 
 #[derive(Clone)]
 struct GatewayConnectInfo {
@@ -151,7 +199,8 @@ pub struct InternalGateway {
     /// Loopback TCP port to bind for east-west traffic.
     pub bind_port: u16,
 
-    /// Maximum accepted request body size, enforced via Content-Length when present.
+    /// Maximum accepted request body size, enforced via both `Content-Length`
+    /// and bounded streaming reads.
     pub max_body_size_bytes: usize,
 
     /// Callback to trigger a cold-start when the target app has no running instances.
@@ -228,10 +277,7 @@ impl InternalGateway {
             .with_state(state.clone());
 
         let listener = TcpListener::bind(bind_addr).await?;
-        tracing::info!(
-            %bind_addr,
-            "internal gateway listening"
-        );
+        tracing::info!(%bind_addr, "internal gateway listening");
 
         axum::serve(
             IdentityListener {
@@ -369,11 +415,12 @@ async fn forward_with_budget(
     endpoint: supervisor::network::RegisteredEndpoint,
     method: http::Method,
     path_and_query: String,
-    headers: HeaderMap,
+    mut headers: HeaderMap,
     body: axum::body::Body,
     target_app_name: &str,
     budget: Duration,
 ) -> Result<Response<axum::body::Body>, StatusCode> {
+    strip_hop_by_hop_headers(&mut headers);
     // One absolute deadline spans connect, handshake, request and first response
     // headers. It is never reset between phases. The caller can cancel earlier.
     let deadline = tokio::time::Instant::now() + budget;
@@ -471,7 +518,15 @@ async fn proxy_handler(
     let start_time = std::time::Instant::now();
     let peer_addr = connection.peer;
     let method = req.method().clone();
-    let path = req.uri().path().to_string();
+    let raw_path = req.uri().path();
+    let path = normalize_request_path(raw_path).map_err(|reason| {
+        tracing::warn!(
+            raw_path,
+            reason,
+            "[INTERNAL-GW] rejecting malformed request path"
+        );
+        StatusCode::BAD_REQUEST
+    })?;
     let req_method_str = method.as_str().to_string();
 
     if let Some(content_length) = req
@@ -685,15 +740,8 @@ async fn proxy_handler(
         .map(|cfg| cfg.auth.clone())
         .unwrap_or(proxy::gateway::config::AuthPolicy::None);
 
-    let req_path = req.uri().path();
     let endpoint_rule = route_config.as_ref().and_then(|cfg| {
-        cfg.endpoints.iter().find(|e| {
-            req_path.starts_with(&e.path)
-                && (e.methods.is_empty()
-                    || e.methods
-                        .iter()
-                        .any(|m| m.eq_ignore_ascii_case(req_method_str.as_str())))
-        })
+        find_most_specific_endpoint_rule(&cfg.endpoints, &path, req_method_str.as_str())
     });
 
     let mut user_identity: Option<proxy::gateway::oidc::UserIdentity> = None;
@@ -701,13 +749,20 @@ async fn proxy_handler(
     if let Some(rule) = endpoint_rule {
         match &rule.auth {
             common::types::EndpointAuth::ApiKey => {
+                if !rule.required_scopes.is_empty() {
+                    tracing::warn!(
+                        path = %path,
+                        "[INTERNAL-GW] endpoint requires JWT scopes but uses ApiKey auth - failing closed"
+                    );
+                    return Err(StatusCode::FORBIDDEN);
+                }
                 let api_key = sanitized_headers
                     .get("x-api-key")
                     .and_then(|v| v.to_str().ok());
                 if let Some(key) = api_key {
                     if !gw
                         .gateway_config
-                        .validate_api_key(&target_app_id.0, key, req_path)
+                        .validate_api_key(&target_app_id.0, key, &path)
                         .await
                     {
                         return Err(StatusCode::UNAUTHORIZED);
@@ -734,6 +789,12 @@ async fn proxy_handler(
                             return Err(StatusCode::FORBIDDEN);
                         }
                         user_identity = Some(identity);
+                    } else if !rule.required_scopes.is_empty() {
+                        tracing::warn!(
+                            path = %path,
+                            "[INTERNAL-GW] endpoint requires JWT scopes with AuthPolicy::None - failing closed"
+                        );
+                        return Err(StatusCode::FORBIDDEN);
                     }
                 }
             }
@@ -796,11 +857,21 @@ async fn proxy_handler(
     }
 
     let (parts, body) = req.into_parts();
-    let path_and_query = parts
-        .uri
-        .path_and_query()
-        .map(|p| p.as_str().to_string())
-        .unwrap_or_else(|| "/".to_string());
+    // Enforce max_body_size_bytes even for chunked / HTTP/2 streaming requests
+    // that omit or understate Content-Length.
+    let bounded_body_bytes = axum::body::to_bytes(body, gw.max_body_size_bytes)
+        .await
+        .map_err(|err| {
+            tracing::warn!(
+                error = %err,
+                max = gw.max_body_size_bytes,
+                "[INTERNAL-GW] request body exceeded limit or failed to read"
+            );
+            StatusCode::PAYLOAD_TOO_LARGE
+        })?;
+    let bounded_body = axum::body::Body::from(bounded_body_bytes);
+
+    let path_and_query = path_with_query(&path, parts.uri.query());
 
     let mut forwarded_headers = sanitized_headers.clone();
     proxy::gateway::identity::write_user_identity(&mut forwarded_headers, user_identity.as_ref());
@@ -827,7 +898,7 @@ async fn proxy_handler(
         method.clone(),
         path_and_query,
         forwarded_headers,
-        body,
+        bounded_body,
         target_app_name,
     )
     .await
@@ -846,8 +917,7 @@ async fn proxy_handler(
     };
 
     let latency_ms = start_time.elapsed().as_millis() as u64;
-    let audit_path = std::env::var("WASM_NODE_AUDIT_LOG")
-        .unwrap_or_else(|_| "/var/log/wasm-node/audit.jsonl".to_string());
+    let audit_path = cached_audit_log_path();
 
     let event_type = if result.is_err() {
         if caller_identity.namespace != target_namespace {
@@ -860,8 +930,8 @@ async fn proxy_handler(
     };
 
     let event = AuditEvent {
-        timestamp: chrono::Utc::now().timestamp_millis() as u64,
-        node_id: std::env::var("NODE_ID").unwrap_or_else(|_| "unknown".to_string()),
+        timestamp: jiff::Timestamp::now().as_millisecond() as u64,
+        node_id: cached_node_id().to_string(),
         event_type,
         actor: caller_identity.app_id.clone(),
         app_id: format!("{}/{}", target_namespace, target_app_name),
@@ -879,7 +949,9 @@ async fn proxy_handler(
             "status_code": result.as_ref().map(|r| r.status().as_u16()).unwrap_or(0),
         }),
     };
-    write_audit_event(&audit_path, &event);
+    drop(tokio::task::spawn_blocking(move || {
+        write_audit_event(audit_path, &event);
+    }));
 
     result
 }

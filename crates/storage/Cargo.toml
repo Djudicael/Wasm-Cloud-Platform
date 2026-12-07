@@ -11,7 +11,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
-chrono = { workspace = true }
+jiff = { workspace = true }
 common = { version = "0.1.0", path = "../common" }
 axum = { workspace = true }
 sha2 = { workspace = true }
@@ -31,5 +31,8 @@ winapi = { version = "0.3.9", features = ["fileapi", "minwindef"] }
 [dev-dependencies]
 tempfile = "3.27.0"
 tokio = { workspace = true, features = ["full"] }
-reqwest = { version = "0.13.4", features = ["rustls", "json"], default-features = false }
+reqwest = { version = "0.13.5", features = [
+    "rustls",
+    "json",
+], default-features = false }
 messaging = { version = "0.1.0", path = "../messaging" }

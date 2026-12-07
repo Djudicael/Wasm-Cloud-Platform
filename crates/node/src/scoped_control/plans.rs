@@ -281,6 +281,32 @@ fn configuration(
     {
         return Err(StatusCode::FORBIDDEN);
     }
+    // Validate every filesystem preopen against the node-level allow-list.
+    if let Some(paths) = c
+        .policy
+        .as_ref()
+        .and_then(|p| p.filesystem.as_ref())
+        .and_then(|fs| fs.allowed_paths.as_ref())
+    {
+        for path in paths {
+            common::policy::validate_preopen_path_under_roots(
+                path,
+                &state.dispatcher.allowed_preopen_roots,
+            )
+            .map_err(|_| StatusCode::FORBIDDEN)?;
+        }
+    }
+    // Scoped Deploy grants must never widen filesystem or network policy
+    // relative to the existing application configuration.
+    if matches!(
+        change,
+        Change::Deploy {
+            config: Some(_),
+            ..
+        }
+    ) {
+        enforce_scoped_policy_non_widening(existing.as_ref(), &c)?;
+    }
     state
         .dispatcher
         .supervisor
@@ -291,6 +317,116 @@ fn configuration(
         .validate_local_placement(&c)
         .map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)?;
     Ok(c)
+}
+
+fn network_profile_restrictiveness(profile: Option<common::policy::NetworkProfile>) -> u8 {
+    use common::policy::NetworkProfile;
+    match profile {
+        Some(NetworkProfile::Isolated) => 3,
+        Some(NetworkProfile::MeshOnly) => 2,
+        Some(NetworkProfile::EgressAllowlist) => 1,
+        None => 0,
+    }
+}
+
+fn enforce_scoped_policy_non_widening(
+    existing: Option<&AppConfig>,
+    proposed: &AppConfig,
+) -> Result<(), StatusCode> {
+    let next_policy = proposed
+        .policy
+        .clone()
+        .unwrap_or_default()
+        .resolve(0)
+        .map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)?;
+
+    let Some(base) = existing else {
+        // Initial scoped deploy without an operator-created base config may
+        // not request host filesystem preopens or create/delete capabilities.
+        if !next_policy.filesystem.allowed_paths.is_empty()
+            || next_policy.filesystem.allow_file_create
+            || next_policy.filesystem.allow_file_delete
+        {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        return Ok(());
+    };
+
+    let base_policy = base
+        .policy
+        .clone()
+        .unwrap_or_default()
+        .resolve(0)
+        .map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)?;
+
+    // Filesystem policy must not widen.
+    let base_fs = &base_policy.filesystem;
+    let next_fs = &next_policy.filesystem;
+    if (next_fs.allow_file_create && !base_fs.allow_file_create)
+        || (next_fs.allow_file_delete && !base_fs.allow_file_delete)
+        || (base_fs.max_fs_write_bytes > 0
+            && (next_fs.max_fs_write_bytes == 0
+                || next_fs.max_fs_write_bytes > base_fs.max_fs_write_bytes))
+    {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let allowed_existing_paths: BTreeSet<&str> =
+        base_fs.allowed_paths.iter().map(String::as_str).collect();
+    if next_fs
+        .allowed_paths
+        .iter()
+        .any(|p| !allowed_existing_paths.contains(p.as_str()))
+    {
+        return Err(StatusCode::FORBIDDEN);
+    }
+
+    // Network policy must not widen.
+    let base_net = &base_policy.network;
+    let next_net = &next_policy.network;
+    if network_profile_restrictiveness(next_net.profile)
+        < network_profile_restrictiveness(base_net.profile)
+    {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    if (next_net.allow_outbound_tcp && !base_net.allow_outbound_tcp)
+        || (next_net.allow_outbound_udp && !base_net.allow_outbound_udp)
+        || (next_net.allow_dns && !base_net.allow_dns)
+    {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let base_denied: BTreeSet<&str> = base_net.denied_cidrs.iter().map(String::as_str).collect();
+    let next_denied: BTreeSet<&str> = next_net.denied_cidrs.iter().map(String::as_str).collect();
+    if !base_denied.is_subset(&next_denied) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    if !base_net.allowed_http_hosts.is_empty() {
+        let base_hosts: BTreeSet<&str> = base_net
+            .allowed_http_hosts
+            .iter()
+            .map(String::as_str)
+            .collect();
+        if next_net.allowed_http_hosts.is_empty()
+            || next_net
+                .allowed_http_hosts
+                .iter()
+                .any(|h| !base_hosts.contains(h.as_str()))
+        {
+            return Err(StatusCode::FORBIDDEN);
+        }
+    }
+    if !base_net.allowed_tcp_endpoints.is_empty() {
+        let base_eps: BTreeSet<_> = base_net.allowed_tcp_endpoints.iter().copied().collect();
+        if next_net.allowed_tcp_endpoints.is_empty()
+            || next_net
+                .allowed_tcp_endpoints
+                .iter()
+                .any(|ep| !base_eps.contains(ep))
+        {
+            return Err(StatusCode::FORBIDDEN);
+        }
+    }
+
+    Ok(())
 }
 fn validate_change(
     state: &Control,

@@ -217,27 +217,40 @@ pub fn remove_tap(tap_name: &str) -> Result<()> {
 ///
 /// This adds an iptables MASQUERADE rule for the bridge subnet.
 /// Required if microVMs need to download artifacts or reach external NATS.
+fn ensure_iptables_rule(table: Option<&str>, rule_spec: &[&str]) -> Result<()> {
+    let mut check = Command::new("iptables");
+    if let Some(t) = table {
+        check.args(["-t", t]);
+    }
+    check.arg("-C").args(rule_spec);
+    if check.output().is_ok_and(|out| out.status.success()) {
+        return Ok(());
+    }
+    let mut append = Command::new("iptables");
+    if let Some(t) = table {
+        append.args(["-t", t]);
+    }
+    append.arg("-A").args(rule_spec);
+    run(&mut append)
+}
+
 pub fn enable_nat(bridge_name: &str, subnet: &str) -> Result<()> {
     info!(%bridge_name, %subnet, "Enabling NAT for microVMs");
-
-    run(Command::new("iptables").args([
-        "-t",
-        "nat",
-        "-A",
-        "POSTROUTING",
-        "-s",
-        subnet,
-        "!",
-        "-o",
-        bridge_name,
-        "-j",
-        "MASQUERADE",
-    ]))?;
-
-    // Allow forwarding from bridge
-    run(Command::new("iptables").args(["-A", "FORWARD", "-i", bridge_name, "-j", "ACCEPT"]))?;
-    run(Command::new("iptables").args(["-A", "FORWARD", "-o", bridge_name, "-j", "ACCEPT"]))?;
-
+    ensure_iptables_rule(
+        Some("nat"),
+        &[
+            "POSTROUTING",
+            "-s",
+            subnet,
+            "!",
+            "-o",
+            bridge_name,
+            "-j",
+            "MASQUERADE",
+        ],
+    )?;
+    ensure_iptables_rule(None, &["FORWARD", "-i", bridge_name, "-j", "ACCEPT"])?;
+    ensure_iptables_rule(None, &["FORWARD", "-o", bridge_name, "-j", "ACCEPT"])?;
     info!("NAT enabled");
     Ok(())
 }

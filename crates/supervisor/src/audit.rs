@@ -145,7 +145,7 @@ pub fn log_policy_violation(
     denial_reason: &str,
 ) {
     let event = AuditEvent {
-        timestamp: chrono::Utc::now().timestamp_millis() as u64,
+        timestamp: jiff::Timestamp::now().as_millisecond() as u64,
         node_id: std::env::var("NODE_ID").unwrap_or_default(),
         event_type: AuditEventType::PolicyViolation,
         actor: "wasi_policy_enforcer".to_string(),

@@ -438,6 +438,22 @@ fn resolve_persisted_seal_key(
                 .as_ref()
                 .ok_or_else(|| anyhow::anyhow!("runtime.key_source=file requires runtime.key_file"))?;
 
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let meta = std::fs::metadata(key_file).map_err(|e| {
+                    anyhow::anyhow!("failed to stat key file {}: {}", key_file, e)
+                })?;
+                let mode = meta.permissions().mode() & 0o777;
+                if mode & 0o077 != 0 {
+                    anyhow::bail!(
+                        "key file {} has insecure permissions {:04o}; expected owner-only (0600 or 0400)",
+                        key_file,
+                        mode
+                    );
+                }
+            }
+
             let bytes = std::fs::read(key_file)
                 .map_err(|e| anyhow::anyhow!("failed to read key file {}: {}", key_file, e))?;
             tracing::info!(path = %key_file, "loaded KEK seal key from key file");
@@ -527,13 +543,12 @@ fn load_or_create_persisted_kek(
             symm_key_from_exact_32(&plaintext, "persisted sealed KEK")
         }
         None => {
-            let initial_kek = symm_key_from_exact_32(
-                seal_key.as_bytes(),
-                "configured file/env key source initial KEK",
-            )?;
+            let initial_kek = secrets::crypto::SymmetricKey::generate();
             let sealed = seal_kek_blob(seal_key, initial_kek.as_bytes())?;
             store.save_kek(&sealed)?;
-            tracing::info!("initialized sealed KEK in redb from configured key source");
+            tracing::info!(
+                "initialized random sealed KEK in redb wrapped under configured seal key"
+            );
             Ok(initial_kek)
         }
     }
@@ -967,7 +982,7 @@ impl proxy::health::DependencyChecker for EbpfDependencyChecker {
             status,
             message,
             latency_ms: None,
-            last_check: chrono::Utc::now().to_rfc3339(),
+            last_check: jiff::Timestamp::now().to_string(),
         }
     }
 }
@@ -1547,6 +1562,13 @@ async fn main() -> anyhow::Result<()> {
         messaging::NatsBus::connect(&config.nats.url).await?
     };
     bus.set_node_id(config.node.node_id.clone());
+    if let Some(hmac_env) = config.nats.auth_hmac_key_env.as_deref() {
+        let key = load_kek_from_env_spec(&format!("env:{hmac_env}"))?;
+        let mut key_bytes = [0u8; 32];
+        key_bytes.copy_from_slice(key.as_bytes());
+        bus.set_hmac_key(key_bytes);
+        info!(env = %hmac_env, "enabled NATS control-plane HMAC-SHA256 envelope authentication");
+    }
     info!("NATS connected");
 
     bus.setup_jetstream().await?;
@@ -1807,6 +1829,13 @@ async fn main() -> anyhow::Result<()> {
         artifact_server_url: artifact_server_url.clone(),
         artifact_transfer_authority: artifact_transfer_authority.clone(),
         upgrade_signing_public_key: config.runtime.upgrade_signing_public_key.clone(),
+        allowed_preopen_roots: config
+            .runtime
+            .network_admission
+            .allowed_preopen_roots
+            .clone(),
+        production_environment: config.node.environment
+            == common::config::DeploymentEnvironment::Production,
         secret_provider: secret_provider.clone(),
         secret_transport_keypair: secret_transport_keypair.clone(),
         bootstrap_session: bootstrap_session.clone(),
@@ -2254,7 +2283,7 @@ async fn main() -> anyhow::Result<()> {
                         "rejecting requests - node at capacity".to_string()
                     },
                     latency_ms: None,
-                    last_check: chrono::Utc::now().to_rfc3339(),
+                    last_check: jiff::Timestamp::now().to_string(),
                 });
 
                 let status = proxy::health::compute_status_for_probe(
@@ -2265,7 +2294,7 @@ async fn main() -> anyhow::Result<()> {
                 let report = common::health::NodeHealthReport {
                     status,
                     node_id: hs.node_id.clone(),
-                    timestamp: chrono::Utc::now().to_rfc3339(),
+                    timestamp: jiff::Timestamp::now().to_string(),
                     uptime_secs: hs.started_at.elapsed().as_secs(),
                     startup_complete: hs
                         .startup_complete
@@ -2366,7 +2395,7 @@ async fn main() -> anyhow::Result<()> {
                 supervisor::audit::AuditEventType::AdminApiCall
             };
             let event = supervisor::audit::AuditEvent {
-                timestamp: chrono::Utc::now().timestamp_millis() as u64,
+                timestamp: jiff::Timestamp::now().as_millisecond() as u64,
                 node_id: info.node_id.clone(),
                 event_type,
                 actor: format!("admin:{}", info.token_type),
@@ -3196,6 +3225,8 @@ async fn main() -> anyhow::Result<()> {
                 let node_id = config.node.node_id.clone();
                 let cluster_node_stale_after_secs = config.health.cluster_node_stale_after_secs;
                 let bus = bus.clone();
+                let allowed_preopen_roots = config.runtime.network_admission.allowed_preopen_roots.clone();
+                let deploy_intent_prod = production_environment;
                 move |axum::Json(body): axum::Json<common::deploy::DeployIntentRequest>| {
                     let store = store.clone();
                     let secret_provider = secret_provider.clone();
@@ -3203,6 +3234,7 @@ async fn main() -> anyhow::Result<()> {
                     let artifact_transfer_authority = artifact_transfer_authority.clone();
                     let node_id = node_id.clone();
                     let bus = bus.clone();
+                    let allowed_preopen_roots = allowed_preopen_roots.clone();
                     let cluster_node_stale_after_secs = cluster_node_stale_after_secs;
                     async move {
                         match handlers::process_deploy_intent(
@@ -3214,6 +3246,8 @@ async fn main() -> anyhow::Result<()> {
                                 node_id: &node_id,
                                 cluster_node_stale_after_secs,
                                 bus: &bus,
+                                allowed_preopen_roots: &allowed_preopen_roots,
+                                production_environment: deploy_intent_prod,
                             },
                             body,
                         )
@@ -3600,8 +3634,13 @@ async fn main() -> anyhow::Result<()> {
                         }
                     };
 
-                    // Validate the rotation request
-                    let new_token = match proxy::auth_middleware::validate_rotation_request(&req) {
+                    // Apply the rotation under lock while validating against current tokens
+                    let mut config = auth_config.write().await;
+                    let new_token = match proxy::auth_middleware::validate_rotation_against_current(
+                        &req,
+                        &config,
+                        rotate_disabled,
+                    ) {
                         Ok(t) => t,
                         Err(e) => {
                             return (
@@ -3613,9 +3652,6 @@ async fn main() -> anyhow::Result<()> {
                             );
                         }
                     };
-
-                    // Apply the rotation
-                    let mut config = auth_config.write().await;
                     match req.token_type.as_str() {
                         "read" => {
                             config.read_token = Some(new_token.clone());
@@ -3635,7 +3671,7 @@ async fn main() -> anyhow::Result<()> {
 
                     // Audit log the rotation
                     let audit_event = supervisor::audit::AuditEvent {
-                        timestamp: chrono::Utc::now().timestamp_millis() as u64,
+                        timestamp: jiff::Timestamp::now().as_millisecond() as u64,
                         node_id,
                         event_type: supervisor::audit::AuditEventType::TokenRotated,
                         actor: "admin:write_token".to_string(),
@@ -3724,6 +3760,12 @@ async fn main() -> anyhow::Result<()> {
                 let node_id = config.node.node_id.clone();
                 let cluster_node_stale_after_secs = config.health.cluster_node_stale_after_secs;
                 let bus = bus.clone();
+                let allowed_preopen_roots = config
+                    .runtime
+                    .network_admission
+                    .allowed_preopen_roots
+                    .clone();
+                let deploy_intent_prod = production_environment;
                 move |axum::Json(body): axum::Json<common::deploy::DeployIntentRequest>| {
                     let store = store.clone();
                     let secret_provider = secret_provider.clone();
@@ -3731,6 +3773,7 @@ async fn main() -> anyhow::Result<()> {
                     let artifact_transfer_authority = artifact_transfer_authority.clone();
                     let node_id = node_id.clone();
                     let bus = bus.clone();
+                    let allowed_preopen_roots = allowed_preopen_roots.clone();
                     let cluster_node_stale_after_secs = cluster_node_stale_after_secs;
                     async move {
                         match handlers::process_deploy_intent(
@@ -3742,6 +3785,8 @@ async fn main() -> anyhow::Result<()> {
                                 node_id: &node_id,
                                 cluster_node_stale_after_secs,
                                 bus: &bus,
+                                allowed_preopen_roots: &allowed_preopen_roots,
+                                production_environment: deploy_intent_prod,
                             },
                             body,
                         )

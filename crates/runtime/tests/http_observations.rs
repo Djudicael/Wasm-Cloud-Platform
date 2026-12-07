@@ -31,13 +31,16 @@ fn schedule() -> ScheduleTrigger {
 async fn start(p3: bool, delayed: bool) -> (HttpServerInstance, SocketAddr, Samples) {
     let target = std::env::var("CARGO_TARGET_DIR")
         .expect("set CARGO_TARGET_DIR to the explicitly built fixture target");
-    let fixture = std::path::Path::new(&target)
-        .join("wasm32-wasip2/debug")
-        .join(if p3 {
-            "http_p3_probe.wasm"
+    let fixture = if p3 {
+        let p3_path = std::path::Path::new(&target).join("wasm32-wasip3/debug/http_p3_probe.wasm");
+        if p3_path.exists() {
+            p3_path
         } else {
-            "http_hello_component.wasm"
-        });
+            std::path::Path::new(&target).join("wasm32-wasip2/debug/http_p3_probe.wasm")
+        }
+    } else {
+        std::path::Path::new(&target).join("wasm32-wasip2/debug/http_hello_component.wasm")
+    };
     let wasm = std::fs::read(&fixture)
         .unwrap_or_else(|error| panic!("build the WASI fixture {}: {error}", fixture.display()));
     let runtime = WasmRuntime::new().unwrap();

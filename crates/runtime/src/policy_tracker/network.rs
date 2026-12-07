@@ -108,7 +108,7 @@ impl PolicyEnforcer {
     pub fn record_outbound_disconnect(&self) {
         // Do not publish a transient u32::MAX when a duplicate close races
         // another release or store teardown.
-        let released = self.local_outbound_connections_active.fetch_update(
+        let released = self.local_outbound_connections_active.try_update(
             Ordering::AcqRel,
             Ordering::Acquire,
             |current| current.checked_sub(1),
@@ -117,7 +117,7 @@ impl PolicyEnforcer {
             return;
         }
 
-        let _ = self.counters.outbound_connections_active.fetch_update(
+        let _ = self.counters.outbound_connections_active.try_update(
             Ordering::AcqRel,
             Ordering::Acquire,
             |current| current.checked_sub(1),
@@ -194,6 +194,47 @@ impl PolicyEnforcer {
         }
 
         Ok(())
+    }
+
+    pub fn try_reserve_egress_up_to(&self, requested: u64) -> Result<u64, PolicyDenied> {
+        if requested == 0 {
+            return Ok(0);
+        }
+        let limit = self.policy.network.max_egress_bytes;
+        if limit == 0 {
+            self.counters
+                .egress_bytes
+                .fetch_add(requested, Ordering::AcqRel);
+            return Ok(requested);
+        }
+        loop {
+            let current = self.counters.egress_bytes.load(Ordering::Acquire);
+            let remaining = limit.saturating_sub(current);
+            if remaining == 0 {
+                self.counters
+                    .egress_denied_total
+                    .fetch_add(1, Ordering::Relaxed);
+                return Err(PolicyDenied::EgressLimitExceeded {
+                    current,
+                    requested,
+                    limit,
+                });
+            }
+            let grant = requested.min(remaining);
+            if self
+                .counters
+                .egress_bytes
+                .compare_exchange(
+                    current,
+                    current + grant,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_ok()
+            {
+                return Ok(grant);
+            }
+        }
     }
 
     /// Check if a DNS lookup is allowed.

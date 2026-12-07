@@ -268,6 +268,32 @@ fn validate_production_secret_policy(config: &NodeConfig, errors: &mut Vec<Strin
                 .to_string(),
         );
     }
+    if config
+        .runtime
+        .upgrade_signing_public_key
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or_default()
+        .is_empty()
+    {
+        errors.push(
+            "production requires runtime.upgrade_signing_public_key so binary upgrades fail closed"
+                .to_string(),
+        );
+    }
+    if config
+        .nats
+        .auth_hmac_key_env
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or_default()
+        .is_empty()
+    {
+        errors.push(
+            "production requires nats.auth_hmac_key_env to authenticate control-plane NATS envelopes"
+                .to_string(),
+        );
+    }
 }
 
 /// Validate the final merged configuration.
@@ -297,6 +323,10 @@ pub(crate) fn validate_config(config: &NodeConfig) -> Result<(), PlatformError> 
         ("nats.ca_cert", config.nats.ca_cert.as_deref()),
         ("nats.client_cert", config.nats.client_cert.as_deref()),
         ("nats.client_key", config.nats.client_key.as_deref()),
+        (
+            "nats.auth_hmac_key_env",
+            config.nats.auth_hmac_key_env.as_deref(),
+        ),
     ] {
         if value.is_some_and(|path| path.trim().is_empty()) {
             errors.push(format!("{label} must not be empty when configured"));

@@ -8,6 +8,7 @@ pub mod errors;
 pub mod identity;
 pub mod metrics;
 pub mod oidc;
+pub mod path;
 pub mod transform;
 
 use config::GatewayRouteConfig;
@@ -198,7 +199,7 @@ impl Gateway {
         let token = headers
             .get("Authorization")
             .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.strip_prefix("Bearer "))
+            .and_then(common::auth::extract_bearer_token)
             .ok_or(GatewayError::Auth(
                 "missing Authorization header".to_string(),
             ))?;

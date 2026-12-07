@@ -206,8 +206,45 @@ impl Supervisor {
                     PlatformError::AppNotFound(format!("no artifact for {}", app_id.0))
                 })?;
 
-                // 2. Prepare the module
-                let prepared = Arc::new(self.runtime.prepare(&artifact, config.clone())?);
+                // 2. Prepare the module (recompile from SHA-256 verified raw_wasm if MAC rotated)
+                let prepared = match self.runtime.prepare(&artifact, config.clone()) {
+                    Ok(prepared) => Arc::new(prepared),
+                    Err(prepare_err) => {
+                        let recompiled = self
+                            .store
+                            .get_artifact_sha256(app_id)?
+                            .and_then(|expected_hash| {
+                                self.store
+                                    .load_raw_wasm(&expected_hash)
+                                    .ok()
+                                    .flatten()
+                                    .map(|raw| (expected_hash, raw))
+                            })
+                            .and_then(|(expected_hash, raw)| {
+                                use sha2::Digest;
+                                let actual = hex::encode(sha2::Sha256::digest(&raw));
+                                (actual == expected_hash).then_some(raw)
+                            });
+                        if let Some(raw_wasm) = recompiled {
+                            tracing::warn!(
+                                app = %app_id.0,
+                                error = %prepare_err,
+                                "Recompiling persisted artifact from SHA-256 verified raw wasm"
+                            );
+                            let runtime = self.runtime.clone();
+                            let fresh_artifact =
+                                tokio::task::spawn_blocking(move || runtime.compile(&raw_wasm))
+                                    .await
+                                    .map_err(|e| {
+                                        PlatformError::runtime(format!("recompile join error: {e}"))
+                                    })??;
+                            let _ = self.store.store_artifact(app_id, &fresh_artifact);
+                            Arc::new(self.runtime.prepare(&fresh_artifact, config.clone())?)
+                        } else {
+                            return Err(prepare_err);
+                        }
+                    }
+                };
 
                 (config, prepared)
             }
@@ -345,8 +382,8 @@ impl Supervisor {
         let instance_bind_ip = addr.ip();
         let network_admission = self.network_admission.clone();
         let policy_store = self.store.clone();
-        let socket_addr_check: SocketAddrCheckFn =
-            Arc::new(move |dest: std::net::SocketAddr, use_type: SocketAddrUse| {
+        let socket_addr_check: SocketAddrCheckFn = Arc::new(
+            move |dest: std::net::SocketAddr, use_type: SocketAddrUse| {
                 let allowed = allowed_ports.clone();
                 let registry = registry.clone();
                 let source_app = source_app.clone();
@@ -354,18 +391,22 @@ impl Supervisor {
                 let network_admission = network_admission.clone();
                 let policy_store = policy_store.clone();
                 Box::pin(async move {
-                    tracing::info!(
+                    let canonical_ip = dest.ip().to_canonical();
+                    let dest = SocketAddr::new(canonical_ip, dest.port());
+                    tracing::debug!(
                         source_app = %source_app.0,
                         dest = %dest,
                         use_type = ?use_type,
-                        "[SOCKET DEBUG] socket_addr_check called"
+                        "socket_addr_check called"
                     );
                     match use_type {
                         SocketAddrUse::TcpConnect | SocketAddrUse::UdpSend => {
-                            if network_admission.denies(dest.ip()) {
+                            if canonical_ip.is_unspecified()
+                                || network_admission.denies(canonical_ip)
+                            {
                                 return false;
                             }
-                            if !dest.ip().is_loopback() {
+                            if !canonical_ip.is_loopback() {
                                 return matches!(
                                     NetworkInterceptor::new(registry, source_app.clone())
                                         .with_store(policy_store)
@@ -400,26 +441,16 @@ impl Supervisor {
                                     .await
                                 {
                                     ConnectDecision::Allow(_) => {
-                                        tracing::info!(
-                                            dest = %dest,
-                                            "[SOCKET DEBUG] same-namespace connection - allowed"
-                                        );
+                                        tracing::debug!(dest = %dest, "same-namespace connection - allowed");
                                         true
                                     }
                                     ConnectDecision::Deny { reason } => {
-                                        tracing::warn!(
-                                            dest = %dest,
-                                            reason,
-                                            "[SOCKET DEBUG] BLOCKED: cross-namespace"
-                                        );
+                                        tracing::warn!(dest = %dest, reason, "blocked cross-namespace connection");
                                         false
                                     }
                                 }
                             } else {
-                                tracing::info!(
-                                    dest = %dest,
-                                    "[SOCKET DEBUG] internal gateway port - allowed"
-                                );
+                                tracing::debug!(dest = %dest, "internal gateway port - allowed");
                                 true
                             }
                         }
@@ -435,24 +466,22 @@ impl Supervisor {
                         | SocketAddrUse::TcpListen
                         | SocketAddrUse::UdpBind => {
                             let ok = is_instance_bind_allowed(dest, &allowed, instance_bind_ip);
-                            tracing::info!(
+                            tracing::debug!(
                                 dest = %dest,
                                 expected_bind_ip = %instance_bind_ip,
                                 allowed = ok,
-                                "[SOCKET DEBUG] bind check"
+                                "socket bind check"
                             );
                             ok
                         }
                         _ => {
-                            tracing::info!(
-                                use_type = ?use_type,
-                                "[SOCKET DEBUG] other socket use - allowed"
-                            );
+                            tracing::debug!(use_type = ?use_type, "other socket use - allowed");
                             true
                         }
                     }
                 })
-            });
+            },
+        );
 
         // INTERNAL_APP_ID is intentionally not injected. The app should not
         // need awareness of its namespace to participate in service isolation.
@@ -547,11 +576,11 @@ impl Supervisor {
                         PlatformError::runtime("Dedicated wasi:cli thread did not report its TID")
                     })?;
                     if let Some(ref ns_map) = namespace_map_for_spawn {
-                        let identity = ebpf_monitor::common::TidIdentity::new(
+                        if let Err(e) = ns_map.register_tid_full(
+                            instance_tid,
                             qualified_app_id.namespace(),
                             &qualified_app_id.0,
-                        );
-                        if let Err(e) = ns_map.register_tid(instance_tid, identity) {
+                        ) {
                             tracing::warn!(
                                 tid = instance_tid,
                                 error = %e,
@@ -634,7 +663,7 @@ impl Supervisor {
                                 metrics.record_execution(&metrics::ExecutionSample {
                                     app_id: app_id.clone(),
                                     instance_id: instance_id.clone(),
-                                    timestamp_ms: chrono::Utc::now().timestamp_millis().max(0)
+                                    timestamp_ms: jiff::Timestamp::now().as_millisecond().max(0)
                                         as u64,
                                     fuel_consumed: sample.fuel_consumed,
                                     fuel_limit: sample.fuel_limit,

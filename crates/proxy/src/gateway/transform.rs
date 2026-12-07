@@ -14,18 +14,16 @@ pub fn apply_request_transform(
             continue;
         }
         if let Ok(name) = http::header::HeaderName::from_bytes(key.as_bytes()) {
-            let _ = request.headers.insert(
-                name,
-                http::header::HeaderValue::from_str(value)
-                    .unwrap_or_else(|_| http::header::HeaderValue::from_static("")),
-            );
+            let val = http::header::HeaderValue::from_str(value)
+                .unwrap_or_else(|_| http::header::HeaderValue::from_static(""));
+            let _ = request.insert_header(name, val);
         }
     }
 
     // Remove headers from route config
     for key in &transform.remove_headers {
         if let Ok(name) = http::header::HeaderName::from_bytes(key.as_bytes()) {
-            request.headers.remove(name);
+            request.remove_header(&name);
         }
     }
 
@@ -34,7 +32,7 @@ pub fn apply_request_transform(
         let original = request.uri.to_string();
         let new_path = format!("{}{}", prefix.trim_end_matches('/'), original);
         if let Ok(parsed) = new_path.parse() {
-            request.uri = parsed;
+            request.set_uri(parsed);
         }
     }
 
@@ -55,11 +53,11 @@ pub fn apply_request_transform(
                 format!("{}?{}", path, remaining.join("&"))
             };
             if let Ok(parsed) = new_uri.parse() {
-                request.uri = parsed;
+                request.set_uri(parsed);
             }
         }
     }
-    super::identity::write_user_identity(&mut request.headers, user_identity);
+    super::identity::write_user_identity_req(request, user_identity);
 }
 
 #[cfg(test)]
@@ -84,10 +82,7 @@ mod tests {
     #[test]
     fn test_request_transform_remove_headers() {
         let mut req = RequestHeader::build(http::Method::GET, b"/", None).unwrap();
-        req.headers.insert(
-            "X-Internal-Token",
-            http::header::HeaderValue::from_static("secret"),
-        );
+        let _ = req.insert_header("X-Internal-Token", "secret");
         let transform = RequestTransform {
             remove_headers: vec!["X-Internal-Token".to_string()],
             ..Default::default()

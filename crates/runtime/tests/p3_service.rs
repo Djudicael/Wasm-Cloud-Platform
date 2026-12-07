@@ -2,7 +2,17 @@ use common::types::{AppConfig, AppId, FuelQuota, MemoryPages};
 use http_body_util::{BodyExt, Empty};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use runtime::WasmRuntime;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
+
+fn find_p3_probe_wasm() -> PathBuf {
+    let target = std::env::var("CARGO_TARGET_DIR").unwrap_or_else(|_| "../../target".into());
+    let p3_path = Path::new(&target).join("wasm32-wasip3/debug/http_p3_probe.wasm");
+    if p3_path.exists() {
+        return p3_path;
+    }
+    Path::new(&target).join("wasm32-wasip2/debug/http_p3_probe.wasm")
+}
 
 async fn request(addr: std::net::SocketAddr, path: &str) -> (u16, String) {
     let stream = loop {
@@ -32,13 +42,12 @@ async fn request(addr: std::net::SocketAddr, path: &str) -> (u16, String) {
     (status, String::from_utf8(body.to_vec()).unwrap())
 }
 
-/// Requires `cargo build --target wasm32-wasip2 -p http-p3-probe` first.
+/// Requires `cargo build --target wasm32-wasip3 -p http-p3-probe` first.
 #[tokio::test]
 #[ignore = "requires the explicitly built P3 WASI probe"]
 async fn p3_http_policy_and_identity_boundary() {
     tokio::time::timeout(std::time::Duration::from_secs(60), async {
-        let target = std::env::var("CARGO_TARGET_DIR").unwrap_or_else(|_| "../../target".into());
-        let path = std::path::Path::new(&target).join("wasm32-wasip2/debug/http_p3_probe.wasm");
+        let path = find_p3_probe_wasm();
         let runtime = WasmRuntime::new().unwrap();
         let artifact = runtime.compile(&std::fs::read(path).unwrap()).unwrap();
         let mut config = AppConfig::default_for(AppId("test/p3:v1".into()));
@@ -84,15 +93,9 @@ async fn p3_http_policy_and_identity_boundary() {
 #[ignore = "requires the explicitly built P3 WASI probe"]
 async fn p3_tcp_releases_slots_and_counts_connections() {
     tokio::time::timeout(std::time::Duration::from_secs(60), async {
-        let target = std::env::var("CARGO_TARGET_DIR").unwrap_or_else(|_| "../../target".into());
         let runtime = WasmRuntime::new().unwrap();
         let artifact = runtime
-            .compile(
-                &std::fs::read(
-                    std::path::Path::new(&target).join("wasm32-wasip2/debug/http_p3_probe.wasm"),
-                )
-                .unwrap(),
-            )
+            .compile(&std::fs::read(find_p3_probe_wasm()).unwrap())
             .unwrap();
         let mut config = AppConfig::default_for(AppId("test/p3-tcp:v1".into()));
         config.fuel_quota = FuelQuota(2_000_000_000);
@@ -151,15 +154,9 @@ async fn p3_postgres_streams_and_egress_quota() {
         let file =
             std::env::var("WCP_P3_DATABASE_FILE").expect("explicit disposable database file");
         let url = std::fs::read_to_string(file).unwrap().trim().to_owned();
-        let target = std::env::var("CARGO_TARGET_DIR").unwrap_or_else(|_| "../../target".into());
         let runtime = WasmRuntime::new().unwrap();
         let artifact = runtime
-            .compile(
-                &std::fs::read(
-                    std::path::Path::new(&target).join("wasm32-wasip2/debug/http_p3_probe.wasm"),
-                )
-                .unwrap(),
-            )
+            .compile(&std::fs::read(find_p3_probe_wasm()).unwrap())
             .unwrap();
         for quota in [None, Some(1)] {
             let mut config = AppConfig::default_for(AppId("test/p3-db:v1".into()));

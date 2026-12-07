@@ -109,7 +109,7 @@ pub(crate) async fn release_outbound_connection(
             return;
         }
         use std::sync::atomic::Ordering;
-        let _ = counters.outbound_connections_active.fetch_update(
+        let _ = counters.outbound_connections_active.try_update(
             Ordering::AcqRel,
             Ordering::Acquire,
             |current| Some(current.saturating_sub(1)),

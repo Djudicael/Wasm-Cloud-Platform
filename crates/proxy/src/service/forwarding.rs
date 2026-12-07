@@ -13,6 +13,7 @@ use pingora_core::Result as PingoraResult;
 use pingora_proxy::Session;
 
 use super::{strip_uri_prefix, RequestCtx, WasmProxy};
+use crate::gateway::path::path_with_query;
 use tracing_opentelemetry::OpenTelemetrySpanExt as _;
 
 struct RequestHeaderInjector<'a>(&'a mut RequestHeader);
@@ -29,12 +30,24 @@ impl Injector for RequestHeaderInjector<'_> {
     }
 }
 
-/// Remove caller-controlled platform identity and trace headers before the
-/// proxy writes authoritative values. This also prevents duplicate header
-/// values from surviving `insert_header` implementation changes.
+/// Remove caller-controlled platform identity, trace, and forwarding headers
+/// before the proxy writes authoritative values. This also prevents duplicate
+/// header values from surviving `insert_header` implementation changes.
 pub(super) fn remove_untrusted_platform_headers(request: &mut RequestHeader) {
-    crate::gateway::identity::strip_identity_headers(&mut request.headers);
-    for header in ["x-app-id", "x-trace-id", "traceparent", "tracestate"] {
+    crate::gateway::identity::strip_identity_headers_req(request);
+    for header in [
+        "x-app-id",
+        "x-trace-id",
+        "traceparent",
+        "tracestate",
+        "forwarded",
+        "x-forwarded-for",
+        "x-forwarded-host",
+        "x-forwarded-proto",
+        "x-forwarded-prefix",
+        "x-real-ip",
+        "x-original-uri",
+    ] {
         request.remove_header(header);
     }
 }
@@ -78,6 +91,16 @@ pub(super) fn upstream_request_filter(
 ) -> PingoraResult<()> {
     remove_untrusted_platform_headers(upstream_request);
 
+    // Ensure the upstream receives the exact normalized path evaluated by the
+    // router and gateway auth/authz rules (preserving the raw query string).
+    if let Some(ref normalized_path) = ctx.normalized_path {
+        let query = upstream_request.uri.query().map(str::to_string);
+        let canonical_uri = path_with_query(normalized_path, query.as_deref());
+        if let Ok(parsed) = canonical_uri.parse() {
+            upstream_request.set_uri(parsed);
+        }
+    }
+
     if let Some(id) = &ctx.app_id {
         let _ = upstream_request.insert_header("X-App-Id", &id.0);
     }
@@ -108,7 +131,7 @@ pub(super) fn upstream_request_filter(
                     .insert_header("X-Original-Uri", &original_uri)
                     .map(|_| ());
                 if let Ok(parsed) = new_uri.parse() {
-                    upstream_request.uri = parsed;
+                    upstream_request.set_uri(parsed);
                 }
             }
         }
@@ -125,10 +148,7 @@ pub(super) fn upstream_request_filter(
     }
 
     // Authentication is independent of whether a route has a transform.
-    crate::gateway::identity::write_user_identity(
-        &mut upstream_request.headers,
-        ctx.user_identity.as_ref(),
-    );
+    crate::gateway::identity::write_user_identity_req(upstream_request, ctx.user_identity.as_ref());
 
     Ok(())
 }
@@ -209,5 +229,38 @@ mod admission_error_tests {
             unknown.etype,
             pingora_core::ErrorType::Custom("failed to select upstream")
         );
+    }
+
+    #[test]
+    fn strips_untrusted_forwarding_and_identity_headers() {
+        let mut req = RequestHeader::build(http::Method::GET, b"/api", None).unwrap();
+        for (k, v) in [
+            ("X-Forwarded-For", "1.2.3.4"),
+            ("X-Forwarded-Proto", "https"),
+            ("X-Forwarded-Host", "evil.example"),
+            ("X-Real-IP", "1.2.3.4"),
+            ("Forwarded", "for=1.2.3.4"),
+            ("X-User-Id", "forged"),
+            ("X-App-Id", "forged"),
+            ("Accept", "application/json"),
+        ] {
+            let _ = req.insert_header(k, v);
+        }
+        remove_untrusted_platform_headers(&mut req);
+        for stripped in [
+            "x-forwarded-for",
+            "x-forwarded-proto",
+            "x-forwarded-host",
+            "x-real-ip",
+            "forwarded",
+            "x-user-id",
+            "x-app-id",
+        ] {
+            assert!(
+                !req.headers.contains_key(stripped),
+                "{stripped} should be stripped"
+            );
+        }
+        assert_eq!(req.headers["accept"], "application/json");
     }
 }

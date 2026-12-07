@@ -86,7 +86,9 @@ impl BillingExporter for S3Exporter {
         let mut request = self.client.put(&url);
 
         if let (Some(key), Some(_secret)) = (&self.access_key, &self.secret_key) {
-            let timestamp = chrono::Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
+            let timestamp = jiff::Timestamp::now()
+                .strftime("%Y%m%dT%H%M%SZ")
+                .to_string();
             let date = &timestamp[..8];
             let scope = format!("{}/{}/s3/aws4_request", date, self.region);
 

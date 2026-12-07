@@ -1,8 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+# shellcheck source=scripts/vm/lib-oidc-hub.sh
+source "$script_dir/lib-oidc-hub.sh"
+
 state_file=.prod-validation-single-host-state.json
-app_dir=/mnt/d/dev/openid_connect_wasi
+oidc_source=$OIDC_HUB_DEFAULT_SOURCE
+oidc_version=$OIDC_HUB_DEFAULT_VERSION
+app_dir=
 report_dir=/tmp/wasm-cloud-platform-oidc-upgrade
 public_url=http://127.0.0.1:8088
 auth_token=${WASM_CTL_AUTH_TOKEN:-local-test-write-token-change-me}
@@ -11,7 +17,9 @@ database_url='postgresql://oidc:oidc-local-test@172.20.0.20:5432/oidc?sslmode=di
 while (($#)); do
   case "$1" in
     --state-file) state_file=${2:?missing state file}; shift 2 ;;
-    --app-dir) app_dir=${2:?missing application directory}; shift 2 ;;
+    --oidc-source) oidc_source=${2:?missing OIDC source (release|ghcr|local)}; shift 2 ;;
+    --oidc-version) oidc_version=${2:?missing OIDC version/tag}; shift 2 ;;
+    --app-dir) app_dir=${2:?missing application directory}; oidc_source=local; shift 2 ;;
     --report-dir) report_dir=${2:?missing report directory}; shift 2 ;;
     -h|--help)
       echo "Usage: validate-oidc-upgrade-rollback.sh [--state-file FILE] [--app-dir DIR] [--report-dir DIR]"
@@ -23,7 +31,9 @@ done
 
 [[ $(uname -s) == Linux ]] || { echo "Run this script in Linux or WSL2." >&2; exit 1; }
 [[ -f "$state_file" ]] || { echo "Missing state file: $state_file" >&2; exit 1; }
-[[ -f "$app_dir/Cargo.toml" ]] || { echo "Missing OIDC checkout: $app_dir" >&2; exit 1; }
+if [[ "$oidc_source" == local ]]; then
+  [[ -n "$app_dir" && -f "$app_dir/Cargo.toml" ]] || { echo "Missing OIDC checkout: $app_dir" >&2; exit 1; }
+fi
 [[ ! -e "$report_dir" ]] || { echo "Report path already exists: $report_dir" >&2; exit 1; }
 mkdir -m 700 -p "$report_dir"
 
@@ -68,8 +78,8 @@ failed_version="${lkg_version}-phase8-failed"
 candidate_app="oidc/openid-connect-wasi:$candidate_version"
 failed_app="oidc/openid-connect-wasi:$failed_version"
 
-app_target_dir=${OIDC_CARGO_TARGET_DIR:-/tmp/openid-connect-wasi-target}
-backend_wasm="$app_target_dir/wasm32-wasip2/release/openid_connect_wasi.wasm"
+oidc_hub_resolve_artifacts "$oidc_source" "$oidc_version" "$app_dir" false
+backend_wasm="$OIDC_BACKEND_WASM"
 [[ -f "$backend_wasm" ]] || { echo "Missing tested backend artifact: $backend_wasm" >&2; exit 1; }
 artifact_sha=$(sha256sum "$backend_wasm" | cut -d' ' -f1)
 

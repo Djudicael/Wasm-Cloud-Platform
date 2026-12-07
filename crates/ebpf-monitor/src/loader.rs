@@ -29,7 +29,7 @@ use aya::{
     programs::{KProbe, TracePoint},
     Ebpf,
 };
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use tracing::{info, warn};
 
 use crate::common::{MonitorConfigMap, NsEnforceConfig, NsEnforceFlags};
@@ -85,7 +85,7 @@ impl LoadedEbpf {
         let kernel_config = kernel_config(config, node_pid)?;
         for config_map in &mut self.config_maps {
             config_map
-                .set(0, kernel_config, 0)
+                .set(0, &kernel_config, 0)
                 .context("failed to hot-reload eBPF CONFIG map")?;
         }
         Ok(())
@@ -294,31 +294,58 @@ pub async fn load_and_attach(config: &MonitorConfig, node_pid: u32) -> Result<Op
 
 // ── eBPF Object Loading ──────────────────────────────────────────────────────
 
-/// Load the eBPF object file.
+/// Resolve candidate filesystem paths for a compiled eBPF ELF object.
 ///
-/// Tries multiple strategies:
-/// 1. Embedded bytes (via `include_bytes_aligned!`) — production path
-/// 2. File at `./ebpf-monitor-bpf/target/bpfel-unknown-none/release/process_tracker`
-/// 3. File at `/opt/wasm-node/ebpf/ebpf-monitor.o`
-///
-/// If none of these work, returns an error suggesting the user compile the
-/// BPF programs first.
-fn load_monitor_object(name: &str) -> Result<Ebpf> {
-    // Strategy 1: Try loading from well-known development paths
-    let repo_path = format!("crates/ebpf-monitor/bpf/target/bpfel-unknown-none/release/{name}");
-    let crate_path = format!("bpf/target/bpfel-unknown-none/release/{name}");
-    let install_path = format!("/opt/wasm-node/ebpf/{name}.o");
-    let dev_paths = [
-        repo_path.as_str(),
-        crate_path.as_str(),
-        install_path.as_str(),
-    ];
+/// Search priority:
+/// 1. Explicit `WASM_NODE_EBPF_DIR` override (`<dir>/<name>` and `<dir>/<name>.o`)
+/// 2. Release-bundle layout beside the running binary (`<exe_dir>/ebpf/<name>` and `.o`)
+/// 3. Repository / crate development build outputs
+/// 4. System install paths (`/opt/wasm-node/ebpf/<name>` and `.o`)
+pub(crate) fn resolve_ebpf_object_candidates(
+    name: &str,
+    env_dir: Option<&Path>,
+    exe_dir: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut paths = Vec::with_capacity(8);
+    if let Some(dir) = env_dir.filter(|d| !d.as_os_str().is_empty()) {
+        paths.push(dir.join(name));
+        paths.push(dir.join(format!("{name}.o")));
+    }
+    if let Some(dir) = exe_dir.filter(|d| !d.as_os_str().is_empty()) {
+        let sibling_ebpf = dir.join("ebpf");
+        paths.push(sibling_ebpf.join(name));
+        paths.push(sibling_ebpf.join(format!("{name}.o")));
+    }
+    paths.push(PathBuf::from(format!(
+        "crates/ebpf-monitor/bpf/target/bpfel-unknown-none/release/{name}"
+    )));
+    paths.push(PathBuf::from(format!(
+        "bpf/target/bpfel-unknown-none/release/{name}"
+    )));
+    paths.push(PathBuf::from(format!("/opt/wasm-node/ebpf/{name}")));
+    paths.push(PathBuf::from(format!("/opt/wasm-node/ebpf/{name}.o")));
+    paths
+}
 
-    for path_str in &dev_paths {
-        let path = Path::new(path_str);
+fn ebpf_object_candidates(name: &str) -> Vec<PathBuf> {
+    let env_dir = std::env::var_os("WASM_NODE_EBPF_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf));
+    resolve_ebpf_object_candidates(name, env_dir.as_deref(), exe_dir.as_deref())
+}
+
+/// Load a compiled eBPF monitor object file.
+///
+/// Checks `WASM_NODE_EBPF_DIR`, the release-bundle sibling `ebpf/` directory
+/// next to `wasm-node`, development build directories, and `/opt/wasm-node/ebpf/`.
+fn load_monitor_object(name: &str) -> Result<Ebpf> {
+    for path in ebpf_object_candidates(name) {
         if path.exists() {
             info!(path = %path.display(), "Loading eBPF object from file");
-            let bytes = std::fs::read(path).context("failed to read eBPF object file")?;
+            let bytes = std::fs::read(&path).context("failed to read eBPF object file")?;
             let mut bpf = Ebpf::load(&bytes).context("failed to parse eBPF object")?;
             write_pid_namespace(&mut bpf)?;
             return Ok(bpf);
@@ -326,26 +353,18 @@ fn load_monitor_object(name: &str) -> Result<Ebpf> {
     }
 
     Err(anyhow!(
-        "eBPF object '{name}' not found; build it or install it at {install_path}"
+        "eBPF object '{name}' not found; set WASM_NODE_EBPF_DIR, place it in <wasm-node-dir>/ebpf/{name}, or install it at /opt/wasm-node/ebpf/{name}"
     ))
 }
 
 /// Load the namespace enforcer eBPF object file.
 ///
-/// Tries multiple strategies similar to `load_ebpf_object` but for the
-/// `namespace_enforcer` ELF binary.
+/// Uses the same candidate resolution order as [`load_monitor_object`].
 fn load_namespace_enforcer_object() -> Result<Ebpf> {
-    let dev_paths = [
-        "crates/ebpf-monitor/bpf/target/bpfel-unknown-none/release/namespace_enforcer",
-        "bpf/target/bpfel-unknown-none/release/namespace_enforcer",
-        "/opt/wasm-node/ebpf/namespace_enforcer.o",
-    ];
-
-    for path_str in &dev_paths {
-        let path = Path::new(path_str);
+    for path in ebpf_object_candidates("namespace_enforcer") {
         if path.exists() {
             info!(path = %path.display(), "Loading namespace enforcer eBPF object from file");
-            let bytes = std::fs::read(path)
+            let bytes = std::fs::read(&path)
                 .context("failed to read namespace enforcer eBPF object file")?;
             let mut bpf =
                 Ebpf::load(&bytes).context("failed to parse namespace enforcer eBPF object")?;
@@ -356,10 +375,7 @@ fn load_namespace_enforcer_object() -> Result<Ebpf> {
     }
 
     Err(anyhow!(
-        "Namespace enforcer eBPF object not found. Compile BPF programs first:\n\
-         \tcargo build --manifest-path crates/ebpf-monitor/bpf/Cargo.toml \
-         --target bpfel-unknown-none --release\n\
-         Or install them at /opt/wasm-node/ebpf/namespace_enforcer.o"
+        "Namespace enforcer eBPF object not found. Set WASM_NODE_EBPF_DIR, extract the release bundle so <wasm-node-dir>/ebpf/namespace_enforcer exists, or compile BPF programs with scripts/ebpf/build-ebpf.sh"
     ))
 }
 
@@ -419,7 +435,7 @@ fn write_pid_namespace(ebpf: &mut Ebpf) -> Result<()> {
         .ok_or_else(|| anyhow!("PID_NAMESPACE map missing; rebuild all eBPF objects"))?
         .try_into()
         .context("PID_NAMESPACE map has wrong type")?;
-    map.set(0, [namespace.dev(), namespace.ino()], 0)
+    map.set(0, &[namespace.dev(), namespace.ino()], 0)
         .context("write node PID namespace")?;
     Ok(())
 }
@@ -434,7 +450,7 @@ fn write_config_map(ebpf: &mut Ebpf, config: &MonitorConfig, node_pid: u32) -> R
     let kernel_config = kernel_config(config, node_pid)?;
 
     config_map
-        .set(0, kernel_config, 0)
+        .set(0, &kernel_config, 0)
         .context("failed to write CONFIG map")?;
 
     info!(
@@ -593,7 +609,7 @@ fn write_ns_enforce_config(ebpf: &mut Ebpf, config: &MonitorConfig, node_pid: u3
     };
 
     config_map
-        .set(0, ns_config, 0)
+        .set(0, &ns_config, 0)
         .context("failed to write NS_ENFORCE_CONFIG map")?;
 
     info!(
@@ -945,6 +961,49 @@ mod tests {
         let result = rt.block_on(load_and_attach(&config, 1));
         assert!(result.is_ok());
         assert!(result.unwrap().is_none());
+    }
+
+    #[test]
+    fn test_resolve_ebpf_object_candidates_prefers_env_then_exe_sibling_then_repo_and_install() {
+        let candidates = resolve_ebpf_object_candidates(
+            "namespace_enforcer",
+            Some(Path::new("/custom/ebpf")),
+            Some(Path::new("/opt/release")),
+        );
+        assert_eq!(
+            candidates[0],
+            PathBuf::from("/custom/ebpf/namespace_enforcer")
+        );
+        assert_eq!(
+            candidates[1],
+            PathBuf::from("/custom/ebpf/namespace_enforcer.o")
+        );
+        assert_eq!(
+            candidates[2],
+            PathBuf::from("/opt/release/ebpf/namespace_enforcer")
+        );
+        assert_eq!(
+            candidates[3],
+            PathBuf::from("/opt/release/ebpf/namespace_enforcer.o")
+        );
+        assert_eq!(
+            candidates[4],
+            PathBuf::from(
+                "crates/ebpf-monitor/bpf/target/bpfel-unknown-none/release/namespace_enforcer"
+            )
+        );
+        assert_eq!(
+            candidates[5],
+            PathBuf::from("bpf/target/bpfel-unknown-none/release/namespace_enforcer")
+        );
+        assert_eq!(
+            candidates[6],
+            PathBuf::from("/opt/wasm-node/ebpf/namespace_enforcer")
+        );
+        assert_eq!(
+            candidates[7],
+            PathBuf::from("/opt/wasm-node/ebpf/namespace_enforcer.o")
+        );
     }
 
     #[test]

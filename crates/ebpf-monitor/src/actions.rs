@@ -523,8 +523,10 @@ impl ActionDispatcher {
                             "SECURITY: Privilege escalation syscall from Wasm instance!"
                         );
                         self.metrics.security_violations.inc();
-                        self.callbacks
-                            .kill_instance_by_tid(tid, "Privilege escalation syscall detected");
+                        if self.should_kill_tid(tid, None, None) {
+                            self.callbacks
+                                .kill_instance_by_tid(tid, "Privilege escalation syscall detected");
+                        }
                         self.callbacks.publish_security_incident(
                             &self.node_id,
                             pid,
@@ -543,8 +545,10 @@ impl ActionDispatcher {
                             "SECURITY: Process control syscall from Wasm instance!"
                         );
                         self.metrics.security_violations.inc();
-                        self.callbacks
-                            .kill_instance_by_tid(tid, "Process control syscall detected");
+                        if self.should_kill_tid(tid, None, None) {
+                            self.callbacks
+                                .kill_instance_by_tid(tid, "Process control syscall detected");
+                        }
                         self.callbacks.publish_security_incident(
                             &self.node_id,
                             pid,
@@ -638,8 +642,12 @@ impl ActionDispatcher {
                     "SECURITY: Forged namespace header detected"
                 );
                 self.metrics.security_violations.inc();
-                self.callbacks
-                    .kill_instance_by_tid(tid, "Forged namespace header detected by eBPF audit");
+                if self.should_kill_tid(tid, Some(&namespace), Some(&app_id)) {
+                    self.callbacks.kill_instance_by_tid(
+                        tid,
+                        "Forged namespace header detected by eBPF audit",
+                    );
+                }
             }
             MonitorEvent::UnregisteredTidConnection { tid } => {
                 warn!(
@@ -671,6 +679,51 @@ impl ActionDispatcher {
             .cloned()
             .collect();
         serde_json::json!({"flows":selected.iter().take(limit.min(128)).collect::<Vec<_>>(),"truncated":selected.len()>limit.min(128),"retentionRecords":1024,"oldestRetainedAtMs":rows.front().and_then(|r|r["timestampMs"].as_u64()),"source":"ebpf-tcp-state-events","policyEvidence":"kernel observed an established connection; rejected pre-connect attempts have no TCP state event"})
+    }
+
+    /// Confirm the TID is still actively registered (and, if provided, still belongs to the
+    /// same namespace/app_id) before triggering a kill callback so a recycled TID from another
+    /// workload is not terminated by an asynchronous event.
+    fn should_kill_tid(
+        &self,
+        tid: u32,
+        expected_namespace: Option<&str>,
+        expected_app_id: Option<&str>,
+    ) -> bool {
+        let map_guard = self.namespace_map.read().unwrap();
+        let Some(ref map) = *map_guard else {
+            return true;
+        };
+        let Some(identity) = map.lookup_tid(tid) else {
+            warn!(
+                tid,
+                "Suppressing asynchronous kill for TID that is no longer registered"
+            );
+            return false;
+        };
+        if let Some(ns) = expected_namespace {
+            if !ns.is_empty() && identity.namespace_str() != ns {
+                warn!(
+                    tid,
+                    event_namespace = %ns,
+                    live_namespace = %identity.namespace_str(),
+                    "Suppressing kill due to TID reuse across namespaces"
+                );
+                return false;
+            }
+        }
+        if let Some(app) = expected_app_id {
+            if !app.is_empty() && identity.app_id_str() != app {
+                warn!(
+                    tid,
+                    event_app = %app,
+                    live_app = %identity.app_id_str(),
+                    "Suppressing kill due to TID reuse across applications"
+                );
+                return false;
+            }
+        }
+        true
     }
 
     fn identity_for_tid(&self, tid: u32) -> (String, String) {

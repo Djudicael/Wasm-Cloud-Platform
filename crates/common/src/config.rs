@@ -145,6 +145,11 @@ pub struct NatsSection {
     /// Optional PEM client private key for NATS mutual TLS.
     #[serde(default)]
     pub client_key: Option<String>,
+    /// Optional environment variable holding a 32-byte (or 64-hex-char) shared
+    /// HMAC-SHA256 key used to authenticate control-plane NATS MessageEnvelopes.
+    /// Required in production environments.
+    #[serde(default)]
+    pub auth_hmac_key_env: Option<String>,
 }
 
 fn default_nats_url() -> String {
@@ -159,6 +164,7 @@ impl Default for NatsSection {
             ca_cert: None,
             client_cert: None,
             client_key: None,
+            auth_hmac_key_env: None,
         }
     }
 }

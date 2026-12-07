@@ -5,6 +5,7 @@ use common::{
         RemoteArtifactSource,
     },
     error::PlatformError,
+    policy::validate_preopen_path_under_roots,
     types::AppId,
 };
 use messaging::events::Event;
@@ -12,6 +13,7 @@ use reqwest::Url;
 use secrets::SecretProvider;
 use sha2::Digest;
 use std::net::IpAddr;
+use std::time::Duration;
 use storage::Store;
 
 const ARTIFACT_CREDENTIALS_APP_ID: &str = "_platform/artifact-credentials:v1";
@@ -23,6 +25,70 @@ const OCI_ACCEPT_HEADER: &str = concat!(
     "application/vnd.oci.artifact.manifest.v1+json"
 );
 pub(super) const MAX_REMOTE_ARTIFACT_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_OCI_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
+const REMOTE_FETCH_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const REMOTE_FETCH_TOTAL_TIMEOUT: Duration = Duration::from_secs(60);
+
+fn build_bounded_http_client() -> Result<reqwest::Client, PlatformError> {
+    reqwest::Client::builder()
+        .connect_timeout(REMOTE_FETCH_CONNECT_TIMEOUT)
+        .timeout(REMOTE_FETCH_TOTAL_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| PlatformError::external(format!("failed to build HTTP client: {e}")))
+}
+
+fn is_disallowed_ssrf_ip(ip: IpAddr) -> bool {
+    let canonical = match ip {
+        IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .map(IpAddr::V4)
+            .unwrap_or(IpAddr::V6(v6)),
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+    };
+    match canonical {
+        IpAddr::V4(v4) => v4.is_unspecified() || v4.is_link_local() || v4.is_multicast(),
+        IpAddr::V6(v6) => {
+            let seg = v6.segments();
+            v6.is_unspecified()
+                || v6.is_unicast_link_local()
+                || v6.is_multicast()
+                // AWS IMDSv6 (fd00:ec2::254)
+                || (seg[0] == 0xfd00 && seg[1] == 0x0ec2)
+        }
+    }
+}
+
+pub(super) fn validate_remote_artifact_url(parsed: &Url) -> Result<String, PlatformError> {
+    match parsed.scheme() {
+        "http" | "https" => {}
+        other => {
+            return Err(PlatformError::config_validation(format!(
+                "unsupported artifact URL scheme: {other}"
+            )));
+        }
+    }
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| PlatformError::config_validation("artifact URL must include a host"))?;
+    let trimmed = host.trim().trim_start_matches('[').trim_end_matches(']');
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("metadata.google.internal")
+        || trimmed.eq_ignore_ascii_case("metadata")
+    {
+        return Err(PlatformError::security(format!(
+            "artifact URL targets disallowed metadata host '{host}'"
+        )));
+    }
+    if let Ok(ip) = trimmed.parse::<IpAddr>() {
+        if is_disallowed_ssrf_ip(ip) {
+            return Err(PlatformError::security(format!(
+                "artifact URL targets disallowed address '{ip}'"
+            )));
+        }
+    }
+    Ok(trimmed.to_ascii_lowercase())
+}
 
 pub(super) fn is_loopback_artifact_url(url: &str) -> bool {
     Url::parse(url)
@@ -43,6 +109,13 @@ pub(super) fn validate_peer_artifact_url(
     new_node_id: &str,
     peer_artifact_url: &str,
 ) -> Result<(), PlatformError> {
+    let parsed = Url::parse(peer_artifact_url).map_err(|e| {
+        PlatformError::config_validation(format!(
+            "node {} advertised invalid artifact URL {}: {e}",
+            new_node_id, peer_artifact_url
+        ))
+    })?;
+    validate_remote_artifact_url(&parsed)?;
     if is_loopback_artifact_url(peer_artifact_url) {
         return Err(PlatformError::config_validation(format!(
             "node {} advertised loopback artifact URL {} which is invalid for remote cluster exchange",
@@ -56,13 +129,71 @@ pub(crate) fn artifact_credentials_app_id() -> AppId {
     AppId(ARTIFACT_CREDENTIALS_APP_ID.to_string())
 }
 
+#[derive(Debug, serde::Deserialize)]
+struct ScopedArtifactCredential {
+    authorization: String,
+    #[serde(default)]
+    allowed_hosts: Vec<String>,
+}
+
+fn host_without_port(host_or_authority: &str) -> String {
+    let trimmed = host_or_authority.trim();
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        if let Some(end) = rest.find(']') {
+            return rest[..end].to_ascii_lowercase();
+        }
+    }
+    trimmed
+        .split(':')
+        .next()
+        .unwrap_or(trimmed)
+        .to_ascii_lowercase()
+}
+
 async fn resolve_artifact_authorization_header(
     secret_provider: &dyn SecretProvider,
     credential_ref: &str,
+    target_host: &str,
 ) -> Result<String, PlatformError> {
+    let normalized_target = host_without_port(target_host);
+    // Support explicit host scoping in credential_ref (e.g. `ghcr@ghcr.io`)
+    if let Some((_, bound_host)) = credential_ref.rsplit_once('@') {
+        if !bound_host.trim().is_empty() && host_without_port(bound_host) != normalized_target {
+            return Err(PlatformError::security(format!(
+                "artifact credential '{}' is scoped to host '{}' and cannot be sent to '{}'",
+                credential_ref, bound_host, normalized_target
+            )));
+        }
+    }
+
     let app_id = artifact_credentials_app_id();
     let value = secret_provider.get(&app_id, credential_ref).await?;
     let trimmed = value.trim();
+
+    if trimmed.starts_with('{') {
+        if let Ok(scoped) = serde_json::from_str::<ScopedArtifactCredential>(trimmed) {
+            if !scoped.allowed_hosts.is_empty()
+                && !scoped
+                    .allowed_hosts
+                    .iter()
+                    .any(|h| host_without_port(h) == normalized_target)
+            {
+                return Err(PlatformError::security(format!(
+                    "artifact credential '{}' is not permitted for target host '{}'",
+                    credential_ref, normalized_target
+                )));
+            }
+            let auth = scoped.authorization.trim();
+            if let Some(header) = auth.strip_prefix("authorization:") {
+                return Ok(header.trim().to_string());
+            }
+            if auth.contains(' ') {
+                return Ok(auth.to_string());
+            }
+            return Ok(format!("Bearer {auth}"));
+        }
+    }
+
     if let Some(header) = trimmed.strip_prefix("authorization:") {
         return Ok(header.trim().to_string());
     }
@@ -74,13 +205,7 @@ fn trim_artifact_base_url(base_url: &str) -> &str {
 }
 
 fn registry_base_url(registry: &str) -> String {
-    let host = registry
-        .split(':')
-        .next()
-        .unwrap_or(registry)
-        .trim()
-        .trim_start_matches('[')
-        .trim_end_matches(']');
+    let host = host_without_port(registry);
     let is_loopback = host.eq_ignore_ascii_case("localhost")
         || host
             .parse::<IpAddr>()
@@ -109,7 +234,7 @@ struct OciPlatform {
 #[derive(Debug, serde::Deserialize)]
 struct OciDescriptor {
     #[serde(rename = "mediaType")]
-    _media_type: Option<String>,
+    media_type: Option<String>,
     digest: String,
     #[serde(default)]
     platform: Option<OciPlatform>,
@@ -142,6 +267,8 @@ fn preferred_oci_platforms() -> Vec<(&'static str, &'static str)> {
         ("wasi", "wasm32"),
         ("wasip2", "wasm"),
         ("wasip2", "wasm32"),
+        ("wasip3", "wasm"),
+        ("wasip3", "wasm32"),
     ]
 }
 
@@ -169,6 +296,18 @@ fn select_oci_manifest_descriptor(manifests: &[OciDescriptor]) -> Option<&OciDes
     } else {
         None
     }
+}
+
+fn select_oci_wasm_layer(layers: &[OciDescriptor]) -> Option<&OciDescriptor> {
+    layers
+        .iter()
+        .find(|layer| {
+            layer.media_type.as_deref().is_some_and(|mt| {
+                let lower = mt.to_ascii_lowercase();
+                lower.contains("wasm") || lower.contains("component")
+            })
+        })
+        .or_else(|| layers.first())
 }
 
 fn parse_oci_reference(reference: &str) -> Result<OciReference, PlatformError> {
@@ -248,16 +387,9 @@ async fn fetch_http_artifact_bytes(
 ) -> Result<Vec<u8>, PlatformError> {
     let parsed = Url::parse(url)
         .map_err(|e| PlatformError::config_validation(format!("invalid artifact URL: {e}")))?;
-    match parsed.scheme() {
-        "http" | "https" => {}
-        other => {
-            return Err(PlatformError::config_validation(format!(
-                "unsupported artifact URL scheme: {other}"
-            )))
-        }
-    }
+    validate_remote_artifact_url(&parsed)?;
 
-    let client = reqwest::Client::new();
+    let client = build_bounded_http_client()?;
     let response = send_authenticated_get(&client, parsed.as_str(), authorization, None).await?;
     if !response.status().is_success() {
         return Err(PlatformError::external(format!(
@@ -272,13 +404,16 @@ async fn fetch_http_artifact_bytes(
     )
     .await?;
     let actual_hash = hex::encode(sha2::Sha256::digest(&bytes));
-    if actual_hash != expected_hash {
+    if !common::crypto::constant_time_eq(
+        actual_hash.as_bytes(),
+        expected_hash.to_ascii_lowercase().as_bytes(),
+    ) {
         return Err(PlatformError::security(format!(
             "artifact sha256 mismatch: expected {}, got {}",
             expected_hash, actual_hash
         )));
     }
-    Ok(bytes.to_vec())
+    Ok(bytes)
 }
 
 fn strip_sha256_prefix(digest: &str) -> Result<String, PlatformError> {
@@ -304,9 +439,13 @@ async fn fetch_oci_manifest_document(
         "{}/v2/{repository}/manifests/{reference}",
         registry_base_url(registry)
     );
+    let parsed = Url::parse(&manifest_url)
+        .map_err(|e| PlatformError::config_validation(format!("invalid OCI manifest URL: {e}")))?;
+    validate_remote_artifact_url(&parsed)?;
+
     let response = send_authenticated_get(
         client,
-        &manifest_url,
+        parsed.as_str(),
         authorization,
         Some(OCI_ACCEPT_HEADER),
     )
@@ -317,10 +456,26 @@ async fn fetch_oci_manifest_document(
             response.status()
         )));
     }
-    response
-        .json::<OciManifestDocument>()
-        .await
-        .map_err(PlatformError::external_source)
+    let raw_bytes =
+        read_response_bytes_with_limit(response, MAX_OCI_MANIFEST_BYTES, "OCI manifest").await?;
+
+    // When fetching by digest, verify the manifest bytes match the pinned sha256 digest.
+    if reference.starts_with("sha256:") {
+        let expected_manifest_hash = strip_sha256_prefix(reference)?;
+        let actual_manifest_hash = hex::encode(sha2::Sha256::digest(&raw_bytes));
+        if !common::crypto::constant_time_eq(
+            actual_manifest_hash.as_bytes(),
+            expected_manifest_hash.as_bytes(),
+        ) {
+            return Err(PlatformError::security(format!(
+                "OCI manifest sha256 mismatch: expected {}, got {}",
+                expected_manifest_hash, actual_manifest_hash
+            )));
+        }
+    }
+
+    serde_json::from_slice::<OciManifestDocument>(&raw_bytes)
+        .map_err(|e| PlatformError::external(format!("invalid OCI manifest JSON: {e}")))
 }
 
 async fn resolve_oci_blob_digest(
@@ -339,7 +494,7 @@ async fn resolve_oci_blob_digest(
         )
         .await?;
 
-        if let Some(descriptor) = manifest.layers.first() {
+        if let Some(descriptor) = select_oci_wasm_layer(&manifest.layers) {
             return strip_sha256_prefix(&descriptor.digest);
         }
         if let Some(descriptor) = select_oci_manifest_descriptor(&manifest.manifests) {
@@ -365,16 +520,13 @@ async fn resolve_oci_blob_digest(
 }
 
 async fn fetch_oci_artifact_bytes(
-    reference: &str,
+    parsed: &OciReference,
     authorization: Option<&str>,
 ) -> Result<(String, Vec<u8>), PlatformError> {
-    let parsed = parse_oci_reference(reference)?;
-    let client = reqwest::Client::new();
-    let blob_hash = if parsed.reference.starts_with("sha256:") {
-        strip_sha256_prefix(&parsed.reference)?
-    } else {
-        resolve_oci_blob_digest(&client, &parsed, authorization).await?
-    };
+    let client = build_bounded_http_client()?;
+    // Always resolve the OCI manifest (even for digest-pinned `repo@sha256:...`
+    // references, where the digest pins the manifest/index, NOT the layer blob).
+    let blob_hash = resolve_oci_blob_digest(&client, parsed, authorization).await?;
     let blob_url = format!(
         "{}/v2/{}/blobs/sha256:{}",
         registry_base_url(&parsed.registry),
@@ -427,16 +579,24 @@ pub async fn ingest_remote_artifact(
     cluster_node_stale_after_secs: u64,
     artifact: RemoteArtifactSource,
 ) -> Result<RemoteArtifactIngressResponse, PlatformError> {
-    let authorization = if let Some(credential_ref) = artifact.credential_ref.as_deref() {
-        Some(resolve_artifact_authorization_header(secret_provider, credential_ref).await?)
-    } else {
-        None
-    };
-
     let (expected_hash, bytes) = if let Some(reference) = artifact.reference.as_deref() {
-        let (expected_hash, bytes) =
-            fetch_oci_artifact_bytes(reference, authorization.as_deref()).await?;
-        (expected_hash, bytes)
+        let parsed_ref = parse_oci_reference(reference)?;
+        let base_url = Url::parse(&registry_base_url(&parsed_ref.registry))
+            .map_err(|e| PlatformError::config_validation(format!("invalid OCI registry: {e}")))?;
+        let target_host = validate_remote_artifact_url(&base_url)?;
+        let authorization = if let Some(credential_ref) = artifact.credential_ref.as_deref() {
+            Some(
+                resolve_artifact_authorization_header(
+                    secret_provider,
+                    credential_ref,
+                    &target_host,
+                )
+                .await?,
+            )
+        } else {
+            None
+        };
+        fetch_oci_artifact_bytes(&parsed_ref, authorization.as_deref()).await?
     } else {
         if artifact.url.trim().is_empty() {
             return Err(PlatformError::config_validation(
@@ -448,6 +608,21 @@ pub async fn ingest_remote_artifact(
                 "remote artifact URL sources require sha256",
             ));
         }
+        let parsed = Url::parse(&artifact.url)
+            .map_err(|e| PlatformError::config_validation(format!("invalid artifact URL: {e}")))?;
+        let target_host = validate_remote_artifact_url(&parsed)?;
+        let authorization = if let Some(credential_ref) = artifact.credential_ref.as_deref() {
+            Some(
+                resolve_artifact_authorization_header(
+                    secret_provider,
+                    credential_ref,
+                    &target_host,
+                )
+                .await?,
+            )
+        } else {
+            None
+        };
         let expected_hash = artifact.sha256.to_lowercase();
         let bytes =
             fetch_http_artifact_bytes(&artifact.url, &expected_hash, authorization.as_deref())
@@ -513,7 +688,7 @@ fn audit_deploy_intent(
     supervisor::audit::write_audit_event(
         "/var/log/wasm-node/audit.jsonl",
         &supervisor::audit::AuditEvent {
-            timestamp: chrono::Utc::now().timestamp_millis() as u64,
+            timestamp: jiff::Timestamp::now().as_millisecond() as u64,
             node_id: node_id.to_string(),
             event_type,
             actor: "admin:deploy_intent".to_string(),
@@ -530,7 +705,55 @@ fn audit_deploy_intent(
     );
 }
 
-fn validate_deploy_intent_request(request: &DeployIntentRequest) -> Result<(), PlatformError> {
+fn validate_route_host(host: &str) -> Result<(), PlatformError> {
+    let trimmed = host.trim();
+    if trimmed.is_empty() || trimmed.len() > 253 {
+        return Err(PlatformError::config_validation(
+            "deploy intent route host must be 1..=253 characters",
+        ));
+    }
+    if trimmed.contains("://")
+        || trimmed.contains('/')
+        || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(PlatformError::config_validation(format!(
+            "deploy intent route host '{}' contains invalid characters",
+            host
+        )));
+    }
+    let check_host = trimmed.strip_prefix("*.").unwrap_or(trimmed);
+    if check_host.contains('*') {
+        return Err(PlatformError::config_validation(format!(
+            "deploy intent route host '{}' contains invalid wildcard",
+            host
+        )));
+    }
+    // Strip optional :port suffix if present
+    let host_part = check_host.split(':').next().unwrap_or(check_host);
+    if host_part.is_empty()
+        || !host_part.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+    {
+        return Err(PlatformError::config_validation(format!(
+            "deploy intent route host '{}' is not a valid RFC 1123 hostname",
+            host
+        )));
+    }
+    Ok(())
+}
+
+fn validate_deploy_intent_request(
+    ctx: &DeployIntentContext<'_>,
+    request: &DeployIntentRequest,
+) -> Result<(), PlatformError> {
+    AppId::new_validate(&request.app_id.0).map_err(PlatformError::config_validation)?;
     if request.app_id != request.config.id {
         return Err(PlatformError::config_validation(format!(
             "deploy intent app_id {} does not match config.id {}",
@@ -554,9 +777,26 @@ fn validate_deploy_intent_request(request: &DeployIntentRequest) -> Result<(), P
             "deploy intent secret references must be non-empty names, not inline values",
         ));
     }
+    if let Some(paths) = request
+        .config
+        .policy
+        .as_ref()
+        .and_then(|p| p.filesystem.as_ref())
+        .and_then(|fs| fs.allowed_paths.as_ref())
+    {
+        for path in paths {
+            validate_preopen_path_under_roots(path, ctx.allowed_preopen_roots)
+                .map_err(PlatformError::config_validation)?;
+        }
+    }
     if request.artifact.reference.is_none() && request.artifact.sha256.trim().is_empty() {
         return Err(PlatformError::config_validation(
             "remote HTTP artifact sources require sha256",
+        ));
+    }
+    if ctx.production_environment {
+        return Err(PlatformError::security(
+            "direct node deploy intents are disabled in production; submit deployments through deploy-ingress so artifact signatures and OCI digest policies are cryptographically verified",
         ));
     }
     for route in &request.routes {
@@ -566,10 +806,16 @@ fn validate_deploy_intent_request(request: &DeployIntentRequest) -> Result<(), P
                 route.host, route.app_id.0, request.app_id.0
             )));
         }
-        if route.host.trim().is_empty() {
-            return Err(PlatformError::config_validation(
-                "deploy intent route host cannot be empty",
-            ));
+        validate_route_host(&route.host)?;
+        if let Some(existing) = ctx.store.load_route(&route.host)? {
+            if existing.app_id != request.app_id
+                && existing.app_id.namespace() != request.app_id.namespace()
+            {
+                return Err(PlatformError::security(format!(
+                    "route host '{}' is already owned by '{}' in another namespace",
+                    route.host, existing.app_id.0
+                )));
+            }
         }
     }
     Ok(())
@@ -579,7 +825,7 @@ pub async fn process_deploy_intent(
     ctx: DeployIntentContext<'_>,
     request: DeployIntentRequest,
 ) -> Result<DeployIntentResponse, PlatformError> {
-    validate_deploy_intent_request(&request)?;
+    validate_deploy_intent_request(&ctx, &request)?;
 
     let ingress = ingest_remote_artifact(
         ctx.store,
@@ -683,4 +929,6 @@ pub struct DeployIntentContext<'a> {
     pub node_id: &'a str,
     pub cluster_node_stale_after_secs: u64,
     pub bus: &'a messaging::NatsBus,
+    pub allowed_preopen_roots: &'a [String],
+    pub production_environment: bool,
 }

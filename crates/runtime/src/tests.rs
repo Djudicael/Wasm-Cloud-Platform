@@ -455,8 +455,14 @@ fn p2_artifact_from_engine_without_component_async_still_prepares() {
         wat::parse_str(no_op_component_with_wasi_http_incoming_handler_interface()).unwrap(),
     )
     .unwrap();
-    let artifact = component.serialize().unwrap();
-    let runtime = WasmRuntime::new().unwrap();
+    let raw_artifact = component.serialize().unwrap();
+    let hmac_key = [0x42u8; 32];
+    let runtime = WasmRuntime::new().unwrap().with_artifact_hmac_key(hmac_key);
+    assert!(
+        runtime.prepare(&raw_artifact, base_config()).is_err(),
+        "unauthenticated raw serialized component must be rejected"
+    );
+    let artifact = super::compiler::wrap_authenticated_artifact(&raw_artifact, &hmac_key);
     assert_eq!(
         runtime
             .prepare(&artifact, base_config())

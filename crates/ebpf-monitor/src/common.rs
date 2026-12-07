@@ -287,20 +287,46 @@ impl TidIdentity {
         t
     }
 
-    /// Set the namespace field (truncated to 63 bytes + null).
-    pub fn set_namespace(&mut self, s: &str) {
-        let bytes = s.as_bytes();
-        let len = bytes.len().min(63);
-        self.namespace[..len].copy_from_slice(&bytes[..len]);
-        self.namespace[len] = 0;
+    /// Create a validated TidIdentity, rejecting values that cannot fit in the
+    /// 63-byte kernel ABI buffer without truncation or contain NUL bytes.
+    pub fn try_new(namespace: &str, app_id: &str) -> Result<Self, String> {
+        if namespace.is_empty() || namespace.len() > 63 || namespace.as_bytes().contains(&0) {
+            return Err(format!(
+                "namespace length {} invalid for 63-byte eBPF ABI (or contains NUL)",
+                namespace.len()
+            ));
+        }
+        if app_id.is_empty() || app_id.len() > 63 || app_id.as_bytes().contains(&0) {
+            return Err(format!(
+                "app_id length {} invalid for 63-byte eBPF ABI (or contains NUL)",
+                app_id.len()
+            ));
+        }
+        Ok(Self::new(namespace, app_id))
     }
 
-    /// Set the app_id field (truncated to 63 bytes + null).
-    pub fn set_app_id(&mut self, s: &str) {
+    fn copy_utf8_prefix(dst: &mut [u8; 64], s: &str) {
+        dst.fill(0);
         let bytes = s.as_bytes();
-        let len = bytes.len().min(63);
-        self.app_id[..len].copy_from_slice(&bytes[..len]);
-        self.app_id[len] = 0;
+        let mut len = bytes.len().min(63);
+        while len > 0 && !s.is_char_boundary(len) {
+            len -= 1;
+        }
+        if let Some(nul) = bytes[..len].iter().position(|&b| b == 0) {
+            len = nul;
+        }
+        dst[..len].copy_from_slice(&bytes[..len]);
+        dst[len] = 0;
+    }
+
+    /// Set the namespace field (UTF-8 char-boundary truncated to <= 63 bytes + null).
+    pub fn set_namespace(&mut self, s: &str) {
+        Self::copy_utf8_prefix(&mut self.namespace, s);
+    }
+
+    /// Set the app_id field (UTF-8 char-boundary truncated to <= 63 bytes + null).
+    pub fn set_app_id(&mut self, s: &str) {
+        Self::copy_utf8_prefix(&mut self.app_id, s);
     }
 
     /// Read namespace as a string (up to first null byte).
@@ -700,6 +726,12 @@ mod tests {
         let identity = TidIdentity::new(&long_ns, &long_app);
         assert!(identity.namespace_str().len() <= 63);
         assert!(identity.app_id_str().len() <= 63);
+        assert!(TidIdentity::try_new(&long_ns, "app:v1").is_err());
+        assert!(TidIdentity::try_new("ns", &long_app).is_err());
+        // Multi-byte UTF-8 boundary must never decode to "<invalid>".
+        let utf8_ns = format!("{}\u{00e9}", "a".repeat(62));
+        let utf8_id = TidIdentity::new(&utf8_ns, "app:v1");
+        assert_eq!(utf8_id.namespace_str(), "a".repeat(62));
     }
 
     #[test]

@@ -260,6 +260,9 @@ pub struct NamespaceMap {
     binding_epoch: AtomicU64,
     /// TID → TidIdentity. Always maintained. Primary identity store.
     tid_to_identity: RwLock<HashMap<u32, TidIdentity>>,
+    /// Host-side untruncated `(namespace, app_id)` keyed by `(tid, registered_at_ns)`
+    /// so names >63 bytes never collide through the fixed-width kernel ABI buffer.
+    tid_full_identities: RwLock<HashMap<(u32, u64), (String, String)>>,
     /// Recently removed identities retained only for asynchronous event labeling.
     /// Security decisions never consult this table.
     recent_tid_identities: RwLock<HashMap<u32, (TidIdentity, Instant)>>,
@@ -340,6 +343,7 @@ impl NamespaceMap {
             kernel_authority: true,
             binding_epoch: AtomicU64::new(1),
             tid_to_identity: RwLock::new(HashMap::new()),
+            tid_full_identities: RwLock::new(HashMap::new()),
             recent_tid_identities: RwLock::new(HashMap::new()),
             port_to_tid: RwLock::new(HashMap::new()),
             port_ttl: Duration::from_secs(300),
@@ -356,6 +360,7 @@ impl NamespaceMap {
             kernel_authority: false,
             binding_epoch: AtomicU64::new(1),
             tid_to_identity: RwLock::new(HashMap::new()),
+            tid_full_identities: RwLock::new(HashMap::new()),
             recent_tid_identities: RwLock::new(HashMap::new()),
             port_to_tid: RwLock::new(HashMap::new()),
             port_ttl: Duration::from_secs(300),
@@ -366,7 +371,29 @@ impl NamespaceMap {
     ///
     /// Called from inside the `spawn_blocking` closure, after `gettid()`
     /// but before `instance.run()`.
-    pub fn register_tid(&self, tid: u32, mut identity: TidIdentity) -> Result<(), String> {
+    /// Register a TID with full untruncated namespace and app_id strings.
+    ///
+    /// The kernel map stores the ABI-bounded `TidIdentity` (keyed by `(tid, registered_at_ns)`),
+    /// while the host-side table retains full strings so names >63 bytes never collide.
+    pub fn register_tid_full(&self, tid: u32, namespace: &str, app_id: &str) -> Result<(), String> {
+        let identity = TidIdentity::new(namespace, app_id);
+        self.register_tid_inner(
+            tid,
+            identity,
+            Some((namespace.to_owned(), app_id.to_owned())),
+        )
+    }
+
+    pub fn register_tid(&self, tid: u32, identity: TidIdentity) -> Result<(), String> {
+        self.register_tid_inner(tid, identity, None)
+    }
+
+    fn register_tid_inner(
+        &self,
+        tid: u32,
+        mut identity: TidIdentity,
+        full_identity: Option<(String, String)>,
+    ) -> Result<(), String> {
         identity.flags = TidFlags::Enabled as u32;
         identity.registered_at_ns = Self::now_ns();
 
@@ -374,7 +401,7 @@ impl NamespaceMap {
         {
             let mut maps = self.inner.lock().unwrap();
             for map in maps.iter_mut() {
-                if let Err(e) = map.insert(tid, identity, 0) {
+                if let Err(e) = map.insert(&tid, &identity, 0) {
                     for inserted in maps.iter_mut() {
                         let _ = inserted.remove(&tid);
                     }
@@ -395,12 +422,26 @@ impl NamespaceMap {
             }
         }
 
+        let (full_ns, full_app) = full_identity.unwrap_or_else(|| {
+            (
+                identity.namespace_str().to_owned(),
+                identity.app_id_str().to_owned(),
+            )
+        });
         self.recent_tid_identities.write().unwrap().remove(&tid);
+        {
+            let mut full_map = self.tid_full_identities.write().unwrap();
+            full_map.retain(|&(existing_tid, _), _| existing_tid != tid);
+            full_map.insert(
+                (tid, identity.registered_at_ns),
+                (full_ns.clone(), full_app.clone()),
+            );
+        }
         self.tid_to_identity.write().unwrap().insert(tid, identity);
         info!(
             tid,
-            ns = identity.namespace_str(),
-            app = identity.app_id_str(),
+            ns = %full_ns,
+            app = %full_app,
             "TID registered"
         );
         Ok(())
@@ -417,6 +458,10 @@ impl NamespaceMap {
         }
 
         if let Some(identity) = self.tid_to_identity.write().unwrap().remove(&tid) {
+            self.tid_full_identities
+                .write()
+                .unwrap()
+                .remove(&(tid, identity.registered_at_ns));
             self.recent_tid_identities
                 .write()
                 .unwrap()
@@ -562,9 +607,23 @@ impl NamespaceMap {
         {
             return None;
         }
+        let (namespace, app_id) = self
+            .tid_full_identities
+            .read()
+            .ok()
+            .and_then(|full| {
+                full.get(&(snapshot.identity.tid, identity.registered_at_ns))
+                    .cloned()
+            })
+            .unwrap_or_else(|| {
+                (
+                    identity.namespace_str().to_owned(),
+                    identity.app_id_str().to_owned(),
+                )
+            });
         Some(CallerIdentity {
-            namespace: identity.namespace_str().to_owned(),
-            app_id: identity.app_id_str().to_owned(),
+            namespace,
+            app_id,
             tid: snapshot.identity.tid,
         })
     }
@@ -908,6 +967,23 @@ mod tests {
         // On non-Linux, is_tid_alive returns true, so nothing is removed.
         #[cfg(target_os = "linux")]
         assert!(_removed >= 1 || map.lookup_tid(999_999).is_none());
+    }
+
+    #[test]
+    fn test_long_namespace_and_app_id_do_not_collide() {
+        let map = NamespaceMap::new_fallback();
+        let prefix = "a".repeat(63);
+        let ns_a = format!("{prefix}-tenant-a");
+        let ns_b = format!("{prefix}-tenant-b");
+        map.register_tid_full(1001, &ns_a, "app-a:v1").unwrap();
+        map.register_tid_full(1002, &ns_b, "app-b:v1").unwrap();
+        map.bind_port(40001, 1001);
+        map.bind_port(40002, 1002);
+        let id_a = map.resolve_identity(40001).unwrap();
+        let id_b = map.resolve_identity(40002).unwrap();
+        assert_eq!(id_a.namespace, ns_a);
+        assert_eq!(id_b.namespace, ns_b);
+        assert_ne!(id_a.namespace, id_b.namespace);
     }
 
     #[test]

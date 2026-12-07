@@ -9,7 +9,7 @@ These sample apps are used as platform fixtures first and reference implementati
   - production-like enough for simple service-to-service and route/gateway tests
   - honors `PORT`, `BIND_ADDR`, and `HOST` in both native and Wasm execution
 - `postgres-app`
-  - PostgreSQL example built on `wasi-pg-client` for both native and Wasm execution
+  - PostgreSQL example built on `wasi-pg-client 0.3.0` for both native and WASI Preview 3 (`wasm32-wasip3`) execution, with WASI 0.3 async transport and Post-Quantum TLS (`X25519MLKEM768` via `rustls-pure` / `ml-kem`)
   - exposes the same `/`, `/health`, and `/query` surface in both targets
   - still intentionally small; it demonstrates the connection path, not a full application data model
 - `grpc-echo`
@@ -29,7 +29,7 @@ See also:
 - `http-p3-probe` is a disposable asynchronous WASI P3 HTTP/database transport
   fixture. It supports `/health`, `/probe/http`, `/probe/tcp`, `/probe/postgres`
   and `/probe/trigger-identity`; targets come only from operator environment.
-  Build with `cargo build --target wasm32-wasip2 -p http-p3-probe`, then run
+  Build with `cargo build --target wasm32-wasip3 -p http-p3-probe`, then run
   `cargo test -p runtime --test p3_service -- --ignored --skip p3_postgres` in WSL.
 
 - [`docs/grpc-compatibility.md`](../docs/grpc-compatibility.md)

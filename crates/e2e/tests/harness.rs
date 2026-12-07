@@ -691,17 +691,15 @@ fn ensure_wasm_package_built_once(
         _ => return Err(format!("unsupported wasm package: {package_name}").into()),
     };
 
+    let target = match package_name {
+        "postgres-app" => "wasm32-wasip3",
+        _ => "wasm32-wasip2",
+    };
+
     let result = cell.get_or_init(|| {
-        eprintln!("Building {}.wasm...", package_name);
+        eprintln!("Building {}.wasm for {}...", package_name, target);
         match std::process::Command::new("cargo")
-            .args([
-                "build",
-                "--release",
-                "--target",
-                "wasm32-wasip2",
-                "-p",
-                package_name,
-            ])
+            .args(["build", "--release", "--target", target, "-p", package_name])
             .current_dir(workspace_root)
             .status()
         {
@@ -798,7 +796,7 @@ pub fn find_postgres_app_wasm() -> Result<PathBuf, Box<dyn std::error::Error>> {
     let manifest_dir = env!("CARGO_MANIFEST_DIR");
     let workspace_root = Path::new(manifest_dir).parent().unwrap().parent().unwrap();
     let wasm_path =
-        cargo_target_dir(workspace_root).join("wasm32-wasip2/release/postgres-app.wasm");
+        cargo_target_dir(workspace_root).join("wasm32-wasip3/release/postgres-app.wasm");
     ensure_wasm_package_built_once("postgres-app", workspace_root)?;
 
     if wasm_path.exists() {

@@ -61,6 +61,20 @@ pub fn configure_request_store<T>(
     Ok(())
 }
 
+/// Configure a per-request async store with cooperative fuel yielding so
+/// CPU-heavy guest code cannot monopolize the single-threaded Tokio reactor.
+pub fn configure_async_request_store<T>(
+    store: &mut Store<T>,
+    fuel: FuelQuota,
+    timeout_ms: Option<u32>,
+) -> Result<(), PlatformError> {
+    configure_request_store(store, fuel, timeout_ms)?;
+    store
+        .fuel_async_yield_interval(Some(10_000))
+        .map_err(|e| PlatformError::runtime(format!("fuel async yield error: {e}")))?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod request_budget_tests {
     use super::*;
@@ -246,33 +260,40 @@ impl MemoryLimiter {
 impl ResourceLimiter for MemoryLimiter {
     fn memory_growing(
         &mut self,
-        _current: usize,
+        current: usize,
         desired: usize,
         _maximum: Option<usize>,
     ) -> Result<bool, wasmtime::Error> {
-        let desired = desired as u64;
-        if desired > self.max_memory {
+        let delta = (desired as u64).saturating_sub(current as u64);
+        let next_total = self.memory_used.saturating_add(delta);
+        if next_total > self.max_memory {
             self.record_memory_growth_denied();
-            return Ok(false); // Refuse memory growth
+            return Ok(false);
         }
-        self.memory_used = desired;
-        self.record_memory_growth(desired);
+        self.memory_used = next_total;
+        self.record_memory_growth(next_total);
         Ok(true)
     }
 
     fn table_growing(
         &mut self,
-        _current: usize,
+        current: usize,
         desired: usize,
         _maximum: Option<usize>,
     ) -> Result<bool, wasmtime::Error> {
-        let desired = desired as u32;
-        if desired > self.max_table_elements {
+        let Ok(desired_u32) = u32::try_from(desired) else {
+            self.record_table_growth_denied();
+            return Ok(false);
+        };
+        let current_u32 = u32::try_from(current).unwrap_or(u32::MAX);
+        let delta = desired_u32.saturating_sub(current_u32);
+        let next_total = self.table_elements.saturating_add(delta);
+        if next_total > self.max_table_elements {
             self.record_table_growth_denied();
             return Ok(false);
         }
-        self.table_elements = desired;
-        self.record_table_growth(desired);
+        self.table_elements = next_total;
+        self.record_table_growth(next_total);
         Ok(true)
     }
 }
@@ -363,5 +384,28 @@ mod tests {
                 .load(std::sync::atomic::Ordering::Relaxed),
             1
         );
+    }
+
+    #[test]
+    fn test_memory_limiter_accumulates_across_multiple_memories_and_tables() {
+        let mut limiter = MemoryLimiter::new(
+            MemoryPages(2),
+            ExtendedLimits {
+                max_table_elements: 16,
+                ..ExtendedLimits::default()
+            },
+            None,
+        );
+        assert!(limiter.memory_growing(0, 65_536, None).unwrap());
+        assert_eq!(limiter.current_memory(), 65_536);
+        assert!(limiter.memory_growing(0, 65_536, None).unwrap());
+        assert_eq!(limiter.current_memory(), 131_072);
+        assert!(!limiter.memory_growing(0, 65_536, None).unwrap());
+        assert_eq!(limiter.current_memory(), 131_072);
+
+        assert!(limiter.table_growing(0, 10, None).unwrap());
+        assert!(limiter.table_growing(0, 6, None).unwrap());
+        assert!(!limiter.table_growing(0, 1, None).unwrap());
+        assert_eq!(limiter.current_table_elements(), 16);
     }
 }

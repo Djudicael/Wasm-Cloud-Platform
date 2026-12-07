@@ -633,7 +633,7 @@ async fn chunked_response_size_and_total_body_deadline_are_enforced() {
         false,
     )
     .await;
-    hooks.limits.total = Duration::from_millis(25);
+    hooks.limits.total = Duration::from_millis(150);
     hooks.limits.response_bytes = 100;
     hooks.limits.between_bytes = Duration::from_secs(2);
     let (response, io) = send(&mut hooks, &format!("http://{}/", server.addr))

@@ -3,7 +3,8 @@ use std::collections::HashMap;
 
 #[test]
 fn optional_request_budget_survives_manifest_config_export_roundtrip() {
-    let mut manifest: DeployManifest = toml::from_str("").unwrap();
+    let mut manifest: DeployManifest =
+        toml::from_str("[app]\nname = \"budget-app\"\nversion = \"v1\"\n").unwrap();
     assert_eq!(manifest.fuel.request_timeout_ms, None);
     manifest.fuel.request_timeout_ms = Some(180000);
     let config = manifest.to_app_config();
@@ -17,6 +18,9 @@ fn optional_request_budget_survives_manifest_config_export_roundtrip() {
 #[test]
 fn schedules_round_trip_and_reject_unsupported_or_unbounded_options() {
     let input = r#"
+[app]
+name = "sched-app"
+version = "v1"
 [[triggers]]
 kind = "schedule"
 id = "dispatch"
@@ -411,7 +415,7 @@ allowed_callers = ["agents/broker:v1"]
 #[test]
 fn extended_limits_survive_manifest_config_and_export_round_trip() {
     let manifest: DeployManifest =
-        toml::from_str("[limits]\nmax_table_elements=11000\nmax_open_fds=12\n").unwrap();
+        toml::from_str("[app]\nname = \"limits-app\"\nversion = \"v1\"\n[limits]\nmax_table_elements=11000\nmax_open_fds=12\n").unwrap();
     let config = manifest.to_app_config();
     let limits = config.extended_limits.as_ref().unwrap();
     assert_eq!(limits.max_table_elements, Some(11000));
@@ -424,7 +428,8 @@ fn extended_limits_survive_manifest_config_and_export_round_trip() {
         decoded.to_app_config().extended_limits,
         config.extended_limits
     );
-    let omitted: DeployManifest = toml::from_str("").unwrap();
+    let omitted: DeployManifest =
+        toml::from_str("[app]\nname = \"limits-app\"\nversion = \"v1\"\n").unwrap();
     assert!(omitted.to_app_config().extended_limits.is_none());
     assert!(!toml::to_string(&omitted).unwrap().contains("[limits]"));
     assert_eq!(

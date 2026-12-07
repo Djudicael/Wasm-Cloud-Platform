@@ -439,21 +439,16 @@ impl AsyncWrite for PolicyStream {
             return Poll::Ready(Ok(0));
         }
         let enforcer = &self.slot.0;
-        let limit = enforcer.policy.network.max_egress_bytes;
-        let count = if limit == 0 {
-            buf.len()
-        } else {
-            (buf.len() as u64)
-                .min(limit.saturating_sub(enforcer.counters.egress_bytes.load(Ordering::Acquire)))
-                as usize
+        let reserve = match enforcer.try_reserve_egress_up_to(buf.len() as u64) {
+            Ok(grant) => grant,
+            Err(err) => {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("HTTP egress quota: {err:?}"),
+                )));
+            }
         };
-        let reserve = count.max(1) as u64;
-        if let Err(err) = enforcer.check_and_record_egress(reserve) {
-            return Poll::Ready(Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                format!("HTTP egress quota: {err:?}"),
-            )));
-        }
+        let count = reserve as usize;
         let result = Pin::new(&mut self.stream).poll_write(cx, &buf[..count]);
         let written = match &result {
             Poll::Ready(Ok(n)) => *n as u64,

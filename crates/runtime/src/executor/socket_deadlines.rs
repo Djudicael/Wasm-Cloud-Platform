@@ -395,11 +395,11 @@ fn register(linker: &mut Linker<StoreState>, async_io: bool) -> wasmtime::Result
 
     register_streams(linker, async_io, STREAMS)?;
     register_udp(linker, async_io, UDP)?;
-    register_lookup(linker)?;
+    register_lookup(linker, async_io)?;
     Ok(())
 }
 
-fn register_lookup(linker: &mut Linker<StoreState>) -> wasmtime::Result<()> {
+fn register_lookup(linker: &mut Linker<StoreState>, async_io: bool) -> wasmtime::Result<()> {
     const LOOKUP: &str = "wasi:sockets/ip-name-lookup@0.2.12";
     linker.instance(LOOKUP)?.func_wrap(
         "resolve-addresses",
@@ -443,16 +443,19 @@ fn register_lookup(linker: &mut Linker<StoreState>) -> wasmtime::Result<()> {
             Ok((child,))
         },
     )?;
-    linker.instance(LOOKUP)?.resource(
+    async_drop!(
+        linker,
+        async_io,
+        LOOKUP,
         "resolve-address-stream",
-        ResourceType::host::<lookup::ResolveAddressStream>(),
-        |mut store, rep| {
-            let state = store.data_mut();
-            lookup::HostResolveAddressStream::drop(&mut state.sockets(), Resource::new_own(rep))?;
+        lookup::ResolveAddressStream,
+        |state, resource| {
+            let rep = resource.rep();
+            lookup::HostResolveAddressStream::drop(&mut state.sockets(), resource).await?;
             state.io_deadlines.forget(rep);
             Ok(())
-        },
-    )?;
+        }
+    );
     Ok(())
 }
 
@@ -871,17 +874,19 @@ fn register_udp(
             Ok((socket_result(result)?,))
         },
     )?;
-    linker.instance(interface)?.resource(
+    async_drop!(
+        linker,
+        async_io,
+        interface,
         "incoming-datagram-stream",
-        ResourceType::host::<udp::IncomingDatagramStream>(),
-        |mut store, rep| {
-            let state = store.data_mut();
-            let stream = Resource::<udp::IncomingDatagramStream>::new_own(rep);
-            udp::HostIncomingDatagramStream::drop(&mut state.sockets(), stream)?;
+        udp::IncomingDatagramStream,
+        |state, stream| {
+            let rep = stream.rep();
+            udp::HostIncomingDatagramStream::drop(&mut state.sockets(), stream).await?;
             state.io_deadlines.forget(rep);
             Ok(())
-        },
-    )?;
+        }
+    );
     async_drop!(
         linker,
         async_io,

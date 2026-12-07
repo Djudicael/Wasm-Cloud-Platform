@@ -11,8 +11,14 @@ serde_json = { workspace = true }
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 axum = { workspace = true }
 tokio = { workspace = true }
-wasi-pg-client = { version = "0.2.0", features = ["tokio-transport"] }
+wasi-pg-client = { version = "0.3.0", features = ["tokio-transport"] }
 
 [target.'cfg(target_family = "wasm")'.dependencies]
-wasi-pg-client = "0.2.0"
-wstd = "0.6"
+wasi-pg-client = { version = "0.3.0", default-features = false, features = [
+    "tls",
+    "tls-pure",
+    "scram",
+    "tracing",
+] }
+wasip3 = "0.11.0"
+wit-bindgen = "0.64.0"

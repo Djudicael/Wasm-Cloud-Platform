@@ -42,6 +42,36 @@ pub fn is_mesh_address(address: SocketAddr) -> bool {
         && address.port() == crate::INTERNAL_GATEWAY_PORT
 }
 
+/// Returns true if the canonicalized IP belongs to a reserved, loopback,
+/// link-local, metadata, ULA, CGNAT, NAT64, 6to4, or unspecified range.
+pub fn is_reserved_or_metadata_ip(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => {
+            let octets = v4.octets();
+            v4.is_loopback()
+                || v4.is_unspecified()
+                || v4.is_link_local()
+                || v4.is_multicast()
+                || v4.is_broadcast()
+                || octets[0] == 0 // 0.0.0.0/8
+                || octets[0] >= 240 // 240.0.0.0/4 reserved
+                || (octets[0] == 100 && (octets[1] & 0b1100_0000) == 64) // 100.64.0.0/10 CGNAT & 100.100.100.200
+                || octets[..3] == [192, 0, 0] // 192.0.0.0/24 IETF protocol assignments
+        }
+        IpAddr::V6(v6) => {
+            let segs = v6.segments();
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_unicast_link_local()
+                || v6.is_multicast()
+                || (segs[0] & 0xfe00) == 0xfc00 // fc00::/7 ULA (includes fd00::/8 AWS IMDSv6 fd00:ec2::254)
+                || (segs[0] == 0x0064 && segs[1] == 0xff9b) // 64:ff9b::/96 & 64:ff9b:1::/48 NAT64
+                || segs[0] == 0x2002 // 2002::/16 6to4
+                || segs[..6] == [0, 0, 0, 0, 0, 0] // ::/96 deprecated IPv4-compatible IPv6
+        }
+    }
+}
+
 impl NetworkPolicy {
     /// Additional profile constraints; CIDR and operator checks still apply.
     pub fn check_profile_destination(
@@ -49,6 +79,12 @@ impl NetworkPolicy {
         address: SocketAddr,
         http: bool,
     ) -> Result<(), &'static str> {
+        let ip = address.ip().to_canonical();
+        // Even under the legacy (no-profile) policy, unspecified addresses (0.0.0.0 / ::)
+        // route to loopback on Linux and must never bypass the loopback gate.
+        if ip.is_unspecified() {
+            return Err("unspecified destination address is prohibited");
+        }
         let Some(profile) = self.profile else {
             return Ok(());
         };
@@ -62,32 +98,13 @@ impl NetworkPolicy {
             return Err("mesh-only permits only the local mesh gateway");
         }
         if !http
-            && !self.allowed_tcp_endpoints.contains(&SocketAddr::new(
-                address.ip().to_canonical(),
-                address.port(),
-            ))
+            && !self
+                .allowed_tcp_endpoints
+                .contains(&SocketAddr::new(ip, address.port()))
         {
             return Err("egress-allowlist denies direct raw socket connections");
         }
-        let ip = address.ip().to_canonical();
-        let prohibited = match ip {
-            IpAddr::V4(ip) => {
-                ip.is_loopback()
-                    || ip.is_link_local()
-                    || ip.is_multicast()
-                    || ip.is_broadcast()
-                    || ip.octets()[0] == 0
-                    || ip.octets()[0] >= 240
-                    || ip.octets()[..2] == [100, 100] && ip.octets()[2..] == [100, 200]
-            }
-            IpAddr::V6(ip) => {
-                ip.is_loopback()
-                    || ip.is_unspecified()
-                    || ip.is_unicast_link_local()
-                    || ip.is_multicast()
-            }
-        };
-        if prohibited {
+        if is_reserved_or_metadata_ip(ip) {
             return Err("profile prohibits reserved or metadata destination");
         }
         Ok(())
@@ -132,10 +149,15 @@ impl NetworkPolicy {
                     );
                 }
                 if self.allowed_cidrs.iter().any(|cidr| {
-                    cidr.parse::<ipnet::IpNet>()
-                        .is_ok_and(|net| net.prefix_len() == 0)
+                    cidr.parse::<ipnet::IpNet>().is_ok_and(|net| match net {
+                        ipnet::IpNet::V4(v4) => v4.prefix_len() < 8,
+                        ipnet::IpNet::V6(v6) => v6.prefix_len() < 16,
+                    })
                 }) {
-                    return Err("egress-allowlist prohibits unrestricted /0 CIDRs".into());
+                    return Err(
+                        "egress-allowlist prohibits overly broad CIDRs (< /8 IPv4 or < /16 IPv6)"
+                            .into(),
+                    );
                 }
             }
             _ => {}
@@ -155,6 +177,9 @@ pub struct NetworkAdmissionConfig {
     /// Control-plane addresses/ranges and other node-wide forbidden egress.
     #[serde(default)]
     pub denied_cidrs: Vec<String>,
+    /// Optional operator allow-list of host directories that applications may preopen.
+    #[serde(default)]
+    pub allowed_preopen_roots: Vec<String>,
 }
 
 impl NetworkAdmissionConfig {
@@ -164,6 +189,9 @@ impl NetworkAdmissionConfig {
             name.is_empty() || name.contains('/') || name.bytes().any(|b| b.is_ascii_whitespace())
         }) {
             return Err("protected_namespaces requires nonempty namespace names".into());
+        }
+        for root in &self.allowed_preopen_roots {
+            super::validate_preopen_path(root)?;
         }
         Ok(())
     }
@@ -182,6 +210,21 @@ impl NetworkAdmissionConfig {
             return Err(
                 "protected namespace requires an explicit restrictive network profile".into(),
             );
+        }
+        if !policy.filesystem.allowed_paths.is_empty() && !self.allowed_preopen_roots.is_empty() {
+            for path in &policy.filesystem.allowed_paths {
+                let candidate = std::path::Path::new(path);
+                let allowed = self.allowed_preopen_roots.iter().any(|root| {
+                    let root_path = std::path::Path::new(root);
+                    candidate == root_path || candidate.starts_with(root_path)
+                });
+                if !allowed {
+                    return Err(format!(
+                        "filesystem allowed_path {:?} is outside node allowed_preopen_roots",
+                        path
+                    ));
+                }
+            }
         }
         Ok(())
     }
@@ -300,6 +343,8 @@ mod tests {
             "127.0.0.2:9080",
             "169.254.169.254:80",
             "1.1.1.1:443",
+            "0.0.0.0:9080",
+            "[::]:9080",
         ] {
             assert!(mesh
                 .check_profile_destination(address.parse().unwrap(), true)
@@ -311,6 +356,22 @@ mod tests {
         let mut bad = config(NetworkProfile::Isolated);
         bad.network.as_mut().unwrap().allow_outbound_tcp = Some(true);
         assert!(bad.resolve(8000).is_err());
+    }
+
+    #[test]
+    fn legacy_profile_rejects_unspecified_addresses() {
+        let legacy = NetworkPolicy::default();
+        for address in ["0.0.0.0:8080", "[::]:8080", "[::ffff:0.0.0.0]:8080"] {
+            assert!(
+                legacy
+                    .check_profile_destination(address.parse().unwrap(), false)
+                    .is_err(),
+                "{address} should be rejected"
+            );
+        }
+        assert!(legacy
+            .check_profile_destination("203.0.113.4:443".parse().unwrap(), false)
+            .is_ok());
     }
 
     #[test]
@@ -332,18 +393,37 @@ mod tests {
             "127.0.0.1:4222",
             "169.254.169.254:80",
             "100.100.100.200:80",
+            "100.64.0.1:443",
+            "192.0.0.1:443",
             "[fe80::1]:443",
+            "[fd00:ec2::254]:80",
+            "[64:ff9b::169.254.169.254]:80",
+            "[2002:7f00:0001::1]:80",
             "[::ffff:127.0.0.1]:443",
+            "0.0.0.0:80",
+            "[::]:80",
         ] {
-            assert!(policy
-                .check_profile_destination(address.parse().unwrap(), true)
-                .is_err());
+            assert!(
+                policy
+                    .check_profile_destination(address.parse().unwrap(), true)
+                    .is_err(),
+                "{address} should be prohibited"
+            );
         }
         cfg.network.as_mut().unwrap().max_egress_bytes = Some(0);
         assert!(cfg.resolve(8000).is_err());
         cfg.network.as_mut().unwrap().max_egress_bytes = Some(1024);
-        cfg.network.as_mut().unwrap().allowed_cidrs = Some(vec!["0.0.0.0/0".into()]);
-        assert!(cfg.resolve(8000).is_err());
+        for broad in [
+            "0.0.0.0/0",
+            "0.0.0.0/1",
+            "128.0.0.0/1",
+            "::/0",
+            "::/1",
+            "2000::/8",
+        ] {
+            cfg.network.as_mut().unwrap().allowed_cidrs = Some(vec![broad.into()]);
+            assert!(cfg.resolve(8000).is_err(), "{broad} should be rejected");
+        }
         for host in [
             "*.example.com",
             "http://example.com",
@@ -361,6 +441,7 @@ mod tests {
         let admission = NetworkAdmissionConfig {
             protected_namespaces: vec!["agents".into()],
             denied_cidrs: vec!["172.20.0.10/32".into()],
+            allowed_preopen_roots: Vec::new(),
         };
         let mut app = AppConfig::default_for(AppId::new_namespaced("agents", "harness", "v1"));
         assert!(admission.validate_app(&app).is_err());

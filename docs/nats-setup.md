@@ -110,7 +110,7 @@ different credentials and empty entries are rejected before connection; a
 credentials file requires every address to omit userinfo. Percent-encode a
 comma inside credentials as `%2C`, since an unescaped comma separates servers.
 Plain `nats://` and `tls://` entries retain their individual transport schemes.
-Production validation requires every entry to use `tls://`; a TLS first entry
+Production validation requires every entry to use `tls://` and `nats.auth_hmac_key_env` to be configured (HMAC-SHA256 signing and verification of NATS control-plane event envelopes); a TLS first entry
 does not permit a later plaintext fallback. The list is retained unchanged by
 normal TOML loading and `--nats-url` overrides before NATS connection validation.
 The existing read-authorized `GET /admin/config` diagnostic projects NATS and

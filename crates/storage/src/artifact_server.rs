@@ -84,8 +84,14 @@ fn bearer_token(headers: &HeaderMap) -> Option<&str> {
     headers
         .get(axum::http::header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.strip_prefix("Bearer "))
-        .map(str::trim)
+        .and_then(|value| {
+            let (scheme, rest) = value.split_once(' ')?;
+            if scheme.eq_ignore_ascii_case("Bearer") {
+                Some(rest.trim())
+            } else {
+                None
+            }
+        })
         .filter(|token| !token.is_empty())
 }
 
@@ -211,9 +217,10 @@ fn ensure_authorized_peer(
 
     match bearer_token(headers) {
         Some(provided)
-            if peer_tokens
-                .iter()
-                .any(|cfg| cfg.token == provided && cfg.allows(action, now_ms)) =>
+            if peer_tokens.iter().any(|cfg| {
+                common::crypto::constant_time_eq(cfg.token.as_bytes(), provided.as_bytes())
+                    && cfg.allows(action, now_ms)
+            }) =>
         {
             Ok(())
         }

@@ -66,7 +66,7 @@ The Wasm Cloud Platform is a multi-tenant, Wasm-native application platform. Ins
 | Image format | OCI/container images | `.wasm` + AOT artifacts |
 | CPU accounting | Wall-clock time / cgroups | Wasm instruction fuel |
 | Density | 10s–100s per node | 1000s per node |
-| Networking | Direct TCP/HTTP | WASI Preview 2 sockets + proxy |
+| Networking | Direct TCP/HTTP | WASI Preview 2 / Preview 3 sockets & HTTP + Post-Quantum TLS (`X25519MLKEM768`) proxy |
 
 ---
 
@@ -74,8 +74,8 @@ The Wasm Cloud Platform is a multi-tenant, Wasm-native application platform. Ins
 
 ### Required
 
-- **Rust** 1.98.1 from the committed `rust-toolchain.toml`, including the
-  `wasm32-wasip2` target
+- **Rust** 1.100.1 from the committed `rust-toolchain.toml`, including the
+  `wasm32-wasip2` and `wasm32-wasip3` targets
 - **NATS Server** 2.10+ (with JetStream enabled)
 - **PostgreSQL** 14+ (for apps that need databases)
 - **Linux** with kernel 5.8+ (for eBPF monitoring; optional)
@@ -92,7 +92,7 @@ Production note:
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 source $HOME/.cargo/env
 
-# Add the WASI Preview 2 target
+# Verify the pinned Rust 1.100.1 toolchain and WASI Preview 2 / Preview 3 targets
 rustup show
 
 # Verify

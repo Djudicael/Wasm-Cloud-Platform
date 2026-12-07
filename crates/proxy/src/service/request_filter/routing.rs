@@ -5,6 +5,7 @@ use pingora_core::Result as PingoraResult;
 use pingora_proxy::Session;
 use tracing_opentelemetry::OpenTelemetrySpanExt as _;
 
+use crate::gateway::path::find_most_specific_endpoint_rule;
 use crate::service::{RequestCtx, WasmProxy};
 
 struct HeaderExtractor<'a>(&'a http::HeaderMap);
@@ -78,16 +79,12 @@ pub(super) async fn resolve_route(
 
 pub(super) fn find_endpoint_rule<'a>(
     ctx: &'a RequestCtx,
-    path: &str,
+    normalized_path: &str,
     method: &str,
 ) -> Option<&'a common::types::EndpointRule> {
-    ctx.route_config.as_ref().and_then(|cfg| {
-        cfg.endpoints.iter().find(|e| {
-            path.starts_with(&e.path)
-                && (e.methods.is_empty()
-                    || e.methods.iter().any(|m| m.eq_ignore_ascii_case(method)))
-        })
-    })
+    ctx.route_config
+        .as_ref()
+        .and_then(|cfg| find_most_specific_endpoint_rule(&cfg.endpoints, normalized_path, method))
 }
 
 pub(super) async fn handle_cors_preflight(

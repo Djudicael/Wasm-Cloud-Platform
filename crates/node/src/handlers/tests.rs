@@ -128,6 +128,8 @@ async fn build_test_dispatcher(
             &[9u8; 32],
         ),
         upgrade_signing_public_key: None,
+        allowed_preopen_roots: Vec::new(),
+        production_environment: false,
         secret_provider: Arc::new(LocalSecretProvider::new(store, SymmetricKey::generate())),
         secret_transport_keypair: Arc::new(BootstrapKeyPair::generate()),
         bootstrap_session,
@@ -224,13 +226,28 @@ async fn test_apply_secret_update_uses_secret_provider_bundle_format() {
     let store = Store::open(temp.path()).unwrap();
     let provider = LocalSecretProvider::new(store.clone(), SymmetricKey::generate());
     let app_id = AppId("secret-app:v1".to_string());
+    let keypair = BootstrapKeyPair::generate();
 
-    apply_secret_update(
+    // PlaintextUtf8V1 must be rejected
+    let err = apply_secret_update(
         &provider,
-        &BootstrapKeyPair::generate(),
+        &keypair,
         &app_id,
         "API_KEY",
         &SecretTransportEnvelope::plaintext_utf8("super-secret-value"),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.to_string().contains("PlaintextUtf8V1"));
+
+    // NodeTransportCiphertextV1 succeeds
+    let ciphertext = encrypt_for_peer(&keypair.public_bytes(), b"super-secret-value").unwrap();
+    apply_secret_update(
+        &provider,
+        &keypair,
+        &app_id,
+        "API_KEY",
+        &SecretTransportEnvelope::node_transport_ciphertext(ciphertext),
     )
     .await
     .unwrap();
@@ -340,7 +357,7 @@ async fn test_secret_update_event_roundtrip_persists_plaintext_via_secret_provid
                 assert_eq!(app_id, expected_app_id);
                 assert_eq!(key, expected_key);
                 assert!(target_node_id.is_none());
-                apply_secret_update(
+                let err = apply_secret_update(
                     provider.as_ref(),
                     &BootstrapKeyPair::generate(),
                     &app_id,
@@ -348,7 +365,8 @@ async fn test_secret_update_event_roundtrip_persists_plaintext_via_secret_provid
                     &secret,
                 )
                 .await
-                .unwrap();
+                .expect_err("PlaintextUtf8V1 must be rejected on NATS secret updates");
+                assert!(err.to_string().contains("PlaintextUtf8V1"));
                 if let Some(tx) = tx.lock().unwrap().take() {
                     let _ = tx.send(());
                 }
@@ -372,10 +390,10 @@ async fn test_secret_update_event_roundtrip_persists_plaintext_via_secret_provid
         .expect("timed out waiting for secret update event to be handled")
         .expect("secret update handler dropped before acknowledging");
 
-    let plaintext = provider.get(&app_id, &key).await.unwrap();
-    assert_eq!(plaintext, expected_value);
-    let raw = store.load_secrets(&app_id).unwrap().unwrap();
-    assert_ne!(raw, expected_value.as_bytes());
+    assert!(
+        provider.get(&app_id, &key).await.is_err(),
+        "rejected plaintext secret update must not be persisted"
+    );
 }
 
 #[tokio::test]

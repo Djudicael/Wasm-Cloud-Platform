@@ -1,6 +1,7 @@
 //! Authoritative HTTP identity shared by the edge and internal gateways.
 
 use http::{HeaderMap, HeaderName, HeaderValue};
+use pingora::http::RequestHeader;
 
 use super::oidc::UserIdentity;
 
@@ -19,6 +20,21 @@ pub fn is_identity_header(name: &str) -> bool {
         .any(|reserved| name.eq_ignore_ascii_case(reserved))
 }
 
+fn sanitize_roles(roles: &[String]) -> Option<String> {
+    let valid: Vec<&str> = roles
+        .iter()
+        .map(String::as_str)
+        .filter(|role| {
+            !role.is_empty() && !role.contains(',') && !role.bytes().any(|b| b.is_ascii_control())
+        })
+        .collect();
+    if valid.is_empty() {
+        None
+    } else {
+        Some(valid.join(","))
+    }
+}
+
 /// Remove all values, including duplicates and future `X-User-*` extensions.
 pub fn strip_identity_headers(headers: &mut HeaderMap) {
     let names: Vec<HeaderName> = headers
@@ -28,6 +44,19 @@ pub fn strip_identity_headers(headers: &mut HeaderMap) {
         .collect();
     for name in names {
         headers.remove(name);
+    }
+}
+
+/// Remove all identity headers from a Pingora `RequestHeader`.
+pub fn strip_identity_headers_req(request: &mut RequestHeader) {
+    let names: Vec<HeaderName> = request
+        .headers
+        .keys()
+        .filter(|name| is_identity_header(name.as_str()))
+        .cloned()
+        .collect();
+    for name in names {
+        request.remove_header(&name);
     }
 }
 
@@ -52,9 +81,38 @@ pub fn write_user_identity(headers: &mut HeaderMap, identity: Option<&UserIdenti
             headers.insert("x-user-email", value);
         }
     }
-    if !identity.roles.is_empty() {
-        if let Ok(value) = HeaderValue::from_str(&identity.roles.join(",")) {
+    if let Some(joined) = sanitize_roles(&identity.roles) {
+        if let Ok(value) = HeaderValue::from_str(&joined) {
             headers.insert("x-user-roles", value);
+        }
+    }
+}
+
+/// Replace user claims on a Pingora `RequestHeader` with values from gateway authentication only.
+pub fn write_user_identity_req(request: &mut RequestHeader, identity: Option<&UserIdentity>) {
+    let names: Vec<HeaderName> = request
+        .headers
+        .keys()
+        .filter(|name| name.as_str().starts_with("x-user-"))
+        .cloned()
+        .collect();
+    for name in names {
+        request.remove_header(&name);
+    }
+    let Some(identity) = identity else {
+        return;
+    };
+    if let Ok(value) = HeaderValue::from_str(&identity.sub) {
+        let _ = request.insert_header("x-user-id", value);
+    }
+    if let Some(email) = &identity.email {
+        if let Ok(value) = HeaderValue::from_str(email) {
+            let _ = request.insert_header("x-user-email", value);
+        }
+    }
+    if let Some(joined) = sanitize_roles(&identity.roles) {
+        if let Ok(value) = HeaderValue::from_str(&joined) {
+            let _ = request.insert_header("x-user-roles", value);
         }
     }
 }
@@ -103,5 +161,18 @@ mod tests {
                 assert!(!headers.contains_key(name));
             }
         }
+    }
+
+    #[test]
+    fn rejects_comma_injection_in_roles() {
+        let mut headers = HeaderMap::new();
+        let identity = UserIdentity {
+            sub: "user-1".into(),
+            email: None,
+            roles: vec!["viewer".into(), "guest,admin".into(), "editor".into()],
+            raw_claims: serde_json::json!({}),
+        };
+        write_user_identity(&mut headers, Some(&identity));
+        assert_eq!(headers["x-user-roles"], "viewer,editor");
     }
 }

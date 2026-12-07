@@ -61,7 +61,7 @@ pub fn quarantine_db_file(path: &Path, reason: &str) -> std::io::Result<PathBuf>
         .and_then(|name| name.to_str())
         .unwrap_or("state.redb");
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    let timestamp = chrono::Utc::now().format("%Y%m%dT%H%M%SZ");
+    let timestamp = jiff::Timestamp::now().strftime("%Y%m%dT%H%M%SZ");
     let reason = sanitize_quarantine_reason(reason);
 
     for attempt in 0..100u32 {

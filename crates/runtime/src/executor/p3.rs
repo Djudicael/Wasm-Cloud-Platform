@@ -82,7 +82,7 @@ pub(super) fn spawn(
                                     let state = build_store_state(&config, env, addr.port(), check, Some(counters))?;
                                     let mut store = Store::new(&engine, state);
                                     store.limiter(|s| &mut s.limiter);
-                                    configure_request_store(&mut store, config.fuel_quota, config.request_timeout_ms)?;
+                                    configure_async_request_store(&mut store, config.fuel_quota, config.request_timeout_ms)?;
                                     let mut store = observations::ObservedStore::new(store, observer, config.fuel_quota.0);
                                     let response_status = store.status.clone();
                                     let request_timeout = common::types::request_timeout_duration(config.request_timeout_ms).map_err(wasmtime::Error::msg)?;
@@ -108,7 +108,11 @@ pub(super) fn spawn(
                                     result.map(|response| response.map(|body| crate::request_activity::ActivityBody::new(body, Some(activity))))
                                 }
                             });
-                            if let Err(error) = http2::Builder::new(TokioExecutor::new()).serve_connection(TokioIo::new(client), service).await {
+                            let mut h2_builder = http2::Builder::new(TokioExecutor::new());
+                            h2_builder
+                                .max_concurrent_streams(256)
+                                .max_header_list_size(64 * 1024);
+                            if let Err(error) = h2_builder.serve_connection(TokioIo::new(client), service).await {
                                 tracing::warn!(%error, "P3 HTTP adapter connection failed");
                             }
                         });
