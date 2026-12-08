@@ -616,8 +616,23 @@ impl Drop for DeployIngressProcess {
     }
 }
 
+fn env_binary_override(var: &str) -> Option<PathBuf> {
+    std::env::var_os(var)
+        .map(PathBuf::from)
+        .filter(|path| path.exists())
+}
+
+fn skip_auto_build() -> bool {
+    std::env::var("WCP_E2E_SKIP_AUTO_BUILD")
+        .map(|value| value == "1" || value.eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+}
+
 /// Helper to find the wasm-node binary
 fn find_node_binary() -> Result<PathBuf, Box<dyn std::error::Error>> {
+    if let Some(path) = env_binary_override("WASM_NODE_BINARY") {
+        return Ok(path);
+    }
     let manifest_dir = env!("CARGO_MANIFEST_DIR");
     let workspace_root = Path::new(manifest_dir).parent().unwrap().parent().unwrap();
     let debug_binary = cargo_target_dir(workspace_root).join("debug/wasm-node");
@@ -627,6 +642,9 @@ fn find_node_binary() -> Result<PathBuf, Box<dyn std::error::Error>> {
 
 /// Helper to find the wasm-ctl binary
 pub fn find_ctl_binary() -> Result<PathBuf, Box<dyn std::error::Error>> {
+    if let Some(path) = env_binary_override("WASM_CTL_BINARY") {
+        return Ok(path);
+    }
     let manifest_dir = env!("CARGO_MANIFEST_DIR");
     let workspace_root = Path::new(manifest_dir).parent().unwrap().parent().unwrap();
     let debug_binary = cargo_target_dir(workspace_root).join("debug/wasm-ctl");
@@ -635,6 +653,9 @@ pub fn find_ctl_binary() -> Result<PathBuf, Box<dyn std::error::Error>> {
 }
 
 fn find_deploy_ingress_binary() -> Result<PathBuf, Box<dyn std::error::Error>> {
+    if let Some(path) = env_binary_override("WASM_DEPLOY_INGRESS_BINARY") {
+        return Ok(path);
+    }
     let manifest_dir = env!("CARGO_MANIFEST_DIR");
     let workspace_root = Path::new(manifest_dir).parent().unwrap().parent().unwrap();
     let debug_binary = cargo_target_dir(workspace_root).join("debug/wasm-deploy-ingress");
@@ -790,7 +811,9 @@ pub fn find_hello_axum_wasm() -> Result<PathBuf, Box<dyn std::error::Error>> {
     let manifest_dir = env!("CARGO_MANIFEST_DIR");
     let workspace_root = Path::new(manifest_dir).parent().unwrap().parent().unwrap();
     let wasm_path = cargo_target_dir(workspace_root).join("wasm32-wasip2/release/hello-axum.wasm");
-    ensure_wasm_package_built_once("hello-axum", workspace_root)?;
+    if !(skip_auto_build() && wasm_path.exists()) {
+        ensure_wasm_package_built_once("hello-axum", workspace_root)?;
+    }
 
     if wasm_path.exists() {
         Ok(wasm_path)
@@ -806,7 +829,9 @@ pub fn find_echo_service_wasm() -> Result<PathBuf, Box<dyn std::error::Error>> {
     let workspace_root = Path::new(manifest_dir).parent().unwrap().parent().unwrap();
     let wasm_path =
         cargo_target_dir(workspace_root).join("wasm32-wasip2/release/echo-service.wasm");
-    ensure_wasm_package_built_once("echo-service", workspace_root)?;
+    if !(skip_auto_build() && wasm_path.exists()) {
+        ensure_wasm_package_built_once("echo-service", workspace_root)?;
+    }
 
     if wasm_path.exists() {
         Ok(wasm_path)
@@ -822,7 +847,9 @@ pub fn find_postgres_app_wasm() -> Result<PathBuf, Box<dyn std::error::Error>> {
     let workspace_root = Path::new(manifest_dir).parent().unwrap().parent().unwrap();
     let wasm_path =
         cargo_target_dir(workspace_root).join("wasm32-wasip3/release/postgres-app.wasm");
-    ensure_wasm_package_built_once("postgres-app", workspace_root)?;
+    if !(skip_auto_build() && wasm_path.exists()) {
+        ensure_wasm_package_built_once("postgres-app", workspace_root)?;
+    }
 
     if wasm_path.exists() {
         Ok(wasm_path)
@@ -838,7 +865,9 @@ pub fn find_http_hello_component_wasm() -> Result<PathBuf, Box<dyn std::error::E
     let workspace_root = Path::new(manifest_dir).parent().unwrap().parent().unwrap();
     let wasm_path =
         cargo_target_dir(workspace_root).join("wasm32-wasip2/release/http_hello_component.wasm");
-    ensure_wasm_package_built_once("http-hello-component", workspace_root)?;
+    if !(skip_auto_build() && wasm_path.exists()) {
+        ensure_wasm_package_built_once("http-hello-component", workspace_root)?;
+    }
 
     if wasm_path.exists() {
         Ok(wasm_path)
@@ -852,7 +881,9 @@ pub fn find_wasi_grpc_echo_wasm() -> Result<PathBuf, Box<dyn std::error::Error>>
     let workspace_root = Path::new(manifest_dir).parent().unwrap().parent().unwrap();
     let wasm_path =
         cargo_target_dir(workspace_root).join("wasm32-wasip2/release/wasi_grpc_echo.wasm");
-    ensure_wasm_package_built_once("wasi-grpc-echo", workspace_root)?;
+    if !(skip_auto_build() && wasm_path.exists()) {
+        ensure_wasm_package_built_once("wasi-grpc-echo", workspace_root)?;
+    }
 
     if wasm_path.exists() {
         Ok(wasm_path)
