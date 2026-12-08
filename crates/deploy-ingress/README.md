@@ -210,9 +210,13 @@ The binary is configured through CLI flags or environment variables.
 
 Important variables:
 
+- `WASM_DEPLOY_INGRESS_ENVIRONMENT` (`development`, `test`, or `production`)
 - `WASM_DEPLOY_INGRESS_ID`
 - `WASM_DEPLOY_INGRESS_NATS_URL`
 - `WASM_DEPLOY_INGRESS_NATS_CREDS`
+- `WASM_DEPLOY_INGRESS_NATS_CA_CERT`
+- `WASM_DEPLOY_INGRESS_NATS_CLIENT_CERT`
+- `WASM_DEPLOY_INGRESS_NATS_CLIENT_KEY`
 - `WASM_DEPLOY_INGRESS_DB_PATH`
 - `WASM_DEPLOY_INGRESS_BIND_ADDRESS`
 - `WASM_DEPLOY_INGRESS_PORT`
@@ -230,6 +234,7 @@ Important variables:
 - `WASM_DEPLOY_INGRESS_HA_LEASE_TTL_SECS`
 - `WASM_DEPLOY_INGRESS_HA_LEASE_REFRESH_SECS`
 - `WASM_DEPLOY_INGRESS_REQUIRE_SIGNATURE`
+- `WASM_DEPLOY_INGRESS_TRUSTED_PUBLIC_KEYS`
 - `WASM_DEPLOY_INGRESS_ALLOWED_ISSUERS`
 - `WASM_DEPLOY_INGRESS_ALLOWED_IDENTITIES`
 - `WASM_DEPLOY_INGRESS_ALLOWED_REPOSITORIES`
@@ -329,4 +334,5 @@ Operational requirement:
 
 - node liveness/availability is derived from NATS cluster events, not from a separate control-plane registry service
 - artifact replication is eventually consistent across deploy-ingress instances, not transactional
-- signature verification currently uses a platform-provided Ed25519 envelope, not Sigstore/Cosign
+- signature policy is pre-validated before any remote artifact fetch, and newly ingested unverified Wasm blobs are deleted if post-fetch signature verification fails
+- `cosign-ed25519` verifies key-based Cosign-style payloads without Fulcio/Rekor; use `sigstore-bundle` for full Sigstore trust-root verification

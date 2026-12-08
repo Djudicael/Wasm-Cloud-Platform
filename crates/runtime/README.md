@@ -178,8 +178,7 @@ implemented by this adapter and fail closed. P2 socket behavior is unchanged.
 The pinned Wasmtime P3 ABI is experimental; this is not a general WASI P3
 conformance or production-support claim.
 
-The `apps/http-p3-probe` component exercises this path. Build it explicitly for
-`wasm32-wasip2`, then run `cargo test -p runtime --test p3_service -- --ignored --skip p3_postgres`.
+The `apps/http-p3-probe` component exercises this path (and both `apps/http-p3-probe` and `apps/postgres-app` with `wasi-pg-client 0.3.0` pure-Rust PQ TLS also compile explicitly for `wasm32-wasip3`). For the runtime integration test fixture path, build `http-p3-probe` for `wasm32-wasip2`, then run `cargo test -p runtime --test p3_service -- --ignored --skip p3_postgres`.
 For the database/quota test, set `WCP_P3_DATABASE_FILE` to a private file containing
 an explicitly selected disposable PostgreSQL URL and run the same test binary
 with the `p3_postgres` filter and `--ignored`. Credentials are not printed.
@@ -199,7 +198,7 @@ See [HTTP measurement semantics and required real-component tests](../../docs/ob
 
 The `WasiHttpHooks` implementation in `executor/http_policy.rs` resolves a
 hostname once and applies the composed TCP policy and supervisor gate before
-connecting to the resulting socket address. TLS verifies the original hostname;
+connecting to the resulting socket address. TLS verifies the original hostname (with Post-Quantum hybrid `X25519MLKEM768` enabled by default via `rustls` + `aws-lc-rs`);
 redirects are not followed automatically. HTTP connection reservations use the
 shared instance counters but have independent ownership from store teardown.
 They release with the transport, including failure and cancellation paths.
@@ -231,8 +230,9 @@ To exercise real outgoing-handler guest imports in WSL, build the fixture and
 run the explicit integration test:
 
 The P2 linker releases the owned `request-options` handle after delegating to
-Wasmtime's HTTP handler. This compensates for the pinned Wasmtime 48.0.1 handler
-cloning the options without deleting their consumed resource-table entry.
+Wasmtime's HTTP handler (originally added for Wasmtime 48.0.1 and kept on the
+current pinned Wasmtime 51.0.1 runtime so consumed options handles never leak
+resource-table slots).
 The filesystem `max_open_fds` resource-table ceiling remains unchanged. The
 guest regression performs 128 consecutive requests with fresh timeout options
 inside one invocation, including denied destinations, to exercise cleanup

@@ -85,7 +85,10 @@ cargo test -p ebpf-monitor --lib
 ```
 
 The BPF build uses the pinned nightly in `scripts/ebpf/build-ebpf.sh`, cleans the
-isolated BPF target first, and verifies all seven expected objects. A full local
+isolated BPF target first, and verifies all seven expected objects. At runtime,
+`crates/ebpf-monitor/src/loader.rs` searches for each object in order:
+`$WASM_NODE_EBPF_DIR/`, `<wasm-node-exe-dir>/ebpf/` (matching extracted release
+tarballs), the workspace BPF target directory, and `/opt/wasm-node/ebpf/`. A full local
 production-contract rehearsal uses:
 
 ```bash

@@ -19,7 +19,7 @@ This guide covers everything you need to deploy, configure, and manage Wasm appl
 
 ### Build a Wasm app
 
-The platform expects a Wasm module compiled for the `wasm32-wasip2` target. Here's a minimal Axum app:
+The platform supports WASI Preview 2 (`wasm32-wasip2`) and WASI Preview 3 (`wasm32-wasip3`, see [`apps/README.md`](../apps/README.md) and [`crates/runtime/README.md`](../crates/runtime/README.md#p3-http-services)) components. Here's a minimal `wasm32-wasip2` Axum app:
 
 ```bash
 # Create a new Rust project
@@ -100,7 +100,11 @@ Remote deploys use the deploy ingress URL, which can be configured separately fr
 ```bash
 export WASM_CTL_DEPLOY_API=https://deploy.example.com
 export WASM_CTL_AUTH_TOKEN=<deploy-ingress-bearer-token>
+# Optional: private-PKI PEM root CA for HTTPS deploy-ingress / admin endpoints
+# export WASM_CTL_CA_CERT=/etc/wasm-node/ca.crt
 ```
+
+In `production` mode (`environment = "production"` in `wasm-node`), direct node `deploy_intent` requests are rejected — production deployments must be submitted through `wasm-deploy-ingress`.
 
 or per command:
 

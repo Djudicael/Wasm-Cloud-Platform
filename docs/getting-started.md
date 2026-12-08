@@ -8,10 +8,11 @@ For deployment posture after your first successful startup, use [`docs/deploymen
 
 1. [Architecture Overview](#architecture-overview)
 2. [Prerequisites](#prerequisites)
-3. [Building from Source](#building-from-source)
-4. [Running a Single Node](#running-a-single-node)
-5. [Platform Components](#platform-components)
-6. [Next Steps](#next-steps)
+3. [Installing Prebuilt CI Releases](#installing-prebuilt-ci-releases)
+4. [Building from Source](#building-from-source)
+5. [Running a Single Node](#running-a-single-node)
+6. [Platform Components](#platform-components)
+7. [Next Steps](#next-steps)
 
 ---
 
@@ -134,24 +135,57 @@ brew services start postgresql
 
 ---
 
+## Installing Prebuilt CI Releases
+
+For Linux or WSL2 environments where you do not want to compile the platform and eBPF objects locally (for example, running the native platform from `wasmcloud_platform_harness` or staging hosts), download a verified `wasm-cloud-platform-release.tar.gz` bundle from GitHub Releases (published automatically on `v*` tags by `.github/workflows/release.yml`, or downloadable as a workflow artifact from manual `workflow_dispatch` runs).
+
+Each release archive includes:
+- `wasm-node` compiled with `--features ebpf`
+- `wasm-ctl` and `wasm-deploy-ingress`
+- `hello-axum.wasm` (`wasm32-wasip2` smoke component)
+- `ebpf/` containing all 7 compiled eBPF kernel ELF objects (`process_tracker`, `tcp_monitor`, `fd_watcher`, `mem_pressure`, `disk_monitor`, `syscall_counter`, `namespace_enforcer`)
+- `SHA256SUMS`, `RELEASE-MANIFEST.json`, `sbom.spdx.json`, `security-audit.json`, and Sigstore/SLSA attestation bundles
+
+```bash
+sha256sum -c wasm-cloud-platform-release.tar.gz.sha256
+mkdir -p /opt/wasm-platform
+tar -xzf wasm-cloud-platform-release.tar.gz -C /opt/wasm-platform
+
+# Verify internal checksums and run directly — wasm-node auto-discovers
+# /opt/wasm-platform/ebpf/* relative to the executable (or WASM_NODE_EBPF_DIR)
+(cd /opt/wasm-platform && sha256sum -c SHA256SUMS)
+/opt/wasm-platform/wasm-node --version
+```
+
+See [`INFRA_IMPL/process/RELEASE_ARTIFACT_PROMOTION.md`](../INFRA_IMPL/process/RELEASE_ARTIFACT_PROMOTION.md) for attestation verification and promotion gates.
+
+---
+
 ## Building from Source
 
 ### 1. Clone the repository
 
 ```bash
 git clone https://github.com/Djudicael/Wasm-Cloud-Platform.git
-cd wasm-cloud-platform
+cd Wasm-Cloud-Platform
 ```
 
 ### 2. Build the workspace
 
 ```bash
-# Build everything (takes 5–15 minutes on first run)
-cargo build --release
+# Build platform binaries with full Linux eBPF support (takes 5–15 minutes on first run)
+cargo build --release --bin wasm-node --features ebpf --bin wasm-ctl --bin wasm-deploy-ingress
+
+# Compile the 7 eBPF kernel ELF objects (Linux/WSL2 with pinned nightly + bpf-linker)
+bash scripts/ebpf/build-ebpf.sh
+
+# Or build without eBPF kernel loading (userspace fallback only, non-production):
+# cargo build --release
 
 # The release binaries will be at:
-# $CARGO_TARGET_DIR/release/wasm-node   ← The platform node
-# $CARGO_TARGET_DIR/release/wasm-ctl    ← The operator CLI
+# $CARGO_TARGET_DIR/release/wasm-node           ← The platform node
+# $CARGO_TARGET_DIR/release/wasm-ctl            ← The operator CLI
+# $CARGO_TARGET_DIR/release/wasm-deploy-ingress ← Control-plane remote deploy ingress
 ```
 
 ### 3. Install binaries to PATH
@@ -160,14 +194,17 @@ cargo build --release
 # Option 1: Copy to a local bin directory
 cp "$CARGO_TARGET_DIR/release/wasm-node" ~/.local/bin/
 cp "$CARGO_TARGET_DIR/release/wasm-ctl" ~/.local/bin/
+cp "$CARGO_TARGET_DIR/release/wasm-deploy-ingress" ~/.local/bin/
 
 # Option 2: Use cargo install
-cargo install --path crates/node
+cargo install --path crates/node --features ebpf
 cargo install --path crates/ctl
+cargo install --path crates/deploy-ingress
 
 # Verify
 wasm-node --version
 wasm-ctl --version
+wasm-deploy-ingress --version
 ```
 
 ---
@@ -344,6 +381,12 @@ The CLI tool for operators:
 | `node` | Node health checks and config |
 | `status` | Cluster health overview |
 
+For private-PKI HTTPS endpoints, pass `--ca-cert <pem-path>` (or `WASM_CTL_CA_CERT`).
+
+### wasm-deploy-ingress
+
+Control-plane HTTP ingress that accepts remote URL and OCI deploy intents from CI/CD (`POST /deploy/intent`), validates signature policy before fetching artifacts, stores verified Wasm blobs, replicates them across HA ingress peers over JetStream, and publishes `DeployApp` events to nodes. In `production` mode, `wasm-node` rejects direct node `deploy_intent` requests and requires deployments to enter through `wasm-deploy-ingress`. See [`deploy-ingress-operations.md`](deploy-ingress-operations.md).
+
 ### NATS (Control Plane)
 
 NATS with JetStream is the messaging backbone:
@@ -364,4 +407,4 @@ NATS with JetStream is the messaging backbone:
 - **[Internal Service Mesh](internal-mesh.md)** — Enable East-West communication between apps
 - **[NATS Setup & Security](nats-setup.md)** — Production NATS clustering and auth
 - **[Full Stack Example](full-stack-example.md)** — End-to-end: 2 apps + database + auth
-- **[Performance Benchmarks](performance-benchmarks.md)** ??? Measure platform cold-start and runtime latency on your Linux target
+- **[Performance Benchmarks](performance-benchmarks.md)** — Measure platform cold-start and runtime latency on your Linux target

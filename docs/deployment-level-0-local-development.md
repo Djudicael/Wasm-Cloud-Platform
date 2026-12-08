@@ -13,7 +13,7 @@ See also: [`deployment-levels.md`](deployment-levels.md)
 
 ## What To Install
 
-1. Rust with the `wasm32-wasip2` target
+1. Rust 1.100.1 (`rust-toolchain.toml`) with the `wasm32-wasip2` and `wasm32-wasip3` targets (or a prebuilt full-feature `wasm-cloud-platform-release.tar.gz` bundle from GitHub Releases)
 2. NATS with JetStream enabled
 3. optional PostgreSQL if you are testing database-backed apps
 
@@ -92,10 +92,12 @@ and checkout-scoped NATS/PostgreSQL. Read that repository's
 `crates/agentic-dev/README.md` for the supported flags and fixture-only E2E
 contract. It is separate from the standalone native-app and Wasmtime modes.
 On first use or node replacement, `--grant-ebpf-capabilities` explicitly grants
-the private node copy the required monitoring capabilities. BTF, readable
-tracefs and the pinned BPF build tools are prerequisites; disabling eBPF cannot
-exercise authenticated internal mesh calls. See [eBPF](ebpf.md) and
-[mesh attribution](internal-mesh.md).
+the private node copy the required monitoring capabilities. BTF and readable
+tracefs are host prerequisites (when using a prebuilt full-feature CI release
+bundle, `wasm-node` already includes `--features ebpf` and auto-discovers the
+bundled `ebpf/` ELF objects next to the executable without needing local BPF
+build tools); disabling eBPF cannot exercise authenticated internal mesh calls.
+See [eBPF](ebpf.md) and [mesh attribution](internal-mesh.md).
 Firecracker validation is reserved for later advanced integration rehearsals.
 Native-host tests do not establish guest-kernel, VM networking or full isolation
 behavior; retain a separate rehearsal gate for those concerns. Historical

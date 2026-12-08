@@ -278,11 +278,21 @@ enable_forged_header_detect = true
 
 Production admission requires `runtime.isolation_mode = "single-trust-domain"` and `ebpf.required = true`. Optional mode starts the reduced userspace fallback and reports degraded monitoring when loading, attachment, a probe, or the consumer fails.
 
+### eBPF ELF object discovery
+
+At startup, `wasm-node` (compiled with `--features ebpf`) resolves each of the seven ELF objects (`<name>` and `<name>.o`) in this order:
+
+1. `$WASM_NODE_EBPF_DIR/<name>` (explicit directory override)
+2. `<wasm-node-exe-dir>/ebpf/<name>` (matches the extracted `wasm-cloud-platform-release.tar.gz` layout out of the box without a source checkout)
+3. Workspace build output paths (`crates/ebpf-monitor/bpf/target/bpfel-unknown-none/release/<name>`, `bpf/target/bpfel-unknown-none/release/<name>`)
+4. System install path (`/opt/wasm-node/ebpf/<name>`)
+
 ### Environment variables
 
-The normal `WASM_NODE_<SECTION>_<KEY>` mapping applies to supported configuration fields, for example:
+The normal `WASM_NODE_<SECTION>_<KEY>` mapping applies to supported configuration fields, plus `WASM_NODE_EBPF_DIR` for overriding the compiled ELF directory:
 
 ```bash
+WASM_NODE_EBPF_DIR=/opt/wasm-platform/ebpf
 WASM_NODE_EBPF_ENABLED=true
 WASM_NODE_EBPF_REQUIRED=true
 WASM_NODE_EBPF_MEM_CRITICAL_THRESHOLD_PAGES=16384
@@ -419,6 +429,7 @@ dmesg | tail -50 | grep "bpf"
 - Kernel < 5.8: eBPF disabled, fallback to userspace polling
 - Missing BTF: Build kernel with `CONFIG_DEBUG_INFO_BTF=y`
 - Missing `CAP_BPF`: Run as root or add capability: `setcap cap_bpf,cap_perfmon,cap_net_admin+ep ./wasm-node`
+- Missing ELF objects: Ensure the seven compiled eBPF objects are in `<wasm-node-exe-dir>/ebpf/`, `/opt/wasm-node/ebpf/`, or point `WASM_NODE_EBPF_DIR` to the directory containing them (release tarballs bundle them under `ebpf/`).
 - Verifier error: Check struct alignment between kernel and userspace. Upgrade platform.
 
 ### Symptom: Ring buffer dropping events
