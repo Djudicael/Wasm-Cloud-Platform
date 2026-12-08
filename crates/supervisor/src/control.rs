@@ -109,14 +109,18 @@ impl Supervisor {
         if config.id != *app || expected.len() > 128 {
             return Ok(false);
         }
-        let bytes = if let Some((bytes, _)) = &compiled {
-            bytes.clone()
+        let prepared = if let Some((bytes, _)) = &compiled {
+            Arc::new(self.runtime.prepare(bytes, config.clone())?)
         } else {
-            self.store
+            let bytes = self
+                .store
                 .load_artifact(app)?
-                .ok_or_else(|| PlatformError::AppNotFound(app.0.clone()))?
+                .ok_or_else(|| PlatformError::AppNotFound(app.0.clone()))?;
+            Arc::new(
+                self.prepare_or_recompile_artifact(app, &bytes, config.clone())
+                    .await?,
+            )
         };
-        let prepared = Arc::new(self.runtime.prepare(&bytes, config.clone())?);
         let gate = self.spawn_gate(app).await;
         let guard = gate.lock_owned().await;
         let instances = {

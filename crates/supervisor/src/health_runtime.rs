@@ -210,6 +210,7 @@ impl Supervisor {
             .store
             .load_artifact(app_id)?
             .ok_or_else(|| PlatformError::AppNotFound(format!("no artifact: {}", app_id.0)))?;
-        self.runtime.prepare(&artifact, config)
+        self.prepare_or_recompile_artifact(app_id, &artifact, config)
+            .await
     }
 }

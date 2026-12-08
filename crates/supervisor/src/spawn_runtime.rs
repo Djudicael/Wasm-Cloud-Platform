@@ -14,7 +14,9 @@ use common::{
 };
 use messaging::events::Event;
 use runtime::{
-    executor::{ComponentExecutionModel, ExecutionStats, SocketAddrCheckFn, SocketAddrUse},
+    executor::{
+        ComponentExecutionModel, ExecutionStats, PreparedModule, SocketAddrCheckFn, SocketAddrUse,
+    },
     limits::IoStats,
 };
 use std::{
@@ -25,6 +27,56 @@ use std::{
 use tracing::info;
 
 impl Supervisor {
+    /// Prepare a persisted compiled artifact, or transparently recompile it
+    /// from its SHA-256 verified `raw_wasm` bytes when the process artifact
+    /// HMAC key rotated (for example after a node restart) or the Wasmtime
+    /// engine version changed.
+    pub(crate) async fn prepare_or_recompile_artifact(
+        &self,
+        app_id: &AppId,
+        artifact: &[u8],
+        config: AppConfig,
+    ) -> Result<PreparedModule, PlatformError> {
+        match self.runtime.prepare(artifact, config.clone()) {
+            Ok(prepared) => Ok(prepared),
+            Err(prepare_err) => {
+                let recompiled = self
+                    .store
+                    .get_artifact_sha256(app_id)?
+                    .and_then(|expected_hash| {
+                        self.store
+                            .load_raw_wasm(&expected_hash)
+                            .ok()
+                            .flatten()
+                            .map(|raw| (expected_hash, raw))
+                    })
+                    .and_then(|(expected_hash, raw)| {
+                        use sha2::Digest;
+                        let actual = hex::encode(sha2::Sha256::digest(&raw));
+                        (actual == expected_hash).then_some(raw)
+                    });
+                if let Some(raw_wasm) = recompiled {
+                    tracing::warn!(
+                        app = %app_id.0,
+                        error = %prepare_err,
+                        "Recompiling persisted artifact from SHA-256 verified raw wasm"
+                    );
+                    let runtime = self.runtime.clone();
+                    let fresh_artifact =
+                        tokio::task::spawn_blocking(move || runtime.compile(&raw_wasm))
+                            .await
+                            .map_err(|e| {
+                                PlatformError::runtime(format!("recompile join error: {e}"))
+                            })??;
+                    let _ = self.store.store_artifact(app_id, &fresh_artifact);
+                    self.runtime.prepare(&fresh_artifact, config)
+                } else {
+                    Err(prepare_err)
+                }
+            }
+        }
+    }
+
     /// Shared by cold starts and undeploy. Weak entries cannot keep retired
     /// application identities alive indefinitely or create a second gate while
     /// another caller still owns the first one.
@@ -207,44 +259,10 @@ impl Supervisor {
                 })?;
 
                 // 2. Prepare the module (recompile from SHA-256 verified raw_wasm if MAC rotated)
-                let prepared = match self.runtime.prepare(&artifact, config.clone()) {
-                    Ok(prepared) => Arc::new(prepared),
-                    Err(prepare_err) => {
-                        let recompiled = self
-                            .store
-                            .get_artifact_sha256(app_id)?
-                            .and_then(|expected_hash| {
-                                self.store
-                                    .load_raw_wasm(&expected_hash)
-                                    .ok()
-                                    .flatten()
-                                    .map(|raw| (expected_hash, raw))
-                            })
-                            .and_then(|(expected_hash, raw)| {
-                                use sha2::Digest;
-                                let actual = hex::encode(sha2::Sha256::digest(&raw));
-                                (actual == expected_hash).then_some(raw)
-                            });
-                        if let Some(raw_wasm) = recompiled {
-                            tracing::warn!(
-                                app = %app_id.0,
-                                error = %prepare_err,
-                                "Recompiling persisted artifact from SHA-256 verified raw wasm"
-                            );
-                            let runtime = self.runtime.clone();
-                            let fresh_artifact =
-                                tokio::task::spawn_blocking(move || runtime.compile(&raw_wasm))
-                                    .await
-                                    .map_err(|e| {
-                                        PlatformError::runtime(format!("recompile join error: {e}"))
-                                    })??;
-                            let _ = self.store.store_artifact(app_id, &fresh_artifact);
-                            Arc::new(self.runtime.prepare(&fresh_artifact, config.clone())?)
-                        } else {
-                            return Err(prepare_err);
-                        }
-                    }
-                };
+                let prepared = Arc::new(
+                    self.prepare_or_recompile_artifact(app_id, &artifact, config.clone())
+                        .await?,
+                );
 
                 (config, prepared)
             }

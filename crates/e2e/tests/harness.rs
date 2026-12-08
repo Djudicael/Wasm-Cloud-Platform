@@ -285,6 +285,13 @@ impl NodeProcess {
         })
     }
 
+    fn next_instance_port_range() -> (u16, u16) {
+        static NEXT_PORT_START: std::sync::atomic::AtomicU16 =
+            std::sync::atomic::AtomicU16::new(22000);
+        let start = NEXT_PORT_START.fetch_add(101, std::sync::atomic::Ordering::Relaxed);
+        (start, start + 100)
+    }
+
     fn spawn_process(spawn: NodeSpawn<'_>) -> Result<Child, Box<dyn std::error::Error>> {
         let advertised_host = advertised_node_host();
 
@@ -294,6 +301,12 @@ impl NodeProcess {
             "Starting node {} (proxy:{}, artifact:{}, admin:{})",
             spawn.node_id, spawn.proxy_port, spawn.artifact_port, spawn.admin_port
         );
+
+        let has_explicit_port_range = spawn
+            .launch
+            .extra_args
+            .iter()
+            .any(|arg| *arg == "--port-start" || *arg == "--port-end");
 
         let mut command = Command::new(&node_binary);
         command
@@ -314,7 +327,18 @@ impl NodeProcess {
             .arg("--admin-advertised-host")
             .arg(&advertised_host)
             .arg("--db-path")
-            .arg(spawn.db_path)
+            .arg(spawn.db_path);
+
+        if !has_explicit_port_range {
+            let (port_start, port_end) = Self::next_instance_port_range();
+            command
+                .arg("--port-start")
+                .arg(port_start.to_string())
+                .arg("--port-end")
+                .arg(port_end.to_string());
+        }
+
+        command
             .args(spawn.launch.extra_args)
             .env("RUST_LOG", "debug")
             .stdout(Stdio::inherit())
@@ -343,12 +367,13 @@ impl NodeProcess {
         db_path: PathBuf,
         _temp_dir: TempDir,
     ) -> Result<Self, Box<dyn std::error::Error>> {
+        let admin_port = reserve_test_port()?;
         Self::start_with_db_and_admin(
             node_id,
             nats_url,
             proxy_port,
             artifact_port,
-            9190,
+            admin_port,
             db_path,
             _temp_dir,
         )

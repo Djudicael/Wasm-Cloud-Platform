@@ -1241,3 +1241,94 @@ async fn caller_restricted_v2_target_cannot_be_reached_through_direct_port() {
     ));
     assert_eq!(registry.resolve_app_by_port(18105).await, Some(target));
 }
+
+#[tokio::test]
+async fn restore_from_storage_recompiles_verified_raw_wasm_after_hmac_key_rotation() {
+    use sha2::Digest;
+
+    let (store, _db) = make_supervisor_test_store();
+    let app_id = AppId::new("restart-app", "v1");
+    let config = AppConfig::default_for(app_id.clone());
+    let wasm_bytes = wat::parse_str(
+        r#"
+        (component
+            (core module $m
+                (func (export "run")
+                    nop
+                )
+            )
+            (core instance $i (instantiate $m))
+            (type $run-func (func))
+            (func $run (type $run-func) (canon lift (core func $i "run")))
+            (instance $cli-run
+                (export "run" (func $run))
+            )
+            (export "wasi:cli/run@0.2.6" (instance $cli-run))
+        )
+        "#,
+    )
+    .unwrap();
+    let sha256 = hex::encode(sha2::Sha256::digest(&wasm_bytes));
+
+    let runtime_old = runtime::WasmRuntime::new()
+        .unwrap()
+        .with_artifact_hmac_key([0x11u8; 32]);
+    let old_artifact = runtime_old.compile(&wasm_bytes).unwrap();
+    store.save_raw_wasm(&sha256, &wasm_bytes).unwrap();
+    store
+        .persist_deployment(&app_id, &old_artifact, &config, &sha256)
+        .unwrap();
+
+    // Simulate a node restart with a new ephemeral HMAC key.
+    let runtime_new = runtime::WasmRuntime::new()
+        .unwrap()
+        .with_artifact_hmac_key([0x22u8; 32]);
+    let bind_ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let (event_tx, _event_rx) = mpsc::channel(8);
+    let supervisor = Supervisor::new(
+        store.clone(),
+        "test-node".to_string(),
+        runtime_new.clone(),
+        Arc::new(PortAllocator::new(bind_ip, 32200, 32210)),
+        Arc::new(UpstreamRegistry::new()),
+        Arc::new(HostRouter::default()),
+        Arc::new(LocalServiceRegistry::default()),
+        9080,
+        4 * 1024 * 1024 * 1024,
+        Arc::new(|_, _| Vec::new()),
+        event_tx,
+        None,
+    );
+
+    supervisor
+        .restore_from_storage()
+        .await
+        .expect("restore_from_storage should recompile from SHA-256 verified raw_wasm");
+    assert!(supervisor.pools.read().await.contains_key(&app_id.0));
+
+    // Re-stored artifact should now verify directly under the new runtime key.
+    let refreshed = store.load_artifact(&app_id).unwrap().unwrap();
+    assert!(runtime_new.prepare(&refreshed, config.clone()).is_ok());
+
+    // Tampering with raw_wasm must fail closed when the artifact MAC does not match.
+    store.save_raw_wasm(&sha256, b"corrupted-wasm").unwrap();
+    let runtime_third = runtime::WasmRuntime::new()
+        .unwrap()
+        .with_artifact_hmac_key([0x33u8; 32]);
+    let (event_tx2, _event_rx2) = mpsc::channel(8);
+    let supervisor_tampered = Supervisor::new(
+        store,
+        "test-node".to_string(),
+        runtime_third,
+        Arc::new(PortAllocator::new(bind_ip, 32220, 32230)),
+        Arc::new(UpstreamRegistry::new()),
+        Arc::new(HostRouter::default()),
+        Arc::new(LocalServiceRegistry::default()),
+        9080,
+        4 * 1024 * 1024 * 1024,
+        Arc::new(|_, _| Vec::new()),
+        event_tx2,
+        None,
+    );
+    assert!(supervisor_tampered.restore_from_storage().await.is_err());
+}
