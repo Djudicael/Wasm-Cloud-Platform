@@ -30,11 +30,8 @@ pub(super) fn spawn(
     hook: Option<HttpServerThreadStartHook>,
     observer: Option<HttpExecutionObserver>,
 ) -> Result<HttpServerInstance, PlatformError> {
-    if !prepared.config.triggers.is_empty() {
-        return Err(PlatformError::ConfigValidation(
-            "P3 native triggers are not supported".into(),
-        ));
-    }
+    common::triggers::validate(&prepared.config.triggers)
+        .map_err(PlatformError::ConfigValidation)?;
     let pre = linker(&prepared.engine)?
         .instantiate_pre(&prepared.module)
         .and_then(ServicePre::new)
@@ -42,6 +39,7 @@ pub(super) fn spawn(
     let pre = Arc::new(pre);
     let engine = prepared.engine.clone();
     let config = prepared.config.clone();
+    let env = Arc::new(env);
     let policy = resolve_instance_policy(&config, addr.port())?;
     let counters = Arc::new(PolicyCounters::new());
     counters.http_activity.enable_http_serving();
@@ -49,17 +47,41 @@ pub(super) fn spawn(
     let task_counters = counters.clone();
     let error_config = config.clone();
     let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel();
-    let (trigger_tx, _) = tokio::sync::mpsc::channel(1);
+    let (trigger_tx, mut trigger_rx) = tokio::sync::mpsc::channel::<triggers::Invocation>(32);
     let task = spawn_dedicated_current_thread(
         hook,
         move || async move {
             let start = Instant::now();
             let result = async {
             let listener = tokio::net::TcpListener::bind(addr).await?;
+            let trigger_context = Arc::new(triggers::P3Context {
+                observer: observer.clone(),
+                config: config.clone(),
+                engine: engine.clone(),
+                pre: pre.clone(),
+                env: env.clone(),
+                socket_check: check.clone(),
+                counters: task_counters.clone(),
+                port: addr.port(),
+                limits: config
+                    .triggers
+                    .iter()
+                    .map(|t| {
+                        Arc::new(tokio::sync::Semaphore::new(
+                            t.schedule().max_concurrency as usize,
+                        ))
+                    })
+                    .collect(),
+            });
+            let mut trigger_tasks = tokio::task::JoinSet::new();
             let mut connections = tokio::task::JoinSet::new();
             loop {
                 tokio::select! {
                     _ = &mut shutdown_rx => break,
+                    Some(invocation) = trigger_rx.recv() => {
+                        trigger_tasks.spawn(triggers::invoke_p3(trigger_context.clone(), invocation));
+                    }
+                    _ = trigger_tasks.join_next(), if !trigger_tasks.is_empty() => {},
                     _ = connections.join_next(), if !connections.is_empty() => {},
                     accepted = listener.accept() => {
                         let (client, _) = accepted?;
@@ -79,7 +101,7 @@ pub(super) fn spawn(
                                         return Ok::<_, wasmtime::Error>(hyper::Response::builder().status(403).body(crate::request_activity::ActivityBody::new(Full::new(bytes::Bytes::new()), Some(activity)))?);
                                     }
                                     let names: Vec<_> = req.headers().keys().filter(|n| n.as_str().starts_with("x-trigger-")).cloned().collect(); for name in names { req.headers_mut().remove(name); }
-                                    let state = build_store_state(&config, env, addr.port(), check, Some(counters))?;
+                                    let state = build_store_state(&config, env.as_ref().clone(), addr.port(), check, Some(counters))?;
                                     let mut store = Store::new(&engine, state);
                                     store.limiter(|s| &mut s.limiter);
                                     configure_async_request_store(&mut store, config.fuel_quota, config.request_timeout_ms)?;
@@ -119,6 +141,8 @@ pub(super) fn spawn(
                     }
                 }
             }
+            trigger_tasks.abort_all();
+            while trigger_tasks.join_next().await.is_some() {}
             connections.abort_all();
             while connections.join_next().await.is_some() {}
             Ok::<(), std::io::Error>(())

@@ -26,7 +26,7 @@ pub const POLICY_BOUNDARY_CAPABILITIES: &[PolicyBoundaryCapability] = &[
         primary_layer: PolicyEnforcementLayer::WasiHttpTransport,
         authoritative_enforcement: true,
         authoritative_counters: false,
-        notes: "P3 bounded HTTP handlers share P2 outgoing HTTP policy hooks and the dedicated identity thread. Bodies are capped at 16 MiB and execution at 30 seconds. P3 outbound TCP has destination/supervisor checks, owned connection slots, metered writes and host connect/read/write deadlines. Raw UDP/bind, socket options and native triggers are not supported; this is not full P3 conformance. Handler timeout/body-denial counters are not separately exported.",
+        notes: "P3 bounded HTTP handlers share P2 outgoing HTTP policy hooks and the dedicated identity thread. Bodies are capped at 16 MiB and execution at 30 seconds. P3 outbound TCP has destination/supervisor checks, owned connection slots, metered writes and host connect/read/write deadlines. Native schedule triggers share the P2 host concurrency, timeout and header boundary. Raw UDP/bind and socket options are not supported; this is not full P3 conformance. Handler timeout/body-denial counters are not separately exported.",
     },
     PolicyBoundaryCapability {
         capability: "network_host_io_deadlines",

@@ -200,3 +200,159 @@ async fn execute(
     store.finish(result.is_err(), is_trap);
     result
 }
+
+
+pub(super) struct P3Context {
+    pub observer: Option<HttpExecutionObserver>,
+    pub config: AppConfig,
+    pub engine: Arc<Engine>,
+    pub pre: Arc<wasmtime_wasi_http::p3::bindings::ServicePre<StoreState>>,
+    pub env: Arc<Vec<(String, String)>>,
+    pub socket_check: Option<SocketAddrCheckFn>,
+    pub counters: Arc<PolicyCounters>,
+    pub port: u16,
+    pub limits: Vec<Arc<Semaphore>>,
+}
+
+pub(super) async fn invoke_p3(context: Arc<P3Context>, invocation: Invocation) {
+    let Invocation {
+        declaration,
+        scheduled_at_ms,
+        node,
+        mut reply,
+    } = invocation;
+    let result = async {
+        let _activity = context
+            .counters
+            .http_activity
+            .begin()
+            .ok_or("trigger instance retiring")?;
+        let index = context
+            .config
+            .triggers
+            .iter()
+            .position(|t| t.schedule() == &declaration)
+            .ok_or_else(|| {
+                "trigger declaration differs from running instance; redeploy required".to_string()
+            })?;
+        let _permit = context.limits[index]
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| "trigger concurrency exceeded".to_string())?;
+        let deadline = common::triggers::duration(&declaration.timeout)?;
+        tokio::time::timeout(
+            deadline,
+            execute_p3(&context, &declaration, scheduled_at_ms, &node),
+        )
+        .await
+        .map_err(|_| "trigger execution timeout".to_string())?
+    };
+    tokio::select! {
+        biased;
+        _ = reply.closed() => {},
+        result = result => { let _ = reply.send(result); }
+    }
+}
+
+async fn execute_p3(
+    context: &P3Context,
+    s: &ScheduleTrigger,
+    scheduled_at_ms: u64,
+    node: &str,
+) -> Result<u16, String> {
+    let state = build_store_state(
+        &context.config,
+        context.env.as_ref().clone(),
+        context.port,
+        context.socket_check.clone(),
+        Some(context.counters.clone()),
+    )
+    .map_err(|e| e.to_string())?;
+    let mut store = Store::new(&context.engine, state);
+    store.limiter(|s| &mut s.limiter);
+    configure_async_request_store(
+        &mut store,
+        context.config.fuel_quota,
+        context.config.request_timeout_ms,
+    )
+    .map_err(|e| e.to_string())?;
+    let mut store = observations::ObservedStore::new(
+        store,
+        context.observer.clone(),
+        context.config.fuel_quota.0,
+    );
+    let response_status = store.status.clone();
+    let mut is_trap = false;
+    let result = async {
+        let request = hyper::Request::builder()
+            .method(s.method.as_str())
+            .uri(format!("http://localhost{}", s.route))
+            .header(
+                "x-trigger-id",
+                format!("{}:{}:{}", context.config.id.0, s.id, scheduled_at_ms),
+            )
+            .header("x-trigger-name", &s.id)
+            .header("x-trigger-scheduled-at-ms", scheduled_at_ms.to_string())
+            .header("x-trigger-node", node)
+            .body(
+                Empty::<bytes::Bytes>::new()
+                    .map_err(|never| -> wasmtime_wasi_http::Error { match never {} }),
+            )
+            .map_err(|e| e.to_string())?;
+        let service = context
+            .pre
+            .instantiate_async(&mut store)
+            .await
+            .map_err(|e| {
+                is_trap = e.downcast_ref::<wasmtime::Trap>().is_some();
+                e.to_string()
+            })?;
+        let (req, io) = wasmtime_wasi_http::p3::Request::from_http(
+            &mut store.data_mut().http_hooks,
+            request,
+        );
+        let status = store
+            .run_concurrent(async |accessor| {
+                let (status, ()) = tokio::try_join!(
+                    async {
+                        let response = service
+                            .handle(accessor, req)
+                            .await?
+                            .map_err(|e| {
+                                wasmtime::format_err!("P3 trigger handler failed: {e:?}")
+                            })?;
+                        let response =
+                            accessor.with(|s| response.into_http(s, async { Ok(()) }))?;
+                        let status = response.status().as_u16();
+                        response_status.store(status, std::sync::atomic::Ordering::Relaxed);
+                        let mut body = response.into_body();
+                        let mut bytes = 0_usize;
+                        while let Some(frame) = body.frame().await {
+                            let frame = frame.map_err(|e| wasmtime::format_err!("{e}"))?;
+                            if let Some(data) = frame.data_ref() {
+                                bytes = bytes.saturating_add(data.len());
+                                if bytes > 1_048_576 {
+                                    return Err(wasmtime::format_err!(
+                                        "trigger response exceeds 1 MiB"
+                                    ));
+                                }
+                            }
+                        }
+                        wasmtime::error::Ok(status)
+                    },
+                    async { io.await.map_err(wasmtime::Error::from) }
+                )?;
+                wasmtime::error::Ok(status)
+            })
+            .await
+            .and_then(|res| res)
+            .map_err(|e| {
+                is_trap = e.downcast_ref::<wasmtime::Trap>().is_some();
+                format!("{e:#}")
+            })?;
+        Ok(status)
+    }
+    .await;
+    store.finish(result.is_err(), is_trap);
+    result
+}

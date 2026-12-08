@@ -1064,11 +1064,7 @@ fn detect_component_execution_model(
     config: &AppConfig,
 ) -> Result<ComponentExecutionModel, PlatformError> {
     if p3::is_service(engine, module) {
-        if !config.triggers.is_empty() {
-            return Err(PlatformError::ConfigValidation(
-                "P3 native triggers are not supported".into(),
-            ));
-        }
+        common::triggers::validate(&config.triggers).map_err(PlatformError::ConfigValidation)?;
         let linker = p3::linker(engine)?;
         let pre = linker
             .instantiate_pre(module)
