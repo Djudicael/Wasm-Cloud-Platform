@@ -31,7 +31,11 @@ impl Supervisor {
                 .position(|i| i.id == *id)
                 .ok_or_else(|| PlatformError::runtime(format!("instance {} not found", id.0)))?;
 
-            pool.instances.remove(pos)
+            let instance = pool.instances.remove(pos);
+            if let Some(counters) = &instance.policy_counters {
+                counters.http_activity.retire();
+            }
+            instance
         };
 
         self.upstream_registry.remove(app_id, &instance.addr).await;
@@ -113,7 +117,7 @@ impl Supervisor {
         self.refresh_policy_metric_gauges().await;
     }
 
-    async fn handle_shutdown_outcome(
+    pub(crate) async fn handle_shutdown_outcome(
         &self,
         app_id: &AppId,
         id: &InstanceId,
@@ -239,7 +243,7 @@ impl Supervisor {
     }
 
     pub(crate) async fn kill_instance_internal(&self, app_id: &AppId, id: &InstanceId) {
-        let mut instance = match self.take_instance_for_shutdown(app_id, id).await {
+        let instance = match self.take_instance_for_shutdown(app_id, id).await {
             Ok(instance) => instance,
             Err(e) => {
                 tracing::warn!(
@@ -252,6 +256,49 @@ impl Supervisor {
             }
         };
 
+        self.finish_internal_shutdown(app_id, id, instance).await;
+    }
+
+    /// Rechecks and claims idle retirement atomically with HTTP admission.
+    /// A stale health-loop candidate must never kill newly active work.
+    pub(crate) async fn kill_idle_instance_internal(
+        &self,
+        app_id: &AppId,
+        id: &InstanceId,
+        timeout: Duration,
+    ) -> bool {
+        let instance = {
+            let mut pools = self.pools.write().await;
+            let Some(pool) = pools.get_mut(&app_id.0) else {
+                return false;
+            };
+            let Some(pos) = pool
+                .instances
+                .iter()
+                .position(|instance| instance.id == *id)
+            else {
+                return false;
+            };
+            if !pool.instances[pos].try_retire_if_idle(timeout) {
+                return false;
+            }
+            pool.instances.remove(pos)
+        };
+        self.upstream_registry.remove(app_id, &instance.addr).await;
+        self.service_registry
+            .deregister(app_id, &instance.addr)
+            .await;
+        tracing::info!(app = %app_id.0, instance = %id.0, "retiring idle instance");
+        self.finish_internal_shutdown(app_id, id, instance).await;
+        true
+    }
+
+    async fn finish_internal_shutdown(
+        &self,
+        app_id: &AppId,
+        id: &InstanceId,
+        mut instance: ManagedInstance,
+    ) {
         instance.state = InstanceState::Stopping {
             addr: instance.addr,
         };
@@ -275,6 +322,7 @@ impl Supervisor {
     /// Fence all ready instances for an app from routing, then wait for the
     /// provided timeout so in-flight requests can complete.
     pub async fn drain_app(&self, app_id: &AppId, timeout: Duration) -> Result<(), PlatformError> {
+        self.paused_triggers.write().await.insert(app_id.0.clone());
         {
             let pools = self.pools.read().await;
             if let Some(pool) = pools.get(&app_id.0) {
@@ -286,6 +334,42 @@ impl Supervisor {
 
         tokio::time::sleep(timeout).await;
         Ok(())
+    }
+
+    /// Evict exactly a reviewed instance set. The spawn gate prevents an
+    /// in-flight cold start from entering the pool between comparison and take.
+    /// A mismatch has no side effects. Successful eviction permits lazy restart
+    /// on the next request; it does not promise a newly running instance.
+    pub async fn evict_instances_if(
+        self: &std::sync::Arc<Self>,
+        app_id: &AppId,
+        expected: &std::collections::BTreeSet<String>,
+    ) -> Result<bool, PlatformError> {
+        if expected.is_empty() || expected.len() > 128 {
+            return Ok(false);
+        }
+        let gate = self.spawn_gate(app_id).await;
+        let guard = gate.lock_owned().await;
+        let instances = {
+            let mut pools = self.pools.write().await;
+            let Some(pool) = pools.get_mut(&app_id.0) else {
+                return Ok(false);
+            };
+            let actual: std::collections::BTreeSet<_> =
+                pool.instances.iter().map(|i| i.id.0.to_string()).collect();
+            if &actual != expected {
+                return Ok(false);
+            }
+            for instance in &pool.instances {
+                if let Some(counters) = &instance.policy_counters {
+                    counters.http_activity.retire();
+                }
+            }
+            std::mem::take(&mut pool.instances)
+        };
+        self.finish_control_shutdown(app_id, instances, guard)
+            .await?;
+        Ok(true)
     }
 
     /// Kill every currently tracked instance for the target app.
@@ -312,20 +396,33 @@ impl Supervisor {
         Ok(())
     }
 
+    /// Persist the admission fence before awaiting a cold start or shutdown.
+    /// An already-starting instance reaches Supervisor ownership, then is reaped;
+    /// no concurrent ensure/spawn can register a new instance after this returns.
+    pub async fn undeploy_app(&self, app_id: &AppId) -> Result<(), PlatformError> {
+        self.paused_triggers.write().await.insert(app_id.0.clone());
+        self.store.mark_undeployed(&app_id.0)?;
+        let gate = self.spawn_gate(app_id).await;
+        let _guard = gate.lock().await;
+        self.kill_all_instances(app_id).await?;
+        self.forget_app(app_id).await
+    }
+
     /// Remove an undeployed application's now-empty pool from live state.
     /// Persisted artifacts remain available to the storage GC grace period.
     pub async fn forget_app(&self, app_id: &AppId) -> Result<(), PlatformError> {
         let mut pools = self.pools.write().await;
         if pools
             .get(&app_id.0)
-            .is_some_and(|pool| pool.active_count() != 0)
+            .is_some_and(|pool| pool.instance_count() != 0)
         {
             return Err(PlatformError::runtime(format!(
-                "cannot forget app {} while instances are active",
+                "cannot forget app {} while instances are still tracked",
                 app_id.0
             )));
         }
         pools.remove(&app_id.0);
+        self.paused_triggers.write().await.remove(&app_id.0);
         Ok(())
     }
 

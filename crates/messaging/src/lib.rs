@@ -1,6 +1,7 @@
 pub mod events;
 pub mod publisher;
 pub mod reconnect;
+mod url_auth;
 
 #[cfg(test)]
 mod tests;
@@ -16,6 +17,14 @@ use tokio::time::{sleep, Duration};
 use tokio_stream::StreamExt;
 
 const DURABLE_MAX_DELIVER: i64 = 3;
+
+/// Broker-assigned ordering, independent of publisher clocks and event bodies.
+#[derive(Debug, Clone)]
+pub struct DurableDelivery {
+    pub stream: String,
+    pub stream_created: String,
+    pub sequence: u64,
+}
 pub const QUARANTINE_STREAM: &str = "QUARANTINE";
 const QUARANTINE_SUBJECT_PREFIX: &str = "quarantine";
 pub const DEPLOY_STREAM_SUBJECTS: &[&str] = &["deploy.>", "routes.>"];
@@ -75,26 +84,46 @@ pub struct NatsBus {
     /// Node ID included in every published `MessageEnvelope` so receivers
     /// can identify the sender and check protocol compatibility.
     node_id: String,
+    /// Optional shared 32-byte cluster HMAC-SHA256 key used to sign outgoing
+    /// control-plane envelopes and fail-closed verify incoming ones.
+    hmac_key: Option<[u8; 32]>,
 }
 
 impl std::fmt::Debug for NatsBus {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("NatsBus")
             .field("node_id", &self.node_id)
+            .field("hmac_auth_enabled", &self.hmac_key.is_some())
             .finish_non_exhaustive()
     }
 }
 
 impl NatsBus {
+    fn stream_retention(name: &str) -> (i64, Duration) {
+        match name {
+            // NODE carries StateSnapshot (encrypted secrets, API keys, fetch manifests)
+            // and periodic load telemetry: expire quickly so snapshots do not linger.
+            "NODE" => (10_000, Duration::from_secs(3_600)),
+            // CONTROL carries SecretUpdate / InstanceReady: bound retention to 24h.
+            "CONTROL" => (50_000, Duration::from_secs(86_400)),
+            // DEPLOY preserves deployment & route replay history with higher capacity.
+            "DEPLOY" => (50_000, Duration::ZERO),
+            // QUARANTINE / HEALTH / PLATFORM / EBPF retain up to 7 days.
+            _ => (10_000, Duration::from_secs(7 * 86_400)),
+        }
+    }
+
     async fn create_stream(
         js: &jetstream::Context,
         name: &str,
         subjects: &[&str],
     ) -> Result<(), PlatformError> {
+        let (max_messages, max_age) = Self::stream_retention(name);
         js.get_or_create_stream(StreamConfig {
             name: name.to_string(),
             subjects: subjects.iter().map(|subject| subject.to_string()).collect(),
-            max_messages: 10_000,
+            max_messages,
+            max_age,
             ..Default::default()
         })
         .await
@@ -104,14 +133,7 @@ impl NatsBus {
 
     /// Connect to the NATS server.
     pub async fn connect(url: &str) -> Result<Self, PlatformError> {
-        let client = async_nats::connect(url)
-            .await
-            .map_err(|e| PlatformError::messaging(format!("NATS connect: {e}")))?;
-        tracing::info!("connected to NATS");
-        Ok(NatsBus {
-            client,
-            node_id: "unknown".to_string(),
-        })
+        Self::connect_with_tls(url, None, None, None, None).await
     }
 
     /// Connect to the NATS server securely using a credentials file.
@@ -127,11 +149,12 @@ impl NatsBus {
         client_cert: Option<&str>,
         client_key: Option<&str>,
     ) -> Result<Self, PlatformError> {
+        let (address, url_options) = url_auth::options(url, creds_path.is_some())?;
         let mut options = match creds_path {
             Some(path) => async_nats::ConnectOptions::with_credentials_file(path)
                 .await
-                .map_err(|e| PlatformError::messaging(format!("failed to load creds: {e}")))?,
-            None => async_nats::ConnectOptions::new(),
+                .map_err(|_| PlatformError::messaging("failed to load NATS credentials file"))?,
+            None => url_options,
         };
         if let Some(path) = ca_cert {
             options = options.add_root_certificates(std::path::PathBuf::from(path));
@@ -148,9 +171,9 @@ impl NatsBus {
             }
         }
         let client = options
-            .connect(url)
+            .connect(address)
             .await
-            .map_err(|e| PlatformError::messaging(format!("NATS TLS connect: {e}")))?;
+            .map_err(|e| PlatformError::messaging(format!("NATS connect failed: {}", e.kind())))?;
         tracing::info!(
             private_ca = ca_cert.is_some(),
             mutual_tls = client_cert.is_some(),
@@ -160,6 +183,7 @@ impl NatsBus {
         Ok(NatsBus {
             client,
             node_id: "unknown".to_string(),
+            hmac_key: None,
         })
     }
 
@@ -170,14 +194,27 @@ impl NatsBus {
         self.node_id = node_id;
     }
 
+    /// Configure a shared 32-byte HMAC-SHA256 key for control-plane envelope
+    /// signing and fail-closed receiver verification.
+    pub fn set_hmac_key(&mut self, key: [u8; 32]) {
+        self.hmac_key = Some(key);
+    }
+
+    /// Return whether control-plane envelope HMAC authentication is enabled.
+    pub fn has_hmac_key(&self) -> bool {
+        self.hmac_key.is_some()
+    }
+
     /// Publish an event to the appropriate subject, wrapped in a `MessageEnvelope`
-    /// that carries the protocol version and sender identity.
-    ///
-    /// Subscribers can check `envelope.is_compatible()` before processing the
-    /// payload, enabling safe rolling upgrades across protocol versions.
+    /// that carries the protocol version, sender identity, and optional HMAC tag.
     pub async fn publish(&self, event: &Event) -> Result<(), PlatformError> {
         let subject = event.subject();
-        let envelope = MessageEnvelope::new(&self.node_id, event.clone());
+        let mut envelope = MessageEnvelope::new(&self.node_id, event.clone());
+        if let Some(key) = &self.hmac_key {
+            envelope
+                .sign_hmac(key, &subject)
+                .map_err(PlatformError::messaging)?;
+        }
         let payload = serde_json::to_vec(&envelope).map_err(PlatformError::messaging_source)?;
         self.client
             .publish(subject.clone(), payload.into())
@@ -196,10 +233,9 @@ impl NatsBus {
 
     /// Subscribe to a subject pattern and return a stream of Events.
     ///
-    /// Messages are expected to be wrapped in a `MessageEnvelope`. If the
-    /// envelope cannot be deserialized, a bare `Event` is tried as a fallback
-    /// for backward compatibility with older nodes that publish without an envelope.
-    /// Incompatible protocol versions are logged and skipped.
+    /// Messages MUST be wrapped in a compatible `MessageEnvelope`. When a cluster
+    /// HMAC key is configured, envelopes without a valid signature or with a
+    /// spoofed sender are rejected.
     pub async fn subscribe<F, Fut>(&self, subject: &str, handler: F) -> Result<(), PlatformError>
     where
         F: Fn(Event) -> Fut + Send + Sync + 'static,
@@ -212,14 +248,16 @@ impl NatsBus {
             .map_err(|e| PlatformError::messaging(format!("subscribe to {subject}: {e}")))?;
 
         let subject = subject.to_string();
+        let hmac_key = self.hmac_key;
         tokio::spawn(async move {
             while let Some(msg) = sub.next().await {
-                match Self::deserialize_event(&msg.payload) {
+                match Self::deserialize_event(&msg.payload, &msg.subject, hmac_key.as_ref()) {
                     Ok(event) => handler(event).await,
                     Err(e) => tracing::warn!(
                         subject = %subject,
+                        msg_subject = %msg.subject,
                         error = %e,
-                        "failed to deserialize NATS message"
+                        "failed to deserialize or authenticate NATS message"
                     ),
                 }
             }
@@ -283,16 +321,6 @@ impl NatsBus {
     }
 
     /// Subscribe to a durable JetStream consumer, acknowledging messages.
-    ///
-    /// `filter_subject` narrows the consumer to a specific subset of subjects
-    /// inside the stream. This is important for correctness when a single
-    /// stream contains multiple event classes.
-    ///
-    /// Messages are expected to be wrapped in a `MessageEnvelope`. If the
-    /// envelope cannot be deserialized, a bare `Event` is tried as a fallback
-    /// for backward compatibility. Incompatible protocol versions or handler
-    /// failures are NAK'd so they can be redelivered (up to the consumer's
-    /// retry limit).
     pub async fn subscribe_durable<F, Fut>(
         &self,
         stream_name: &str,
@@ -304,11 +332,59 @@ impl NatsBus {
         F: Fn(Event) -> Fut + Send + Sync + 'static,
         Fut: std::future::Future<Output = Result<(), PlatformError>> + Send + 'static,
     {
+        self.subscribe_durable_with_delivery(
+            stream_name,
+            consumer_name,
+            filter_subject,
+            move |event, _| handler(event),
+        )
+        .await
+    }
+
+    pub async fn subscribe_durable_with_delivery<F, Fut>(
+        &self,
+        stream_name: &str,
+        consumer_name: &str,
+        filter_subject: Option<&str>,
+        handler: F,
+    ) -> Result<(), PlatformError>
+    where
+        F: Fn(Event, DurableDelivery) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = Result<(), PlatformError>> + Send + 'static,
+    {
+        self.subscribe_durable_configured(
+            stream_name,
+            consumer_name,
+            filter_subject,
+            Duration::from_secs(30),
+            handler,
+        )
+        .await
+    }
+
+    async fn subscribe_durable_configured<F, Fut>(
+        &self,
+        stream_name: &str,
+        consumer_name: &str,
+        filter_subject: Option<&str>,
+        ack_wait: Duration,
+        handler: F,
+    ) -> Result<(), PlatformError>
+    where
+        F: Fn(Event, DurableDelivery) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = Result<(), PlatformError>> + Send + 'static,
+    {
         let js = jetstream::new(self.client.clone());
-        let stream = js
+        let mut stream = js
             .get_stream(stream_name)
             .await
             .map_err(PlatformError::messaging_source)?;
+        let stream_created = stream
+            .info()
+            .await
+            .map_err(PlatformError::messaging_source)?
+            .created
+            .to_string();
 
         let filter_subject = filter_subject.unwrap_or_default().to_string();
         let consumer = stream
@@ -319,7 +395,7 @@ impl NatsBus {
                     filter_subject,
                     // Give the consumer 30 seconds to process and ACK each message
                     // before it becomes eligible for redelivery.
-                    ack_wait: std::time::Duration::from_secs(30),
+                    ack_wait,
                     // Redeliver up to 3 times before giving up on a message.
                     // Prevents infinite redelivery loops for poison messages.
                     max_deliver: 3,
@@ -329,12 +405,18 @@ impl NatsBus {
             .await
             .map_err(PlatformError::messaging_source)?;
 
+        // Do not prefetch a large batch that can expire while another event
+        // compiles. Handler progress acknowledgements keep the current lease.
+        let actual_wait = consumer.cached_info().config.ack_wait;
         let mut messages = consumer
+            .stream()
+            .max_messages_per_batch(1)
             .messages()
             .await
             .map_err(PlatformError::messaging_source)?;
 
         let quarantine_client = self.client.clone();
+        let hmac_key = self.hmac_key;
         tokio::spawn(async move {
             while let Some(message) = messages.next().await {
                 let msg = match message {
@@ -350,31 +432,78 @@ impl NatsBus {
                         continue;
                     }
                 };
-                match Self::deserialize_event(&msg.payload) {
-                    Ok(event) => match handler(event).await {
-                        Ok(()) => {
-                            let _ = msg.ack().await;
-                        }
-                        Err(e) => {
-                            if Self::delivery_exhausted(&msg) {
-                                Self::quarantine_message(
-                                    &quarantine_client,
-                                    &msg,
-                                    format!("handler failed after retry exhaustion: {e}"),
-                                )
-                                .await;
-                                let _ = msg.ack_with(async_nats::jetstream::AckKind::Term).await;
-                                continue;
-                            }
-                            tracing::warn!(
-                                error = %e,
-                                "JetStream handler failed; NAKing for redelivery"
+                let info = match msg.info() {
+                    Ok(info) => info,
+                    Err(error) => {
+                        Self::quarantine_message(
+                            &quarantine_client,
+                            &msg,
+                            format!("invalid JetStream delivery metadata: {error}"),
+                        )
+                        .await;
+                        let _ = msg.ack_with(async_nats::jetstream::AckKind::Term).await;
+                        continue;
+                    }
+                };
+                let delivery = DurableDelivery {
+                    stream: info.stream.to_owned(),
+                    stream_created: stream_created.clone(),
+                    sequence: info.stream_sequence,
+                };
+                match Self::deserialize_event(&msg.payload, &msg.subject, hmac_key.as_ref()) {
+                    Ok(event) => {
+                        let result = {
+                            let processing = handler(event, delivery);
+                            tokio::pin!(processing);
+                            let period = if actual_wait.is_zero() {
+                                Duration::from_secs(10)
+                            } else {
+                                (actual_wait / 3).max(Duration::from_millis(1))
+                            };
+                            let mut progress = tokio::time::interval_at(
+                                tokio::time::Instant::now() + period,
+                                period,
                             );
-                            let _ = msg
-                                .ack_with(async_nats::jetstream::AckKind::Nak(None))
-                                .await;
+                            progress
+                                .set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                            loop {
+                                tokio::select! {
+                                    result = &mut processing => break result,
+                                    _ = progress.tick() => {
+                                        if !matches!(tokio::time::timeout(Duration::from_secs(2),
+                                            msg.ack_with(async_nats::jetstream::AckKind::Progress)).await, Ok(Ok(()))) {
+                                            tracing::warn!("JetStream processing acknowledgement failed");
+                                        }
+                                    }
+                                }
+                            }
+                        };
+                        match result {
+                            Ok(()) => {
+                                let _ = msg.ack().await;
+                            }
+                            Err(e) => {
+                                if Self::delivery_exhausted(&msg) {
+                                    Self::quarantine_message(
+                                        &quarantine_client,
+                                        &msg,
+                                        format!("handler failed after retry exhaustion: {e}"),
+                                    )
+                                    .await;
+                                    let _ =
+                                        msg.ack_with(async_nats::jetstream::AckKind::Term).await;
+                                    continue;
+                                }
+                                tracing::warn!(
+                                    error = %e,
+                                    "JetStream handler failed; NAKing for redelivery"
+                                );
+                                let _ = msg
+                                    .ack_with(async_nats::jetstream::AckKind::Nak(None))
+                                    .await;
+                            }
                         }
-                    },
+                    }
                     Err(e) => {
                         if Self::delivery_exhausted(&msg) {
                             Self::quarantine_message(
@@ -388,10 +517,9 @@ impl NatsBus {
                         }
                         tracing::warn!(
                             error = %e,
-                            "failed to deserialize NATS JetStream message"
+                            "failed to deserialize or authenticate NATS JetStream message"
                         );
                         // NAK malformed messages so they can be redelivered (up to retry limit)
-                        // This prevents permanent data loss if the message format changes
                         let _ = msg
                             .ack_with(async_nats::jetstream::AckKind::Nak(None))
                             .await;
@@ -408,6 +536,29 @@ impl NatsBus {
             .unwrap_or(false)
     }
 
+    /// Redact secret-bearing subjects before publishing to the QUARANTINE stream
+    /// so sensitive values (or encrypted secret snapshots) are never duplicated
+    /// into long-lived quarantine logs.
+    pub(crate) fn sanitize_quarantine_payload(subject: &str, raw_payload: &[u8]) -> Vec<u8> {
+        let sensitive_subject =
+            subject.starts_with("secrets.") || subject.starts_with("cluster.snapshot.");
+        let sensitive_marker = raw_payload
+            .windows(b"encrypted_secrets".len())
+            .any(|w| w == b"encrypted_secrets")
+            || raw_payload
+                .windows(b"plaintext_utf8".len())
+                .any(|w| w == b"plaintext_utf8")
+            || raw_payload
+                .windows(b"secret_update".len())
+                .any(|w| w == b"secret_update");
+        if sensitive_subject || sensitive_marker {
+            b"{\"redacted\":true,\"reason\":\"sensitive control-plane payload omitted from quarantine\"}"
+                .to_vec()
+        } else {
+            raw_payload.to_vec()
+        }
+    }
+
     async fn quarantine_message(
         client: &Client,
         msg: &async_nats::jetstream::Message,
@@ -420,6 +571,7 @@ impl NatsBus {
                 return;
             }
         };
+        let sanitized_payload = Self::sanitize_quarantine_payload(&msg.subject, &msg.payload);
         let record = QuarantinedJetStreamMessage {
             stream: info.stream.to_string(),
             consumer: info.consumer.to_string(),
@@ -428,8 +580,8 @@ impl NatsBus {
             consumer_sequence: info.consumer_sequence,
             delivered: info.delivered,
             reason,
-            quarantined_at: chrono::Utc::now().to_rfc3339(),
-            payload: msg.payload.to_vec(),
+            quarantined_at: jiff::Timestamp::now().to_string(),
+            payload: sanitized_payload,
         };
         let subject = format!(
             "{QUARANTINE_SUBJECT_PREFIX}.{}.{}",
@@ -452,32 +604,41 @@ impl NatsBus {
         &self.client
     }
 
-    /// Deserialize a NATS payload into an `Event`.
+    /// Deserialize and authenticate a NATS payload into an `Event`.
     ///
-    /// Tries `MessageEnvelope<Event>` first (the canonical wire format).
-    /// If the envelope is present but the protocol version is incompatible,
-    /// returns an error so the caller can NAK the message.
-    /// Falls back to bare `Event` deserialization for backward compatibility
-    /// with nodes that have not yet adopted the envelope format.
-    fn deserialize_event(payload: &[u8]) -> Result<Event, String> {
-        // Try envelope-wrapped format first
-        if let Ok(envelope) = serde_json::from_slice::<MessageEnvelope<Event>>(payload) {
-            if !envelope.is_compatible() {
-                return Err(format!(
-                    "incompatible protocol version {} (current: {}, min: {})",
-                    envelope.protocol_version,
-                    PROTOCOL_VERSION,
-                    common::protocol::MIN_COMPATIBLE_PROTOCOL,
-                ));
-            }
-            return Ok(envelope.payload);
+    /// Only canonical `MessageEnvelope<Event>` payloads are accepted; bare
+    /// `Event` payloads are rejected so protocol-version and HMAC checks
+    /// cannot be bypassed.
+    pub(crate) fn deserialize_event(
+        payload: &[u8],
+        subject: &str,
+        hmac_key: Option<&[u8; 32]>,
+    ) -> Result<Event, String> {
+        let envelope = serde_json::from_slice::<MessageEnvelope<Event>>(payload)
+            .map_err(|e| format!("envelope deserialization failed: {e}"))?;
+        if !envelope.is_compatible() {
+            return Err(format!(
+                "incompatible protocol version {} (current: {}, min: {})",
+                envelope.protocol_version,
+                PROTOCOL_VERSION,
+                common::protocol::MIN_COMPATIBLE_PROTOCOL,
+            ));
         }
-
-        // Fallback: bare Event (backward compatibility with older nodes)
-        serde_json::from_slice::<Event>(payload).map_err(|e| format!("deserialization failed: {e}"))
+        if let Some(key) = hmac_key {
+            envelope.verify_hmac(key, subject)?;
+            if let Some(declared_node) = envelope.payload.declared_sender_node_id() {
+                if !declared_node.is_empty() && envelope.sender != declared_node {
+                    return Err(format!(
+                        "control-plane envelope sender '{}' does not match event node_id '{}'",
+                        envelope.sender, declared_node
+                    ));
+                }
+            }
+        }
+        Ok(envelope.payload)
     }
 
-    /// Wait for the first event matching the subject pattern.
+    /// Wait for the first valid event matching the subject pattern.
     /// This is useful for cluster bootstrap where we need to wait for StateSnapshot.
     pub async fn wait_for_event(&self, subject_pattern: &str) -> Result<Event, PlatformError> {
         let (tx, rx) = tokio::sync::oneshot::channel();
@@ -490,13 +651,21 @@ impl NatsBus {
                 PlatformError::messaging(format!("subscribe to {subject_pattern}: {e}"))
             })?;
 
+        let hmac_key = self.hmac_key;
         tokio::spawn(async move {
-            if let Some(msg) = sub.next().await {
-                if let Ok(envelope) = serde_json::from_slice::<MessageEnvelope<Event>>(&msg.payload)
-                {
-                    let _ = tx.send(envelope.payload);
-                } else if let Ok(event) = serde_json::from_slice::<Event>(&msg.payload) {
-                    let _ = tx.send(event);
+            while let Some(msg) = sub.next().await {
+                match Self::deserialize_event(&msg.payload, &msg.subject, hmac_key.as_ref()) {
+                    Ok(event) => {
+                        let _ = tx.send(event);
+                        break;
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            subject = %msg.subject,
+                            error = %error,
+                            "ignoring invalid or unauthenticated NATS event while waiting"
+                        );
+                    }
                 }
             }
         });
@@ -517,4 +686,81 @@ fn sanitize_subject_token(value: &str) -> String {
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod unit_security_tests {
+    use super::*;
+    use common::types::AppId;
+
+    #[test]
+    fn bare_event_without_envelope_is_rejected() {
+        let event = Event::RemoveApp {
+            app_id: AppId::new("default/app", "v1"),
+        };
+        let bare = serde_json::to_vec(&event).unwrap();
+        let err = NatsBus::deserialize_event(&bare, &event.subject(), None).unwrap_err();
+        assert!(err.contains("envelope deserialization failed"));
+    }
+
+    #[test]
+    fn authenticated_envelope_verifies_hmac_subject_and_sender() {
+        let key = [0x33u8; 32];
+        let event = Event::NodeDraining {
+            node_id: "node-1".to_string(),
+            drain_timeout_secs: 15,
+        };
+        let subject = event.subject();
+
+        // Missing HMAC rejected when key configured
+        let unsigned = MessageEnvelope::new("node-1", event.clone());
+        let raw_unsigned = serde_json::to_vec(&unsigned).unwrap();
+        assert!(NatsBus::deserialize_event(&raw_unsigned, &subject, Some(&key)).is_err());
+
+        // Signed with matching sender and subject passes
+        let mut signed = MessageEnvelope::new("node-1", event.clone());
+        signed.sign_hmac(&key, &subject).unwrap();
+        let raw_signed = serde_json::to_vec(&signed).unwrap();
+        assert!(NatsBus::deserialize_event(&raw_signed, &subject, Some(&key)).is_ok());
+
+        // Wrong subject fails
+        assert!(
+            NatsBus::deserialize_event(&raw_signed, "platform.draining.node-2", Some(&key))
+                .is_err()
+        );
+
+        // Spoofed sender (envelope sender != event node_id) fails even if signed with key
+        let mut spoofed = MessageEnvelope::new("node-evil", event);
+        spoofed.sign_hmac(&key, &subject).unwrap();
+        let raw_spoofed = serde_json::to_vec(&spoofed).unwrap();
+        let err = NatsBus::deserialize_event(&raw_spoofed, &subject, Some(&key)).unwrap_err();
+        assert!(err.contains("does not match event node_id"));
+    }
+
+    #[test]
+    fn quarantine_redacts_secret_and_snapshot_payloads() {
+        let secret_bytes = br#"{"payload":{"type":"secret_update","value":"super-secret"}}"#;
+        let sanitized =
+            NatsBus::sanitize_quarantine_payload("secrets.update.default/app:v1", secret_bytes);
+        let text = String::from_utf8(sanitized).unwrap();
+        assert!(text.contains("\"redacted\":true"));
+        assert!(!text.contains("super-secret"));
+
+        let snap = NatsBus::sanitize_quarantine_payload("cluster.snapshot.node-1", b"cipherdata");
+        assert!(String::from_utf8(snap)
+            .unwrap()
+            .contains("\"redacted\":true"));
+
+        let benign = NatsBus::sanitize_quarantine_payload("deploy.app.new", b"{\"ok\":true}");
+        assert_eq!(benign, b"{\"ok\":true}");
+    }
+
+    #[test]
+    fn subject_sanitization_neutralizes_dots_and_wildcards() {
+        let event = Event::NodeDraining {
+            node_id: "node.1.*.>".to_string(),
+            drain_timeout_secs: 5,
+        };
+        assert_eq!(event.subject(), "platform.draining.node_1____");
+    }
 }

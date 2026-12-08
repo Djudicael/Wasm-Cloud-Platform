@@ -5,8 +5,10 @@ pub mod config;
 pub mod cors;
 pub mod distributed_limiter;
 pub mod errors;
+pub mod identity;
 pub mod metrics;
 pub mod oidc;
+pub mod path;
 pub mod transform;
 
 use config::GatewayRouteConfig;
@@ -145,6 +147,8 @@ impl Gateway {
 
     /// Set the gateway config for a route.
     pub async fn set_route_config(&self, app_id: &str, config: GatewayRouteConfig) {
+        self.circuit_breaker
+            .configure(app_id, config.circuit_breaker.clone());
         self.route_configs
             .write()
             .await
@@ -153,6 +157,7 @@ impl Gateway {
 
     /// Remove the gateway config for a route.
     pub async fn remove_route_config(&self, app_id: &str) {
+        self.circuit_breaker.configure(app_id, None);
         self.route_configs.write().await.remove(app_id);
     }
 
@@ -194,7 +199,7 @@ impl Gateway {
         let token = headers
             .get("Authorization")
             .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.strip_prefix("Bearer "))
+            .and_then(common::auth::extract_bearer_token)
             .ok_or(GatewayError::Auth(
                 "missing Authorization header".to_string(),
             ))?;

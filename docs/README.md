@@ -11,13 +11,18 @@ instructions.
 - [Deployment levels](deployment-levels.md) selects an operating profile and
   links each level's requirements.
 - [Deploying applications](deploying-applications.md) covers artifacts,
-  manifests, routes, policy, secrets, updates, and removal.
+  manifests, routes, policy, secrets, updates, removal, and
+  [periodic triggers](deploying-applications.md#periodic-triggers).
 - [Full-stack example](full-stack-example.md) connects applications, PostgreSQL,
   OIDC, and the node-local internal mesh.
 - [gRPC compatibility](grpc-compatibility.md) defines the tested native and
   `wasi:http` component paths.
 
 ## Operate the platform
+
+- [Scoped application control](scoped-application-control.md) describes the
+  opt-in listener, application-limited service credentials, safe snapshots and
+  conditional restart receipts.
 
 - [NATS setup](nats-setup.md) covers JetStream, authentication, TLS, monitoring,
   backup, and recovery.
@@ -29,6 +34,8 @@ instructions.
   and incident playbooks.
 - [eBPF](ebpf.md) covers activation, degraded behavior, security signals, and
   recovery actions.
+- [Local memory isolation](local-memory-isolation.md) explains the native node
+  cgroup, correlated pressure policy and bounded validation.
 - [Performance benchmarks](performance-benchmarks.md) documents reproducible
   cold-start and runtime measurements.
 
@@ -40,7 +47,7 @@ instructions.
 
 ## Deployment profiles
 
-- [Level 0: local development](deployment-level-0-local-development.md)
+- [Level 0: local development](deployment-level-0-local-development.md), including native-platform agentic feature validation with optional Podman services
 - [Level 1: single-node private environment](deployment-level-1-single-node-private.md)
 - [Level 2: production baseline controls](deployment-level-2-production-baseline.md)
 - [Level 3: hardened multi-node controls](deployment-level-3-hardened-production.md)

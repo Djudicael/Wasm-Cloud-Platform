@@ -87,14 +87,27 @@ fn test_required_permission_options() {
 
 #[test]
 fn test_extract_client_ip_xff() {
+    // When 10.0.0.1 is a trusted proxy hop, rightmost untrusted is 192.168.1.1.
     let mut headers = HeaderMap::new();
     headers.insert("X-Forwarded-For", "192.168.1.1, 10.0.0.1".parse().unwrap());
     let ip = extract_client_ip(
         &headers,
         Some("127.0.0.1:1234".parse().unwrap()),
-        &["127.0.0.1/32".parse().unwrap()],
+        &[
+            "127.0.0.1/32".parse().unwrap(),
+            "10.0.0.0/8".parse().unwrap(),
+        ],
     );
     assert_eq!(ip, Some("192.168.1.1".parse::<IpAddr>().unwrap()));
+
+    // When 10.0.0.1 is NOT trusted, spoofed leftmost 192.168.1.1 is ignored
+    // and rightmost untrusted 10.0.0.1 is returned.
+    let ip_spoofed = extract_client_ip(
+        &headers,
+        Some("127.0.0.1:1234".parse().unwrap()),
+        &["127.0.0.1/32".parse().unwrap()],
+    );
+    assert_eq!(ip_spoofed, Some("10.0.0.1".parse::<IpAddr>().unwrap()));
 }
 
 #[test]
@@ -177,8 +190,23 @@ fn test_rate_limiter_blocks_excess() {
 
 #[test]
 fn test_rate_limiter_no_ip_allowed() {
-    let limiter = AdminRateLimiter::new(10, 3);
+    let limiter = AdminRateLimiter::new(1, 3);
     assert!(limiter.allow(None));
+    assert!(limiter.allow(None));
+    assert!(limiter.allow(None));
+    // Missing peer IP must not bypass rate limiting after burst exhaustion.
+    assert!(!limiter.allow(None));
+}
+
+#[test]
+fn test_rate_limiter_ipv6_buckets_by_slash_64() {
+    let limiter = AdminRateLimiter::new(1, 1);
+    let ip1: IpAddr = "2001:db8:abcd:1234::1".parse().unwrap();
+    let ip2: IpAddr = "2001:db8:abcd:1234::9999".parse().unwrap();
+    let ip_other_prefix: IpAddr = "2001:db8:abcd:5678::1".parse().unwrap();
+    assert!(limiter.allow(Some(ip1)));
+    assert!(!limiter.allow(Some(ip2)));
+    assert!(limiter.allow(Some(ip_other_prefix)));
 }
 
 #[test]

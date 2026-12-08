@@ -26,6 +26,9 @@ use tracing::info;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    // Install aws-lc-rs with Post-Quantum X25519MLKEM768 preference before any TLS I/O.
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+
     tracing_subscriber::fmt()
         .with_env_filter(
             std::env::var("RUST_LOG")
@@ -115,6 +118,7 @@ async fn main() -> anyhow::Result<()> {
         leader_state,
         signature_policy: SignaturePolicy {
             require_signature: args.require_signature,
+            trusted_public_keys: parse_csv_list(args.trusted_public_keys.as_deref()),
             allowed_issuers: parse_csv_list(args.allowed_issuers.as_deref()),
             allowed_identities: parse_csv_list(args.allowed_identities.as_deref()),
             allowed_repositories: parse_csv_list(args.allowed_repositories.as_deref()),

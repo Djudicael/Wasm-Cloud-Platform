@@ -73,6 +73,39 @@ GET http://<node>:9090/metrics
 
 ### Key metrics
 
+#### Network policy and host I/O metrics
+
+The supervisor publishes runtime counters for live instances with qualified
+`app_id` and `instance_id` labels:
+
+| Metric | Extra label | Meaning |
+| --- | --- | --- |
+| `wasm_policy_instance_egress_bytes` | — | Cumulative raw payload commitments and outgoing HTTP/TLS wire bytes |
+| `wasm_policy_instance_outbound_connections` | — | Active raw TCP resource and HTTP transport reservations |
+| `wasm_policy_instance_network_denials` | `resource="egress"` or `"connections"` | Cumulative byte/connection quota or destination-policy denials |
+| `wasm_policy_instance_io_timeouts` | `operation="connect"`, `"read"`, `"write"`, `"http"` | Cumulative host deadline expirations; connect includes raw name resolution |
+
+These are gauges containing instance-lifetime values, removed when the instance
+exits so the exporter does not accumulate labels for dead instances. Restarting
+an application creates a new instance identity and starts fresh counters.
+Signed integer gauges saturate at `i64::MAX`. Prometheus can retain previously
+scraped history according to its own retention policy.
+
+`wasm_policy_io_timeouts_total{operation=...}` is the cumulative node counter
+for deadline expirations. Existing `wasm_policy_egress_denied_total` and
+`wasm_policy_connection_denied_total` retain node-level denial totals. The
+supervisor exports only new deltas and flushes them before removing a stopped
+instance's live series. HTTP response-body and transport expiration count at
+most once per outbound HTTP request.
+
+TCP byte accounting is conservative, while HTTP counts successful transport
+writes. Read the [network accounting and deadline contract](deploying-applications.md#socket-host-deadlines)
+before interpreting these as bandwidth or end-user request deadlines.
+
+```promql
+sum by (operation) (rate(wasm_policy_io_timeouts_total[5m]))
+```
+
 #### Request metrics (proxy)
 
 | Metric | Type | Description |
@@ -80,7 +113,7 @@ GET http://<node>:9090/metrics
 | `wasm_requests_total` | Counter | Completed executions by app and status |
 | `wasm_request_duration_seconds` | Histogram | Request wall-clock duration by app |
 | `wasm_fuel_consumed_total` | Counter | Fuel consumed by app |
-| `wasm_ram_usage_bytes` | Gauge | Current reported linear-memory use by app |
+| `wasm_ram_usage_bytes` | Gauge | Linear-memory bytes of the last measured request Store by app |
 | `wasm_active_instances` | Gauge | Running instances by app |
 | `wasm_trap_total` | Counter | Wasm traps by app and reason |
 
@@ -102,6 +135,36 @@ GET http://<node>:9090/metrics
 | `wasm_gateway_circuit_breaker_rejected_total` | Counter | Circuit breaker rejections |
 | `wasm_gateway_cors_preflight_total` | Counter | CORS preflight requests handled |
 | `wasm_gateway_circuits_open` | Gauge | Number of open circuits |
+
+#### HTTP execution measurements
+
+The native node connects the P2/P3 HTTP runtime's execution observer to the
+Prometheus exporter. Each guest request Store produces one measurement using
+its actual remaining fuel, linear-memory limiter and monotonic elapsed time.
+P2 native schedule invocations use the same measurement path. Traps before a
+guest response use `status="0"` (no HTTP response), rather than inventing a
+500 response. Host cancellations/timeouts retain measured fuel and memory;
+they are not classified as Wasmtime traps. Trap reason labels are bounded
+classifications, never arbitrary guest error strings.
+
+Proxy rejections, reserved-trigger network denials and retirement admission
+failures never enter a guest Store and do not increment `wasm_requests_total`.
+Use the proxy/gateway counters for those events. `wasm_ram_usage_bytes` is the
+last measured request's linear memory, not process RSS or aggregate concurrent
+memory. The runtime also accumulates measured HTTP fuel for the instance's
+existing shutdown billing record; it does not create additional per-request
+billing records. These counters remain local process telemetry, not durable
+billing evidence.
+
+The non-ignored real-component regression suite requires explicit fixtures:
+
+```bash
+cargo build --locked --target wasm32-wasip2 -p http-hello-component -p http-p3-probe
+cargo test --locked -p runtime --test http_observations -- --test-threads=1
+```
+
+Set `CARGO_TARGET_DIR` to the same Linux target directory for both commands.
+The suite fails when a required fixture is missing; it does not silently skip.
 
 #### Node health metrics
 
@@ -130,7 +193,9 @@ the billing chain.
 | `wasm_ebpf_tcp_retransmits_total` | Counter | TCP retransmit events |
 | `wasm_ebpf_security_violations_total` | Counter | Syscall anomaly events |
 | `wasm_ebpf_fd_usage_ratio` | Gauge | FD usage as ratio |
-| `wasm_ebpf_memory_pressure_level` | Gauge | Current memory pressure level |
+| `wasm_ebpf_memory_pressure_level` | Gauge | Correlated memory pressure: 0 healthy, 1 medium, 2 critical |
+| `wasm_ebpf_memory_reclaim_hints_total` | Counter | Raw reclaim hints; a hint alone does not reject traffic |
+| `wasm_ebpf_memory_sample_available` | Gauge | 1 when fresh memory evidence is available, 0 otherwise; missing samples cannot clear pressure |
 
 ### Prometheus configuration
 
@@ -355,6 +420,13 @@ same trace context. Child spans for database queries or internal calls exist
 only when the application or its client library explicitly instruments them;
 the platform does not invent those spans.
 
+The proxy exports `http.response.status_code` as an OTLP integer, including
+responses rejected before WASI execution (for example 429). Numeric TraceQL
+filters must compare it with an integer, not a quoted string. When no response
+was written the span attribute remains unset; the existing request log event
+continues to use status zero for that absence. This differs from the runtime
+execution counter's documented `status="0"` label.
+
 ### OTLP export
 
 ```bash
@@ -531,6 +603,12 @@ The platform exposes multiple health endpoints for orchestrators and load balanc
 | `GET /readyz` | Readiness probe | All dependencies healthy |
 | `GET /healthz` | Liveness probe | Node process is running |
 | `GET /status` | Full status | Detailed health report with dependencies |
+
+When backpressure is active, `/readyz` and its `/health` alias return 503 with
+the backpressure dependency without first probing disk/database dependencies.
+This avoids delaying an already established rejection with synchronous I/O.
+Full dependency checks resume once accepting traffic; `/status` retains the
+detailed checks, so a rejection report is not a complete dependency inventory.
 
 ### Response format
 
@@ -952,3 +1030,40 @@ curl http://node:9090/readyz | jq '.dependencies'
 | View app list | `wasm-ctl app list` |
 | View instances | `wasm-ctl instances` |
 | Stream logs | `wasm-ctl logs <app_id>` |
+
+## Schedule telemetry
+
+`wasm_schedule_events_total{outcome="..."}` is a cumulative node counter for
+periodic triggers. Outcomes are a fixed set: `activated`, `invoked`, `success`,
+`failure`, `timeout`, `missed`, `skipped_concurrency`, `skipped_capacity`,
+`rate_limited`, `circuit_open`, and `cancelled`. A missed event increments by
+the number of elapsed buckets that were discarded. Activation identifies a
+newly observed schedule, including after a node restart; it is not an invocation.
+These labels deliberately omit application, trigger, and delivery IDs to keep
+metric cardinality bounded. Counters reset with the node process; schedule
+high-water marks remain in the node's redb store.
+
+Each event also uses the existing local audit path
+`/var/log/wasm-node/audit.jsonl`, with event type `schedule_event`, actor
+`platform:scheduler`, node ID, application revision, trigger name, outcome,
+count, and scheduled bucket timestamp. The existing audit collector envelope
+is emitted through the `audit` target. Audit-file write failures are reported
+by the existing audit writer; these events do not constitute a separate durable
+message queue. Operational warnings include reconciliation and invocation
+errors. No model credentials or checkpoint payloads are part of this telemetry.
+
+```promql
+sum(rate(wasm_schedule_events_total{outcome=~"failure|timeout|missed|skipped_concurrency|skipped_capacity"}[5m]))
+```
+
+A persistent `missed` increase can indicate restart downtime, host contention,
+or slow reconciliation. `skipped_concurrency` means the preceding delivery or
+cold start still occupies the configured slot; increase bounds only after
+checking application leases and resource capacity. `rate_limited` and
+`circuit_open` share the node's application controls with ordinary traffic.
+For the execution, duplicate-delivery, and crash-loss boundaries, see
+[periodic triggers](deploying-applications.md#periodic-triggers).
+
+Validation for this feature uses a real `wasm32-wasip2` fixture and local native
+loopback tests in WSL. It does not establish production timing guarantees or
+validate a Firecracker/kernel-eBPF deployment.

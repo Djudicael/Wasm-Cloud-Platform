@@ -8,18 +8,16 @@ yanked = "warn"
 # not only workspace crates.
 unsound = "all"
 ignore = [
-    # transitive unmaintained crates without practical replacements in the current graph
-    "RUSTSEC-2025-0069", # daemonize via pingora
-    "RUSTSEC-2024-0388", # derivative via pingora
-    "RUSTSEC-2024-0384", # instant via wstd / wasi-pg-client 0.2
-    "RUSTSEC-2025-0134", # rustls-pemfile via pingora-rustls
+    # async-nats 0.53.0 pins nkeys 0.4 -> ed25519-dalek 2.0 -> curve25519-dalek 4.1.3.
+    # RUSTSEC-2026-0620 only affects nightly Rust with the AVX-512 backend; this
+    # workspace compiles on pinned stable Rust 1.100.1 and direct dalek crates use 5.1.0.
+    "RUSTSEC-2026-0620",
 
-    # upstream stacks currently pin these vulnerable or otherwise flagged crates
-    "RUSTSEC-2024-0437", # protobuf via pingora-core/prometheus 0.13
-    # Pingora pins lru ^0.16.3 while the fix requires >=0.18.2. Its relevant
-    # call sites use integer/connection-ID keys, so a panicking key Drop is not
-    # reachable through the reviewed dependency path.
-    "RUSTSEC-2026-0253",
+    # transitive unmaintained crates without practical replacements in the current graph
+    "RUSTSEC-2026-0543", # chrono 0.4.45 (transitive-only via pingora-core 0.9.1; workspace migrated to jiff 1.1.0)
+    "RUSTSEC-2024-0449", # unsafe-libyaml via serde_yaml <- pingora-core 0.9.1
+    "RUSTSEC-2024-0388", # derivative via pingora-core 0.9.1
+    "RUSTSEC-2025-0134", # rustls-pemfile via pingora-rustls 0.9.1
 ]
 
 [bans]

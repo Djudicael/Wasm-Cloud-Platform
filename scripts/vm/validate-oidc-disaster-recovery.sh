@@ -1,8 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+# shellcheck source=scripts/vm/lib-oidc-hub.sh
+source "$script_dir/lib-oidc-hub.sh"
+
 state_file=.prod-validation-single-host-state.json
-app_dir=/mnt/d/dev/openid_connect_wasi
+oidc_source=$OIDC_HUB_DEFAULT_SOURCE
+oidc_version=$OIDC_HUB_DEFAULT_VERSION
+app_dir=
 report_dir=/tmp/wasm-cloud-platform-oidc-recovery
 public_url=http://localhost:8088
 restore_port=55432
@@ -15,7 +21,9 @@ auth_token=${WASM_CTL_AUTH_TOKEN:-local-test-write-token-change-me}
 while (($#)); do
   case "$1" in
     --state-file) state_file=${2:?missing state file}; shift 2 ;;
-    --app-dir) app_dir=${2:?missing application directory}; shift 2 ;;
+    --oidc-source) oidc_source=${2:?missing OIDC source (release|ghcr|local)}; shift 2 ;;
+    --oidc-version) oidc_version=${2:?missing OIDC version/tag}; shift 2 ;;
+    --app-dir) app_dir=${2:?missing application directory}; oidc_source=local; shift 2 ;;
     --report-dir) report_dir=${2:?missing report directory}; shift 2 ;;
     --restore-port) restore_port=${2:?missing restore port}; shift 2 ;;
     --retention-days) retention_days=${2:?missing retention days}; shift 2 ;;
@@ -31,7 +39,9 @@ done
 [[ $(uname -s) == Linux ]] || { echo "Run this script in Linux or WSL2." >&2; exit 1; }
 [[ -n ${PGPASSWORD:-} ]] || { echo "Set PGPASSWORD without placing it on the command line." >&2; exit 1; }
 [[ -f "$state_file" ]] || { echo "Missing topology state: $state_file" >&2; exit 1; }
-[[ -f "$app_dir/Cargo.toml" ]] || { echo "Missing OIDC checkout: $app_dir" >&2; exit 1; }
+if [[ "$oidc_source" == local ]]; then
+  [[ -n "$app_dir" && -f "$app_dir/Cargo.toml" ]] || { echo "Missing OIDC checkout: $app_dir" >&2; exit 1; }
+fi
 [[ "$restore_port" =~ ^[0-9]+$ ]] && ((restore_port >= 1024 && restore_port <= 65535)) || {
   echo "Restore port must be an unprivileged TCP port." >&2
   exit 2
@@ -45,7 +55,7 @@ done
   exit 2
 }
 [[ ! -e "$report_dir" ]] || { echo "Report path already exists: $report_dir" >&2; exit 1; }
-for command_name in cargo cmp curl gpg jq npm openssl podman python3 sha256sum ss stat; do
+for command_name in cargo cmp curl gpg jq openssl podman python3 sha256sum ss stat; do
   command -v "$command_name" >/dev/null || { echo "Missing required command: $command_name" >&2; exit 1; }
 done
 
@@ -106,13 +116,9 @@ recovery_version=${lkg_version}-phase9-recovery-$recovery_run_id
 recovery_app=oidc/openid-connect-wasi:$recovery_version
 recovery_host=oidc-backend-recovery.internal
 
-app_target_dir=${OIDC_CARGO_TARGET_DIR:-/tmp/openid-connect-wasi-target}
-frontend_wasm=$app_target_dir/wasm32-wasip2/release/oidc_admin_wasi.wasm
-backend_wasm=$app_target_dir/wasm32-wasip2/release/openid_connect_wasi.wasm
-[[ -f "$frontend_wasm" && -f "$backend_wasm" ]] || {
-  echo "Missing tested OIDC artifacts under $app_target_dir." >&2
-  exit 1
-}
+oidc_hub_resolve_artifacts "$oidc_source" "$oidc_version" "$app_dir" false
+frontend_wasm=$OIDC_FRONTEND_WASM
+backend_wasm=$OIDC_BACKEND_WASM
 
 secret_root=${XDG_RUNTIME_DIR:-/tmp}/wasm-cloud-platform-oidc-secrets-$(id -u)
 secret_dir=$secret_root/$state_key

@@ -45,8 +45,18 @@ impl ClusterNodeRecord {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
 pub struct AppId(pub String);
+
+impl<'de> Deserialize<'de> for AppId {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        AppId::new_validate(&raw).map_err(serde::de::Error::custom)
+    }
+}
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 pub struct Route {
@@ -87,13 +97,48 @@ impl AppId {
         if s.is_empty() {
             return Err("AppId cannot be empty");
         }
-        if s.contains(' ') || s.contains('\n') || s.contains('\t') {
-            return Err("AppId cannot contain whitespace");
+        if s.len() > 256 {
+            return Err("AppId exceeds maximum length of 256 bytes");
         }
-        if s.contains('>') || s.contains('*') {
-            return Err("AppId cannot contain > or * (invalid in NATS subjects)");
+        if !s
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'/' | b':'))
+        {
+            return Err("AppId contains invalid characters (allowed: ASCII [a-zA-Z0-9._-], optional single '/' and ':')");
         }
-        // Allow '/' and ':' for qualified format
+        if s.contains("..") {
+            return Err("AppId cannot contain '..' path traversal sequence");
+        }
+
+        let rest = if let Some((ns, tail)) = s.split_once('/') {
+            if ns.is_empty() || tail.is_empty() {
+                return Err("AppId namespace and name parts cannot be empty around '/'");
+            }
+            if tail.contains('/') {
+                return Err("AppId may contain at most one '/' separator");
+            }
+            if ns.contains(':') || ns == "." || ns == ".." {
+                return Err("AppId namespace segment is invalid");
+            }
+            tail
+        } else {
+            s
+        };
+
+        if let Some((name, version)) = rest.split_once(':') {
+            if name.is_empty() || version.is_empty() {
+                return Err("AppId name and version parts cannot be empty around ':'");
+            }
+            if version.contains(':') {
+                return Err("AppId may contain at most one ':' separator");
+            }
+            if name == "." || version == "." {
+                return Err("AppId segments cannot be '.'");
+            }
+        } else if rest == "." {
+            return Err("AppId cannot be '.'");
+        }
+
         Ok(AppId(s.to_string()))
     }
 
@@ -172,7 +217,11 @@ impl Default for ExtendedLimits {
 pub struct ExtendedLimitsConfig {
     pub max_open_fds: Option<u32>,
     pub max_fs_write_bytes: Option<u64>,
+    /// Additional ceiling for raw socket payloads and HTTP wire bytes; zero
+    /// adds no ceiling. TCP charges are conservative; omission preserves policy.
     pub max_net_egress_bytes: Option<u64>,
+    /// Additional active TCP/HTTP ceiling; zero denies outbound connections.
+    /// Omission preserves the network policy.
     pub max_outbound_connections: Option<u32>,
     pub max_table_elements: Option<u32>,
 }
@@ -200,11 +249,17 @@ impl ExtendedLimitsConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AppConfig {
+    #[serde(default)]
+    pub triggers: Vec<crate::triggers::Trigger>,
     /// Unique app identifier: "<name>:<version>" or "<namespace>/<name>:<version>"
     pub id: AppId,
 
     /// Maximum Fuel units per execution.
     pub fuel_quota: FuelQuota,
+
+    /// Optional per-request wall-clock budget. Omitted applications retain 30s.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_timeout_ms: Option<u32>,
 
     /// Maximum linear memory pages (1 page = 64 KiB).
     pub memory_limit: MemoryPages,
@@ -272,6 +327,45 @@ fn default_namespace() -> String {
     "default".to_string()
 }
 
+/// Shared admission/runtime validation. This budget never replaces CPU, memory
+/// or network policy and cannot disable a deadline.
+pub fn request_timeout_duration(value: Option<u32>) -> Result<std::time::Duration, &'static str> {
+    match value {
+        None => Ok(std::time::Duration::from_secs(30)),
+        Some(ms) if (1_000..=300_000).contains(&ms) => {
+            Ok(std::time::Duration::from_millis(u64::from(ms)))
+        }
+        Some(_) => Err("request_timeout_ms must be 1000..=300000"),
+    }
+}
+
+#[cfg(test)]
+mod request_timeout_tests {
+    use super::*;
+    #[test]
+    fn budgets_are_finite_bounded_and_legacy_serialization_is_unchanged() {
+        assert_eq!(request_timeout_duration(None).unwrap().as_millis(), 30_000);
+        for value in [1_000, 30_000, 180_000, 300_000] {
+            assert_eq!(
+                request_timeout_duration(Some(value)).unwrap().as_millis(),
+                u128::from(value)
+            );
+        }
+        for value in [0, 999, 300_001, u32::MAX] {
+            assert!(request_timeout_duration(Some(value)).is_err());
+        }
+        let mut config = AppConfig::default_for(AppId::new("budget", "v1"));
+        let legacy = serde_json::to_value(&config).unwrap();
+        assert!(legacy.get("request_timeout_ms").is_none());
+        let restored: AppConfig = serde_json::from_value(legacy).unwrap();
+        assert_eq!(restored.request_timeout_ms, None);
+        config.request_timeout_ms = Some(180_000);
+        let restored: AppConfig =
+            serde_json::from_value(serde_json::to_value(&config).unwrap()).unwrap();
+        assert_eq!(restored.request_timeout_ms, Some(180_000));
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum PlacementPolicy {
@@ -305,12 +399,38 @@ impl Default for AppRateLimitConfig {
 }
 
 impl AppConfig {
+    /// Resolve the instance policy, intersecting explicitly configured network
+    /// limits with the policy ceilings. ExtendedLimits defaults must not add
+    /// undeclared limits to existing applications.
+    pub fn resolve_instance_policy(
+        &self,
+        port: u16,
+    ) -> Result<crate::policy::InstancePolicy, String> {
+        let mut policy = self.policy.clone().unwrap_or_default().resolve(port)?;
+        if let Some(limits) = &self.extended_limits {
+            if let Some(connections) = limits.max_outbound_connections {
+                policy.network.max_outbound_connections =
+                    policy.network.max_outbound_connections.min(connections);
+            }
+            if let Some(bytes) = limits.max_net_egress_bytes.filter(|bytes| *bytes > 0) {
+                policy.network.max_egress_bytes = if policy.network.max_egress_bytes == 0 {
+                    bytes
+                } else {
+                    policy.network.max_egress_bytes.min(bytes)
+                };
+            }
+        }
+        Ok(policy)
+    }
+
     /// Default safe config for a new app.
     pub fn default_for(app_id: AppId) -> Self {
+        let namespace = app_id.namespace().to_string();
         AppConfig {
             id: app_id,
             fuel_quota: FuelQuota(500_000_000), // ~500ms of compute
-            memory_limit: MemoryPages(2048),    // 128 MB
+            request_timeout_ms: None,
+            memory_limit: MemoryPages(2048), // 128 MB
             max_instances: 10,
             idle_timeout_secs: 300,
             wasm_bind_port: 8080,
@@ -322,9 +442,10 @@ impl AppConfig {
             rate_limit: None,
             tenant_id: None,
             policy: None,
-            namespace: default_namespace(),
+            namespace,
             placement: PlacementPolicy::EveryNode,
             local_dependencies: Vec::new(),
+            triggers: Vec::new(),
         }
     }
 }
@@ -388,6 +509,11 @@ impl DnsConfig {
 /// default rate limits).
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 pub struct GatewayRouteConfig {
+    /// Exact namespace/application:version identities allowed on the mesh.
+    /// None preserves legacy admission; Some(empty) denies every caller.
+    /// Any configured list closes this route to edge traffic.
+    #[serde(default)]
+    pub allowed_callers: Option<Vec<String>>,
     /// Authentication policy for this route.
     #[serde(default)]
     pub auth: AuthPolicy,
@@ -412,6 +538,44 @@ pub struct GatewayRouteConfig {
     /// Evaluated top-to-bottom; first match wins.
     #[serde(default)]
     pub endpoints: Vec<EndpointRule>,
+}
+
+impl GatewayRouteConfig {
+    pub fn validate_allowed_callers(&self) -> Result<(), String> {
+        if let Some(callers) = &self.allowed_callers {
+            let mut seen = std::collections::HashSet::new();
+            for caller in callers {
+                let parts: Vec<_> = caller.split(['/', ':']).collect();
+                if caller.find('/') >= caller.find(':')
+                    || parts.len() != 3
+                    || parts.iter().any(|part| part.is_empty())
+                    || !caller.contains('/')
+                    || !caller.contains(':')
+                    || caller.contains('*')
+                    || caller.bytes().any(|byte| byte.is_ascii_whitespace())
+                    || AppId::new_validate(caller).is_err()
+                    || !seen.insert(caller)
+                {
+                    return Err(format!("allowed_callers requires unique exact namespace/app:version IDs: {caller:?}"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn caller_allowed(&self, caller: Option<&str>) -> bool {
+        self.validate_allowed_callers().is_ok()
+            && match &self.allowed_callers {
+                None => true,
+                Some(allowed) => {
+                    caller.is_some_and(|caller| allowed.iter().any(|item| item == caller))
+                }
+            }
+    }
+
+    pub fn requires_mesh_gateway(&self) -> bool {
+        self.allowed_callers.is_some() || !self.endpoints.is_empty()
+    }
 }
 
 /// Authentication policy for a route.
@@ -662,4 +826,59 @@ fn default_jwks_refresh_secs() -> u64 {
 }
 fn default_clock_skew_secs() -> u64 {
     30
+}
+
+#[cfg(test)]
+mod app_id_tests {
+    use super::AppId;
+
+    #[test]
+    fn accepts_valid_app_ids() {
+        for valid in [
+            "hello:v1",
+            "default/api-users:v2",
+            "prod/oidc_hub:v0.1.0-rc1",
+            "simple-app",
+            "ns/app",
+        ] {
+            assert!(AppId::new_validate(valid).is_ok(), "should accept {valid}");
+            let json = serde_json::to_string(valid).unwrap();
+            let parsed: AppId = serde_json::from_str(&json).unwrap();
+            assert_eq!(parsed.as_str(), valid);
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_and_traversal_app_ids() {
+        for invalid in [
+            "",
+            "..",
+            "../etc:v1",
+            "ns/../app:v1",
+            "ns/a/b:v1",
+            "ns:x/app:v1",
+            "app:v1:v2",
+            "app name:v1",
+            "app>wild:v1",
+            "app*:v1",
+            "/app:v1",
+            "ns/",
+            ":v1",
+            "app:",
+            r"app\bad:v1",
+            "app\0:v1",
+        ] {
+            assert!(
+                AppId::new_validate(invalid).is_err(),
+                "should reject {invalid:?}"
+            );
+            let json = serde_json::to_string(invalid).unwrap();
+            assert!(
+                serde_json::from_str::<AppId>(&json).is_err(),
+                "serde should reject {invalid:?}"
+            );
+        }
+        let too_long = "a".repeat(257);
+        assert!(AppId::new_validate(&too_long).is_err());
+    }
 }

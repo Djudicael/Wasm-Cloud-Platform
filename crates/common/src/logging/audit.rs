@@ -78,7 +78,7 @@ impl AuditLogger {
 
     pub fn record(&self, action: &str, actor: &str, success: bool) {
         let record = AuditLogRecord {
-            timestamp: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Micros, true),
+            timestamp: format!("{:.6}", jiff::Timestamp::now()),
             log_type: "audit".to_string(),
             action: action.to_string(),
             actor: actor.to_string(),
@@ -112,7 +112,7 @@ impl AuditLogger {
         details: serde_json::Map<String, serde_json::Value>,
     ) {
         let record = AuditLogRecord {
-            timestamp: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Micros, true),
+            timestamp: format!("{:.6}", jiff::Timestamp::now()),
             log_type: "audit".to_string(),
             action: action.to_string(),
             actor: actor.to_string(),

@@ -40,7 +40,7 @@ On this platform, eBPF provides event-driven kernel signals. Detection latency d
 | Process lifecycle | Tracepoint/syscall events for registered runtime TIDs and the node PID | Supervisor task and health-loop state |
 | TCP activity | TID-scoped connection events with port correlation | Socket and dependency health probes |
 | File descriptors | TID-scoped open/install/close activity | Process-level polling |
-| Memory pressure | Events restricted to the dedicated `wasm-node` cgroup | `/proc/meminfo` polling |
+| Memory pressure | Cgroup-scoped kernel hints plus correlated memory sampling | Same availability/cgroup/PSI sampling without kernel hints |
 | Block I/O | Issue/completion records originating in the node cgroup | No equivalent application-attributed signal |
 | Syscalls | Counts for registered runtime TIDs | No equivalent syscall stream |
 | Namespace policy | Socket and namespace-related events for registered TIDs | Runtime socket policy remains authoritative |
@@ -142,7 +142,34 @@ The WASI `ResourceTable` limit remains the guest-facing descriptor bound. Kernel
 
 ### 4. Memory-pressure monitor
 
-The memory object observes direct-reclaim activity and restricts accepted events to the dedicated `wasm-node` cgroup. Configured low and critical page thresholds feed pressure levels into the dispatcher.
+The memory object observes direct-reclaim activity and restricts accepted events
+to the dedicated `wasm-node` cgroup. A reclaim notification is a hint, not by
+itself a decision to reject traffic. A shared cgroup with build tools or other
+services defeats this attribution; place the node in its own cgroup before
+loading eBPF.
+
+A separate one-second sampler runs in both kernel and fallback modes. It reads
+host `MemAvailable`, the node's cgroup memory events/PSI and finite ancestor
+`memory.max` limits. Effective cgroup headroom discounts inactive file cache
+from current usage; this estimate is not RSS or a guarantee that all cache is
+immediately reclaimable. `memory.high` is a throttling signal, not a hard OOM
+limit. Available-memory thresholds retain their 4-KiB units and hot reload.
+
+Three consecutive low-headroom samples, or three samples of recent reclaim/high
+events correlated with PSI some >=10% or full >=1%, classify MEDIUM. Critical
+headroom, new cgroup OOM counters and explicit kernel-critical/OOM notifications
+retain immediate protection. Kernel LOW alone does not clear a confirmed cause.
+Five fresh samples above 1.5 times the low-memory threshold with PSI some <5%
+and full <0.5% release memory pressure. Missing observations reset the healthy
+window and cannot synthesize recovery. There is no unconditional 30-second
+memory-release timer. PSI is optional on kernels without that interface;
+availability/cgroup-limit checks remain active.
+
+Memory recovery does not release an independently active FD-exhaustion cause.
+The node captures a Tokio runtime handle for control-plane publication, so a
+callback may safely originate from a standard thread. No per-reclaim recovery
+thread is created. See [local memory isolation validation](local-memory-isolation.md)
+for the owned development controller and acceptance boundary.
 
 At higher pressure the dispatcher can stop new work, prune idle instances, and invoke the configured largest-instance termination callback. These actions reduce risk but cannot guarantee that the host OOM killer never runs. Operators must still configure host and cgroup memory limits and alert on sustained pressure.
 
@@ -160,7 +187,29 @@ These events are defense-in-depth evidence. Wasmtime and WASI capability policy 
 
 ### 7. Namespace enforcer
 
-The namespace object observes socket and namespace-related activity for registered runtime TIDs. Together with the userspace namespace map, it supports source-port-to-application attribution for requests arriving at the loopback internal gateway and detects selected attempts to forge internal identity headers.
+The namespace object observes socket and namespace-related activity for
+registered runtime TIDs and detects selected attempts to forge internal identity
+headers. Gateway authorization reads its kernel maps directly, independently of
+ring-buffer telemetry delivery. `GATEWAY_PEERS` indexes peer address/family/port
+to connection identity, `GATEWAY_OWNERS` holds live TID/registration ownership,
+and `GATEWAY_SOCKETS` supports socket-specific cleanup. The gateway captures the
+owner at accept in a `ConnectionSnapshot`; `resolve_connection` revalidates
+that captured live owner, enabled kernel TID generation and active workload
+registration per request. The old 50-ms ring publication wait is removed. Missing, changed or unreadable identity fails closed; a stale peer
+index without a matching live owner grants no access.
+
+All seven objects receive the node PID namespace's device/inode through the
+`PID_NAMESPACE` map and use the kernel namespace-aware PID helper. This keeps
+kernel identity aligned with supervisor registrations inside WSL or another
+nested PID namespace. Translation failure produces no attributable TID.
+The namespace object records the canonical loopback gateway connection at
+`SYN_SENT`, before TCP completion can move into another kernel context.
+Client-socket close removes only its live owner, preserving a peer index that
+may have been recycled. The current listener remains IPv4 `127.0.0.1`; an IPv6
+`::1` map key does not imply an IPv6 listener. See
+[internal mesh attribution](internal-mesh.md).
+The node and all objects must be rebuilt/deployed together; required maps must
+load instead of silently using host PID attribution or a userspace cache.
 
 The internal gateway strips caller-supplied identity headers and fails closed when required attribution is unavailable. Cross-namespace calls require an explicit allowlist. The object does not provide cross-host identity or forwarding; `<app>.<namespace>.internal` deliberately resolves to the node-local gateway.
 
@@ -229,11 +278,21 @@ enable_forged_header_detect = true
 
 Production admission requires `runtime.isolation_mode = "single-trust-domain"` and `ebpf.required = true`. Optional mode starts the reduced userspace fallback and reports degraded monitoring when loading, attachment, a probe, or the consumer fails.
 
+### eBPF ELF object discovery
+
+At startup, `wasm-node` (compiled with `--features ebpf`) resolves each of the seven ELF objects (`<name>` and `<name>.o`) in this order:
+
+1. `$WASM_NODE_EBPF_DIR/<name>` (explicit directory override)
+2. `<wasm-node-exe-dir>/ebpf/<name>` (matches the extracted `wasm-cloud-platform-release.tar.gz` layout out of the box without a source checkout)
+3. Workspace build output paths (`crates/ebpf-monitor/bpf/target/bpfel-unknown-none/release/<name>`, `bpf/target/bpfel-unknown-none/release/<name>`)
+4. System install path (`/opt/wasm-node/ebpf/<name>`)
+
 ### Environment variables
 
-The normal `WASM_NODE_<SECTION>_<KEY>` mapping applies to supported configuration fields, for example:
+The normal `WASM_NODE_<SECTION>_<KEY>` mapping applies to supported configuration fields, plus `WASM_NODE_EBPF_DIR` for overriding the compiled ELF directory:
 
 ```bash
+WASM_NODE_EBPF_DIR=/opt/wasm-platform/ebpf
 WASM_NODE_EBPF_ENABLED=true
 WASM_NODE_EBPF_REQUIRED=true
 WASM_NODE_EBPF_MEM_CRITICAL_THRESHOLD_PAGES=16384
@@ -264,7 +323,8 @@ The node updates the userspace dispatcher and every loaded kernel CONFIG map. En
 wasm-ctl node ebpf-status
 ```
 
-The response reports whether eBPF is active, required, or degraded; the number of attached programs; the degradation reason; queue/backpressure state; event and parser counters; and resource/security totals.
+The response reports whether eBPF is active, required, or degraded; the number of attached programs; the degradation reason; queue/backpressure state; event and parser counters; resource/security totals;
+`memory_sample_available`; and the raw `memory_reclaim_hints` count.
 
 ### Manual recovery commands
 
@@ -369,6 +429,7 @@ dmesg | tail -50 | grep "bpf"
 - Kernel < 5.8: eBPF disabled, fallback to userspace polling
 - Missing BTF: Build kernel with `CONFIG_DEBUG_INFO_BTF=y`
 - Missing `CAP_BPF`: Run as root or add capability: `setcap cap_bpf,cap_perfmon,cap_net_admin+ep ./wasm-node`
+- Missing ELF objects: Ensure the seven compiled eBPF objects are in `<wasm-node-exe-dir>/ebpf/`, `/opt/wasm-node/ebpf/`, or point `WASM_NODE_EBPF_DIR` to the directory containing them (release tarballs bundle them under `ebpf/`).
 - Verifier error: Check struct alignment between kernel and userspace. Upgrade platform.
 
 ### Symptom: Ring buffer dropping events

@@ -33,8 +33,8 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9
         with:
-          toolchain: 1.98.1
-          targets: wasm32-wasip2
+          toolchain: 1.100.1
+          targets: wasm32-wasip2, wasm32-wasip3
 
       - name: Cache cargo registry
         uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
@@ -70,8 +70,8 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9
         with:
-          toolchain: 1.98.1
-          targets: wasm32-wasip2
+          toolchain: 1.100.1
+          targets: wasm32-wasip2, wasm32-wasip3
 
       - name: Cache dependencies
         uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
@@ -86,9 +86,32 @@ jobs:
         run: cargo test -p storage --tests
         timeout-minutes: 6
 
+      - name: Build real HTTP execution test fixtures
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target
+        run: |
+          cargo build --locked --target wasm32-wasip2 -p http-hello-component
+          cargo build --locked --target wasm32-wasip3 -p http-p3-probe -p postgres-app
+        timeout-minutes: 10
+
       - name: Run runtime integration tests
-        run: cargo test -p runtime --tests
-        timeout-minutes: 6
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target
+        run: |
+          cargo test -p runtime --tests \
+            --config 'profile.dev.package.cranelift-codegen.opt-level=2' \
+            --config 'profile.dev.package.regalloc2.opt-level=2'
+        timeout-minutes: 8
+
+      - name: Exercise the P3 HTTP service boundary
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target
+        run: |
+          cargo test --locked -p runtime --test p3_service \
+            --config 'profile.dev.package.cranelift-codegen.opt-level=2' \
+            --config 'profile.dev.package.regalloc2.opt-level=2' \
+            -- --ignored --skip p3_postgres
+        timeout-minutes: 10
 
   # Job 3: Critical gateway + supervisor integration suites
   gateway-supervisor-tests:
@@ -102,8 +125,8 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9
         with:
-          toolchain: 1.98.1
-          targets: wasm32-wasip2
+          toolchain: 1.100.1
+          targets: wasm32-wasip2, wasm32-wasip3
 
       - name: Cache dependencies
         uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
@@ -134,8 +157,8 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9
         with:
-          toolchain: 1.98.1
-          targets: wasm32-wasip2
+          toolchain: 1.100.1
+          targets: wasm32-wasip2, wasm32-wasip3
 
       - name: Cache dependencies
         uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
@@ -163,10 +186,14 @@ jobs:
         run: docker rm -f nats-ci-bootstrap
         timeout-minutes: 1
 
-  # Job 5: E2E tests with NATS (< 15 min)
+  # Job 5: E2E tests with NATS (parallelized across 3 shards)
   e2e-tests:
-    name: E2E Tests
+    name: E2E Tests (${{ matrix.shard }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [smoke, resilience, chaos]
 
     services:
       nats:
@@ -179,6 +206,13 @@ jobs:
           --health-timeout 5s
           --health-retries 5
 
+    env:
+      NATS_URL: nats://localhost:4222
+      WASM_NODE_BINARY: ${{ github.workspace }}/target/debug/wasm-node
+      WASM_CTL_BINARY: ${{ github.workspace }}/target/debug/wasm-ctl
+      WASM_DEPLOY_INGRESS_BINARY: ${{ github.workspace }}/target/debug/wasm-deploy-ingress
+      WCP_E2E_SKIP_AUTO_BUILD: "1"
+
     steps:
       - name: Checkout code
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
@@ -186,8 +220,8 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9
         with:
-          toolchain: 1.98.1
-          targets: wasm32-wasip2
+          toolchain: 1.100.1
+          targets: wasm32-wasip2, wasm32-wasip3
 
       - name: Cache dependencies
         uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
@@ -196,80 +230,110 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-cargo-e2e-${{ hashFiles('**/Cargo.lock') }}
+          key: ${{ runner.os }}-cargo-e2e-${{ matrix.shard }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-e2e-${{ matrix.shard }}-
+            ${{ runner.os }}-cargo-e2e-
 
-      - name: Build hello-axum test app
+      - name: Build WASI test apps for shard
         run: |
-          cargo build \
-            --manifest-path apps/hello-axum/Cargo.toml \
-            --target wasm32-wasip2 \
-            --release
-        timeout-minutes: 5
+          case "${{ matrix.shard }}" in
+            smoke)
+              cargo build --release --target wasm32-wasip2 -p hello-axum -p echo-service -p http-hello-component
+              ;;
+            resilience)
+              cargo build --release --target wasm32-wasip2 -p hello-axum -p echo-service
+              ;;
+            chaos)
+              cargo build --release --target wasm32-wasip2 -p hello-axum
+              ;;
+          esac
+        timeout-minutes: 8
 
-      - name: Build E2E helper binaries
-        run: cargo build -p node -p ctl -p deploy-ingress
+      - name: Build E2E helper binaries (Cranelift-optimized dev)
+        run: |
+          cargo build -p node -p ctl -p deploy-ingress \
+            --config 'profile.dev.package.cranelift-codegen.opt-level=2' \
+            --config 'profile.dev.package.regalloc2.opt-level=2'
         timeout-minutes: 20
 
-      - name: Build E2E test binaries
-        run: cargo test -p e2e --no-run
-        env:
-          NATS_URL: nats://localhost:4222
+      - name: Build E2E test binaries for shard
+        run: |
+          CRANELIFT_OPT=(
+            --config 'profile.dev.package.cranelift-codegen.opt-level=2'
+            --config 'profile.dev.package.regalloc2.opt-level=2'
+          )
+          case "${{ matrix.shard }}" in
+            smoke)
+              cargo test -p e2e --no-run "${CRANELIFT_OPT[@]}" \
+                --test deploy_and_request \
+                --test routes \
+                --test east_west \
+                --test hot_swap \
+                --test namespace_enforcement \
+                --test postgres \
+                --test wasi_http_component
+              ;;
+            resilience)
+              cargo test -p e2e --no-run "${CRANELIFT_OPT[@]}" \
+                --test config_hot_reload \
+                --test disaster_recovery \
+                --test gateway \
+                --test billing \
+                --test cluster_registry
+              ;;
+            chaos)
+              cargo test -p e2e --no-run "${CRANELIFT_OPT[@]}" \
+                --test chaos
+              ;;
+          esac
         timeout-minutes: 12
 
       - name: Run E2E smoke suites
+        if: matrix.shard == 'smoke'
         run: |
-          cargo test -p e2e --test deploy_and_request -- --test-threads=1
-          cargo test -p e2e --test routes -- --test-threads=1
-          cargo test -p e2e --test east_west -- --test-threads=1
-          cargo test -p e2e --test hot_swap -- --test-threads=1
-          cargo test -p e2e --test namespace_enforcement -- --test-threads=1
-          cargo test -p e2e --test postgres -- --test-threads=1
-          cargo test -p e2e --test wasi_http_component -- --test-threads=1
-        env:
-          NATS_URL: nats://localhost:4222
+          CRANELIFT_OPT=(
+            --config 'profile.dev.package.cranelift-codegen.opt-level=2'
+            --config 'profile.dev.package.regalloc2.opt-level=2'
+          )
+          cargo test -p e2e "${CRANELIFT_OPT[@]}" --test deploy_and_request -- --test-threads=1
+          cargo test -p e2e "${CRANELIFT_OPT[@]}" --test routes -- --test-threads=1
+          cargo test -p e2e "${CRANELIFT_OPT[@]}" --test east_west -- --test-threads=1
+          cargo test -p e2e "${CRANELIFT_OPT[@]}" --test hot_swap -- --test-threads=1
+          cargo test -p e2e "${CRANELIFT_OPT[@]}" --test namespace_enforcement -- --test-threads=1
+          cargo test -p e2e "${CRANELIFT_OPT[@]}" --test postgres -- --test-threads=1
+          cargo test -p e2e "${CRANELIFT_OPT[@]}" --test wasi_http_component -- --test-threads=1
         timeout-minutes: 10
 
-      - name: Run E2E config hot reload suite
-        run: cargo test -p e2e --test config_hot_reload -- --test-threads=1
-        env:
-          NATS_URL: nats://localhost:4222
-        timeout-minutes: 8
-
-      - name: Run E2E disaster recovery suite
-        run: cargo test -p e2e --test disaster_recovery -- --test-threads=1
-        env:
-          NATS_URL: nats://localhost:4222
-        timeout-minutes: 8
-
-      - name: Run E2E gateway suite
-        run: cargo test -p e2e --test gateway -- --test-threads=1
-        env:
-          NATS_URL: nats://localhost:4222
-        timeout-minutes: 8
-
-      - name: Run E2E billing suite
-        run: cargo test -p e2e --test billing -- --test-threads=1
-        env:
-          NATS_URL: nats://localhost:4222
-        timeout-minutes: 8
+      - name: Run E2E resilience suites
+        if: matrix.shard == 'resilience'
+        run: |
+          CRANELIFT_OPT=(
+            --config 'profile.dev.package.cranelift-codegen.opt-level=2'
+            --config 'profile.dev.package.regalloc2.opt-level=2'
+          )
+          cargo test -p e2e "${CRANELIFT_OPT[@]}" --test config_hot_reload -- --test-threads=1
+          cargo test -p e2e "${CRANELIFT_OPT[@]}" --test disaster_recovery -- --test-threads=1
+          cargo test -p e2e "${CRANELIFT_OPT[@]}" --test gateway -- --test-threads=1
+          cargo test -p e2e "${CRANELIFT_OPT[@]}" --test billing -- --test-threads=1
+          cargo test -p e2e "${CRANELIFT_OPT[@]}" --test cluster_registry test_live_cluster_registry_drives_artifact_authorize_audience_set -- --ignored --test-threads=1 --nocapture
+        timeout-minutes: 15
 
       - name: Run E2E chaos suite
-        run: cargo test -p e2e --test chaos -- --test-threads=1
-        env:
-          NATS_URL: nats://localhost:4222
-        timeout-minutes: 20
-
-      - name: Run cluster registry E2E regression
-        run: cargo test -p e2e test_live_cluster_registry_drives_artifact_authorize_audience_set -- --ignored --test-threads=1 --nocapture
-        env:
-          NATS_URL: nats://localhost:4222
-        timeout-minutes: 8
+        if: matrix.shard == 'chaos'
+        run: |
+          CRANELIFT_OPT=(
+            --config 'profile.dev.package.cranelift-codegen.opt-level=2'
+            --config 'profile.dev.package.regalloc2.opt-level=2'
+          )
+          cargo test -p e2e "${CRANELIFT_OPT[@]}" --test chaos -- --test-threads=1
+        timeout-minutes: 15
 
       - name: Upload test artifacts on failure
         if: failure()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: e2e-test-logs
+          name: e2e-test-logs-${{ matrix.shard }}
           path: |
             *.log
             target/**/*.log
@@ -286,9 +350,9 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9
         with:
-          toolchain: 1.98.1
+          toolchain: 1.100.1
           components: clippy
-          targets: wasm32-wasip2
+          targets: wasm32-wasip2, wasm32-wasip3
 
       - name: Cache dependencies
         uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
@@ -300,7 +364,9 @@ jobs:
           key: ${{ runner.os }}-cargo-clippy-${{ hashFiles('**/Cargo.lock') }}
 
       - name: Run Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: |
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo clippy --bin wasm-node --features ebpf -- -D warnings
         timeout-minutes: 15
 
   # Job 7: Code formatting
@@ -315,7 +381,7 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9
         with:
-          toolchain: 1.98.1
+          toolchain: 1.100.1
           components: rustfmt
 
       - name: Check formatting
@@ -334,8 +400,8 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9
         with:
-          toolchain: 1.98.1
-          targets: wasm32-wasip2
+          toolchain: 1.100.1
+          targets: wasm32-wasip2, wasm32-wasip3
 
       - name: Cache dependencies
         uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
@@ -346,13 +412,16 @@ jobs:
           key: ${{ runner.os }}-cargo-build-${{ hashFiles('**/Cargo.lock') }}
 
       - name: Check workspace targets
-        run: cargo check --workspace --all-targets --exclude http-hello-component --exclude wasi-grpc-echo
+        run: |
+          cargo check --workspace --all-targets --exclude http-hello-component --exclude wasi-grpc-echo
+          cargo check --bin wasm-node --features ebpf
         timeout-minutes: 20
 
       - name: Build WASI component apps
         run: |
           cargo build --manifest-path apps/http-hello-component/Cargo.toml --target wasm32-wasip2
           cargo build --manifest-path apps/wasi-grpc-echo/Cargo.toml --target wasm32-wasip2
+          cargo build --target wasm32-wasip3 -p http-p3-probe -p postgres-app
         timeout-minutes: 15
 
       - name: Build release binaries and libraries
@@ -363,6 +432,7 @@ jobs:
         run: |
           cargo build --manifest-path apps/http-hello-component/Cargo.toml --target wasm32-wasip2 --release
           cargo build --manifest-path apps/wasi-grpc-echo/Cargo.toml --target wasm32-wasip2 --release
+          cargo build --target wasm32-wasip3 -p http-p3-probe -p postgres-app --release
         timeout-minutes: 20
 
   # Job 9: Security audit (blocking)
@@ -377,7 +447,7 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9
         with:
-          toolchain: 1.98.1
+          toolchain: 1.100.1
 
       - name: Cache cargo registry
         uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
@@ -406,7 +476,7 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9
         with:
-          toolchain: 1.98.1
+          toolchain: 1.100.1
 
       - name: Cache cargo registry
         uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5

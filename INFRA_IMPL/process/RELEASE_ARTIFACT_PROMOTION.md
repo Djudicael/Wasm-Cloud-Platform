@@ -28,7 +28,7 @@ The release workflow:
    checkout matches GitHub's immutable source identity;
 2. accepts production promotion only for a `vMAJOR.MINOR.PATCH` tag; manual runs
    produce non-promotable candidates;
-3. uses the pinned Rust 1.98.1 toolchain, pinned eBPF nightly and linker, both
+3. uses the pinned Rust 1.100.1 toolchain, pinned eBPF nightly and linker, both
    committed lockfiles, and `--locked --frozen` builds;
 4. creates a deterministic gzip/tar archive using the commit timestamp;
 5. records the pinned `cargo-audit` result and the exact deduplicated exception
@@ -56,16 +56,28 @@ An audit passing under the repository policy means that no *unexcepted*
 advisory or warning was found. It must not be described as an exception-free
 dependency graph. Each retained exception needs a documented dependency path,
 reachability assessment, owner, review date, and removal condition. The RSA
-backend advisory `RUSTSEC-2023-0071` is not accepted: JWT verification uses the
-`aws-lc-rs` backend so that vulnerable `rsa` crate is absent from the release
-graph. Current Pingora constraints still require the scoped protobuf and `lru`
-exceptions recorded by `.cargo/audit.toml`; their presence is visible in both
-`security-audit.json` and `RELEASE-MANIFEST.json`. The complete exception
-rationale, review deadline, ownership, and removal conditions are maintained in
-[`DEPENDENCY_SECURITY_EXCEPTIONS.md`](DEPENDENCY_SECURITY_EXCEPTIONS.md).
+backend advisory `RUSTSEC-2023-0071` is not accepted: JWT verification and TLS
+use the `aws-lc-rs` backend (`rustls` with `prefer-post-quantum` for
+`X25519MLKEM768` hybrid key exchange), so the vulnerable `rsa` crate is absent
+from the release graph. Upgrading to Pingora `0.9.1` and `wasi-pg-client 0.3.0`
+eliminated the prior `protobuf`, `lru`, `daemonize`, and `instant` advisories;
+the remaining scoped unmaintained-crate exceptions recorded by `.cargo/audit.toml`
+are visible in both `security-audit.json` and `RELEASE-MANIFEST.json`. The
+complete exception rationale, review deadline, ownership, and removal conditions
+are maintained in [`DEPENDENCY_SECURITY_EXCEPTIONS.md`](DEPENDENCY_SECURITY_EXCEPTIONS.md).
 
 8. verifies source commit, source ref, signer workflow, provenance predicate,
-   and SPDX predicate before uploading the workflow artifact.
+   and SPDX predicate before uploading the workflow artifact;
+9. for `vMAJOR.MINOR.PATCH` tag promotions only, runs a separate
+   `publish-release` job (`contents: write`, `actions: read`) that downloads
+   the verified promotion artifact, re-runs `scripts/verify-release-bundle.sh`,
+   records `wasm-cloud-platform-release.tar.gz.sha256`, and publishes the
+   tarball, checksums, manifest, SBOM, audit output, and attestation bundles to
+   the GitHub Release so downstream consumers (including native harness
+   rehearsals) can run prebuilt `ebpf`-enabled binaries without rebuilding
+   locally. When `wasm-node` runs from an extracted release archive, the eBPF
+   loader resolves `<wasm-node-dir>/ebpf/<object>` automatically (or honors an
+   explicit `WASM_NODE_EBPF_DIR` override).
 
 GitHub artifact attestations require a supported GitHub plan. Public repositories
 are supported; private/internal repositories require the applicable GitHub

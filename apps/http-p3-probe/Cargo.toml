@@ -1,0 +1,20 @@
+[package]
+name = "http-p3-probe"
+version = "0.1.0"
+edition = "2021"
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasip3 = { version = "0.11.0", features = ["http-compat"] }
+bytes = "1.12.1"
+http-body-util = "0.1.5"
+wasi-pg-client = { version = "0.3.0", default-features = false, features = [
+    "tls",
+    "tls-pure",
+    "scram",
+    "tracing",
+] }
+http = "1.5"

@@ -15,6 +15,11 @@ The CLI follows a standard command-and-handler pattern:
 3. **Handler Execution** — Each command handler interacts with the platform through the appropriate transport (HTTP for synchronous operations, NATS for event-driven operations).
 4. **Output Formatting** — Results are formatted and printed to stdout/stderr.
 
+For a private HTTPS PKI on the node Admin API or deploy ingress, configure
+`--ca-cert <pem-path>` (or `WASM_CTL_CA_CERT`) to add a PEM root CA certificate
+to the CLI HTTP client (which uses 10s connect and 60s request timeouts and
+Post-Quantum hybrid TLS via `rustls` + `aws-lc-rs`).
+
 For a private NATS PKI, configure `--nats-ca-cert`,
 `--nats-client-cert`, and `--nats-client-key` (or the corresponding
 `WASM_CTL_NATS_*` environment variables). The client certificate and key must
@@ -198,7 +203,19 @@ Deploy manifests, remote artifact inputs, gateway rate-limit mode, secret target
 - Runtime secret set operations fetch the authoritative node registry and encrypt one event for each active node's advertised X25519 transport key. Secret names, application IDs, and target node IDs remain visible to authorized NATS observers.
 - Secret deletion targets every recorded node, including stale nodes, so a node that reconnects cannot retain a value merely because it was offline during revocation.
 - Prefer the hidden prompt or a mode-0600 `--value-file`; inline `--value` can be exposed through shell history or process inspection.
-- NATS supports a private CA, credentials, and mutual TLS through the documented flags and environment variables. The HTTP admin/deploy client currently has no custom-CA flag, so private-PKI deployments must provide trust through the host certificate store.
+- NATS supports a private CA, credentials, and mutual TLS through `--nats-ca-cert`, `--nats-client-cert`, `--nats-client-key`, and `--nats-creds`. The HTTP admin/deploy client supports private-PKI PEM root pinning via `--ca-cert` (`WASM_CTL_CA_CERT`).
+- `wasm-ctl secrets set` warns on stderr if node X25519 transport public keys are fetched over non-loopback plaintext HTTP; use HTTPS with `--ca-cert` in non-local environments.
 - An invalid bearer-token header currently causes a warning followed by an unauthenticated request. Treat the warning as a command failure until the CLI is changed to reject it.
 
 The previous version of this file accidentally contained concatenated copies of the e2e, eBPF monitor, internal gateway, and node READMEs. Those documents remain in their owning crate directories; they are not part of the `wasm-ctl` crate reference.
+
+
+### Periodic application triggers
+
+Deployment manifests accept `[[triggers]]` with `kind = "schedule"`. Manifest
+conversion and export preserve these declarations; invalid bounds, unsupported
+kinds, and unknown trigger options are rejected. See the canonical
+[periodic trigger contract](../../docs/deploying-applications.md#periodic-triggers)
+for the reserved POST route, interval syntax, node replication, and limits.
+
+Deployment manifests accept optional [limits] overrides for the existing runtime extended limits. Import/export preserves them; omitted values retain defaults. See [deployment guide](../../docs/deploying-applications.md#optional-per-application-resource-limits).

@@ -163,7 +163,7 @@ pub fn check_memory(max_memory_bytes: u64) -> DependencyHealth {
         status,
         message,
         latency_ms: None,
-        last_check: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        last_check: format!("{:.0}", jiff::Timestamp::now()),
     }
 }
 

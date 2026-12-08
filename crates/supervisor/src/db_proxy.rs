@@ -1,8 +1,12 @@
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
 use tracing::{debug, error, info, warn};
+
+const BACKEND_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const CONNECTION_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// A simple TCP connection pool proxy.
 ///
@@ -23,6 +27,9 @@ pub struct ConnectionProxy {
     /// Maximum simultaneous connections to the real backend.
     pool_semaphore: Arc<Semaphore>,
 
+    /// Bounded queue of accepted connections waiting for a backend slot.
+    accept_queue_semaphore: Arc<Semaphore>,
+
     /// Backend database address (e.g., "db.internal:5432")
     backend_addr: String,
 }
@@ -34,8 +41,10 @@ impl ConnectionProxy {
     /// * `max_connections` - Maximum number of simultaneous backend connections
     /// * `backend_addr` - Backend database server address (host:port)
     pub fn new(max_connections: usize, backend_addr: String) -> Self {
+        let max_queued = max_connections.saturating_mul(4).max(16);
         ConnectionProxy {
             pool_semaphore: Arc::new(Semaphore::new(max_connections)),
+            accept_queue_semaphore: Arc::new(Semaphore::new(max_queued)),
             backend_addr,
         }
     }
@@ -55,15 +64,37 @@ impl ConnectionProxy {
             let (client, client_addr) = listener.accept().await?;
             debug!(client = %client_addr, "proxy: new client connection");
 
+            // Enforce bounded accept queue so stalled backends cannot accumulate unbounded tasks.
+            let queue_permit = match self.accept_queue_semaphore.clone().try_acquire_owned() {
+                Ok(permit) => permit,
+                Err(_) => {
+                    warn!(client = %client_addr, "proxy: accept queue full, dropping connection");
+                    let _ = Self::send_error_to_client(client).await;
+                    continue;
+                }
+            };
+
             let sem = self.pool_semaphore.clone();
             let backend = self.backend_addr.clone();
 
             tokio::spawn(async move {
-                // Acquire a slot in the pool (blocks if pool is full)
-                let _permit = match sem.acquire_owned().await {
-                    Ok(permit) => permit,
-                    Err(e) => {
+                let _queue_permit = queue_permit;
+
+                // Acquire a slot in the pool (bounded wait so queued clients don't hang forever)
+                let _permit = match tokio::time::timeout(
+                    BACKEND_CONNECT_TIMEOUT,
+                    sem.acquire_owned(),
+                )
+                .await
+                {
+                    Ok(Ok(permit)) => permit,
+                    Ok(Err(e)) => {
                         error!(error = %e, "proxy: failed to acquire semaphore permit");
+                        return;
+                    }
+                    Err(_) => {
+                        warn!(client = %client_addr, "proxy: timed out waiting for backend slot");
+                        let _ = Self::send_error_to_client(client).await;
                         return;
                     }
                 };
@@ -74,16 +105,18 @@ impl ConnectionProxy {
                     "proxy: acquired backend connection slot"
                 );
 
-                // Connect to the real backend
-                match TcpStream::connect(&backend).await {
-                    Ok(server) => {
+                // Connect to the real backend with an explicit timeout
+                match tokio::time::timeout(BACKEND_CONNECT_TIMEOUT, TcpStream::connect(&backend))
+                    .await
+                {
+                    Ok(Ok(server)) => {
                         debug!(
                             client = %client_addr,
                             backend = %backend,
                             "proxy: connected to backend"
                         );
 
-                        // Bidirectional copy between client and server
+                        // Bidirectional copy between client and server (preserves half-close!)
                         if let Err(e) = Self::proxy_connection(client, server).await {
                             warn!(
                                 client = %client_addr,
@@ -99,69 +132,59 @@ impl ConnectionProxy {
                             "proxy: connection closed"
                         );
                     }
-                    Err(e) => {
+                    Ok(Err(e)) => {
                         error!(
                             backend = %backend,
                             error = %e,
                             "proxy: backend connect failed"
                         );
-
-                        // Optionally: send an error message to the client
+                        let _ = Self::send_error_to_client(client).await;
+                    }
+                    Err(_) => {
+                        error!(
+                            backend = %backend,
+                            timeout_secs = BACKEND_CONNECT_TIMEOUT.as_secs(),
+                            "proxy: backend connect timed out"
+                        );
                         let _ = Self::send_error_to_client(client).await;
                     }
                 }
 
-                // _permit is dropped here → slot returned to pool
+                // _permit and _queue_permit are dropped here → slots returned
             });
         }
     }
 
-    /// Proxy data bidirectionally between client and server.
-    pub async fn proxy_connection(client: TcpStream, server: TcpStream) -> std::io::Result<()> {
-        let (mut client_read, mut client_write) = client.into_split();
-        let (mut server_read, mut server_write) = server.into_split();
-
-        // Spawn two tasks:
-        // 1. Copy from client to server
-        // 2. Copy from server to client
-        // Stop when either direction closes
-        tokio::select! {
-            result = tokio::io::copy(&mut client_read, &mut server_write) => {
-                result?;
-                // Client closed → shutdown server write half
-                server_write.shutdown().await?;
-            }
-            result = tokio::io::copy(&mut server_read, &mut client_write) => {
-                result?;
-                // Server closed → shutdown client write half
-                client_write.shutdown().await?;
-            }
+    /// Proxy data bidirectionally between client and server using `copy_bidirectional`
+    /// so TCP half-closes do not truncate in-flight responses.
+    pub async fn proxy_connection(
+        mut client: TcpStream,
+        mut server: TcpStream,
+    ) -> std::io::Result<()> {
+        match tokio::time::timeout(
+            CONNECTION_IDLE_TIMEOUT,
+            tokio::io::copy_bidirectional(&mut client, &mut server),
+        )
+        .await
+        {
+            Ok(Ok((_c2s, _s2c))) => Ok(()),
+            Ok(Err(e)) => Err(e),
+            Err(_) => Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "db proxy connection timed out",
+            )),
         }
-
-        Ok(())
     }
 
     /// Send a simple error message to the client when backend connection fails.
     async fn send_error_to_client(mut client: TcpStream) -> std::io::Result<()> {
-        // For PostgreSQL, we'd send a proper error packet here.
-        // For this generic proxy, just close the connection.
         client.shutdown().await
     }
 }
 
 /// Check if pgBouncer is available at the given URL.
-///
-/// This performs a simple TCP connection check.
-/// For more sophisticated checks, you could connect and send a PostgreSQL handshake.
-///
-/// # Arguments
-/// * `url` - The pgBouncer address (e.g., "127.0.0.1:5432")
-///
-/// # Returns
-/// * `true` if a TCP connection can be established
-/// * `false` otherwise
 pub async fn check_pgbouncer(url: &str) -> bool {
-    match tokio::time::timeout(std::time::Duration::from_secs(2), TcpStream::connect(url)).await {
+    match tokio::time::timeout(Duration::from_secs(2), TcpStream::connect(url)).await {
         Ok(Ok(_stream)) => {
             debug!(url = %url, "pgBouncer health check: OK");
             true
@@ -180,23 +203,22 @@ pub async fn check_pgbouncer(url: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[tokio::test]
-    async fn test_connection_proxy_basic() {
-        // Start a simple echo server as the backend
+    async fn test_connection_proxy_basic_and_half_close() {
+        // Start a backend that waits for client EOF before writing its response
         let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let backend_addr = backend.local_addr().unwrap();
 
         tokio::spawn(async move {
             let (mut socket, _) = backend.accept().await.unwrap();
-            let mut buf = vec![0u8; 1024];
-            let n = socket.read(&mut buf).await.unwrap();
-            socket.write_all(&buf[..n]).await.unwrap();
+            let mut req = Vec::new();
+            socket.read_to_end(&mut req).await.unwrap();
+            socket.write_all(&req).await.unwrap();
+            socket.shutdown().await.unwrap();
         });
 
-        // Start the proxy with max 2 connections
         let proxy = ConnectionProxy::new(2, backend_addr.to_string());
         let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let proxy_addr = proxy_listener.local_addr().unwrap();
@@ -214,21 +236,20 @@ mod tests {
             }
         });
 
-        // Give the server time to start
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
 
-        // Connect to the proxy and send data
+        // Client writes and half-closes; response must NOT be truncated!
         let mut client = TcpStream::connect(proxy_addr).await.unwrap();
-        client.write_all(b"hello").await.unwrap();
+        client.write_all(b"hello-half-close").await.unwrap();
+        client.shutdown().await.unwrap();
 
-        let mut buf = vec![0u8; 1024];
-        let n = client.read(&mut buf).await.unwrap();
-        assert_eq!(&buf[..n], b"hello");
+        let mut resp = Vec::new();
+        client.read_to_end(&mut resp).await.unwrap();
+        assert_eq!(resp, b"hello-half-close");
     }
 
     #[tokio::test]
     async fn test_check_pgbouncer() {
-        // Start a dummy server
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
 
@@ -236,10 +257,7 @@ mod tests {
             listener.accept().await.ok();
         });
 
-        // Check should succeed
         assert!(check_pgbouncer(&addr.to_string()).await);
-
-        // Check non-existent port should fail
         assert!(!check_pgbouncer("127.0.0.1:60000").await);
     }
 }

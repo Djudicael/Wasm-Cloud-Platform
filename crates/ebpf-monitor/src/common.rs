@@ -287,20 +287,46 @@ impl TidIdentity {
         t
     }
 
-    /// Set the namespace field (truncated to 63 bytes + null).
-    pub fn set_namespace(&mut self, s: &str) {
-        let bytes = s.as_bytes();
-        let len = bytes.len().min(63);
-        self.namespace[..len].copy_from_slice(&bytes[..len]);
-        self.namespace[len] = 0;
+    /// Create a validated TidIdentity, rejecting values that cannot fit in the
+    /// 63-byte kernel ABI buffer without truncation or contain NUL bytes.
+    pub fn try_new(namespace: &str, app_id: &str) -> Result<Self, String> {
+        if namespace.is_empty() || namespace.len() > 63 || namespace.as_bytes().contains(&0) {
+            return Err(format!(
+                "namespace length {} invalid for 63-byte eBPF ABI (or contains NUL)",
+                namespace.len()
+            ));
+        }
+        if app_id.is_empty() || app_id.len() > 63 || app_id.as_bytes().contains(&0) {
+            return Err(format!(
+                "app_id length {} invalid for 63-byte eBPF ABI (or contains NUL)",
+                app_id.len()
+            ));
+        }
+        Ok(Self::new(namespace, app_id))
     }
 
-    /// Set the app_id field (truncated to 63 bytes + null).
-    pub fn set_app_id(&mut self, s: &str) {
+    fn copy_utf8_prefix(dst: &mut [u8; 64], s: &str) {
+        dst.fill(0);
         let bytes = s.as_bytes();
-        let len = bytes.len().min(63);
-        self.app_id[..len].copy_from_slice(&bytes[..len]);
-        self.app_id[len] = 0;
+        let mut len = bytes.len().min(63);
+        while len > 0 && !s.is_char_boundary(len) {
+            len -= 1;
+        }
+        if let Some(nul) = bytes[..len].iter().position(|&b| b == 0) {
+            len = nul;
+        }
+        dst[..len].copy_from_slice(&bytes[..len]);
+        dst[len] = 0;
+    }
+
+    /// Set the namespace field (UTF-8 char-boundary truncated to <= 63 bytes + null).
+    pub fn set_namespace(&mut self, s: &str) {
+        Self::copy_utf8_prefix(&mut self.namespace, s);
+    }
+
+    /// Set the app_id field (UTF-8 char-boundary truncated to <= 63 bytes + null).
+    pub fn set_app_id(&mut self, s: &str) {
+        Self::copy_utf8_prefix(&mut self.app_id, s);
     }
 
     /// Read namespace as a string (up to first null byte).
@@ -325,6 +351,68 @@ pub enum TidFlags {
     /// Only audit, do not enforce (for canary/testing).
     AuditOnly = 2,
 }
+
+/// Kernel connection index key. Addresses use network byte order; IPv4 is
+/// stored in the first four bytes, with the remaining bytes zeroed.
+#[repr(C)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
+pub struct GatewayPeerKey {
+    pub address: [u8; 16],
+    pub source_port: u16,
+    pub family: u16,
+}
+
+impl GatewayPeerKey {
+    pub fn from_peer(peer: std::net::SocketAddr) -> Self {
+        let mut address = [0; 16];
+        let ip = match peer.ip() {
+            std::net::IpAddr::V6(ip) => ip
+                .to_ipv4_mapped()
+                .map(std::net::IpAddr::V4)
+                .unwrap_or(std::net::IpAddr::V6(ip)),
+            ip => ip,
+        };
+        let family = match ip {
+            std::net::IpAddr::V4(ip) => {
+                address[..4].copy_from_slice(&ip.octets());
+                2
+            }
+            std::net::IpAddr::V6(ip) => {
+                address = ip.octets();
+                10
+            }
+        };
+        Self {
+            address,
+            source_port: peer.port(),
+            family,
+        }
+    }
+}
+
+/// Opaque connection owner, unique even when a kernel socket address is reused.
+#[repr(C)]
+#[derive(Copy, Clone, PartialEq, Eq, Hash)]
+pub struct GatewayOwnerRef {
+    pub socket_id: u64,
+    pub connected_at_ns: u64,
+}
+
+/// TID registration generation captured synchronously by the SYN tracepoint.
+#[repr(C)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub struct GatewayOwnerIdentity {
+    pub registered_at_ns: u64,
+    pub tid: u32,
+    pub _padding: u32,
+}
+
+#[cfg(feature = "ebpf")]
+unsafe impl aya::Pod for GatewayPeerKey {}
+#[cfg(feature = "ebpf")]
+unsafe impl aya::Pod for GatewayOwnerRef {}
+#[cfg(feature = "ebpf")]
+unsafe impl aya::Pod for GatewayOwnerIdentity {}
 
 /// Namespace enforcement configuration (singleton in NS_ENFORCE_CONFIG map).
 #[repr(C)]
@@ -465,6 +553,26 @@ pub fn read_struct_at<T: Copy>(bytes: &[u8], offset: usize) -> Option<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gateway_connection_abi_and_address_normalization() {
+        assert_eq!(std::mem::size_of::<GatewayPeerKey>(), 20);
+        assert_eq!(std::mem::size_of::<GatewayOwnerRef>(), 16);
+        assert_eq!(std::mem::size_of::<GatewayOwnerIdentity>(), 16);
+        let v4 = GatewayPeerKey::from_peer("127.0.0.1:1234".parse().unwrap());
+        let mapped = GatewayPeerKey::from_peer("[::ffff:127.0.0.1]:1234".parse().unwrap());
+        assert_eq!(v4, mapped);
+        assert_eq!(v4.family, 2);
+        assert_eq!(&v4.address[..4], &[127, 0, 0, 1]);
+        let v6 = GatewayPeerKey::from_peer("[::1]:1234".parse().unwrap());
+        assert_eq!(v6.family, 10);
+        assert_eq!(v6.address[15], 1);
+        assert_ne!(v4, v6);
+        assert_ne!(
+            v4,
+            GatewayPeerKey::from_peer("127.0.0.2:1234".parse().unwrap())
+        );
+    }
 
     #[test]
     fn test_event_type_roundtrip() {
@@ -618,6 +726,12 @@ mod tests {
         let identity = TidIdentity::new(&long_ns, &long_app);
         assert!(identity.namespace_str().len() <= 63);
         assert!(identity.app_id_str().len() <= 63);
+        assert!(TidIdentity::try_new(&long_ns, "app:v1").is_err());
+        assert!(TidIdentity::try_new("ns", &long_app).is_err());
+        // Multi-byte UTF-8 boundary must never decode to "<invalid>".
+        let utf8_ns = format!("{}\u{00e9}", "a".repeat(62));
+        let utf8_id = TidIdentity::new(&utf8_ns, "app:v1");
+        assert_eq!(utf8_id.namespace_str(), "a".repeat(62));
     }
 
     #[test]

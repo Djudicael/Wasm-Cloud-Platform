@@ -67,7 +67,7 @@ impl Supervisor {
         }
 
         let health_checks: Vec<(String, InstanceId, SocketAddr)>;
-        let idle_by_app: Vec<(String, AppId, Vec<InstanceId>)>;
+        let idle_by_app: Vec<(String, AppId, u64, Vec<InstanceId>)>;
 
         {
             let pools = self.pools.read().await;
@@ -89,6 +89,7 @@ impl Supervisor {
                     (
                         app_id_str.clone(),
                         AppId(app_id_str.clone()),
+                        pool.config.idle_timeout_secs,
                         pool.idle_instance_ids(pool.config.idle_timeout_secs),
                     )
                 })
@@ -107,7 +108,7 @@ impl Supervisor {
             }
         }
 
-        for (app_id_str, app_id, idle_ids) in idle_by_app {
+        for (app_id_str, app_id, idle_timeout_secs, idle_ids) in idle_by_app {
             if let Some(dead_ids) = dead_by_app.remove(&app_id_str) {
                 for id in dead_ids {
                     self.kill_instance_internal(&app_id, &id).await;
@@ -115,11 +116,42 @@ impl Supervisor {
             }
 
             for id in idle_ids {
-                self.kill_instance_internal(&app_id, &id).await;
+                if self
+                    .store
+                    .load_meta(&format!("control-desired-instances:{}", app_id.0))
+                    .map_err(PlatformError::storage_source)?
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .is_some_and(|n| n > 0)
+                {
+                    break;
+                }
+                self.kill_idle_instance_internal(
+                    &app_id,
+                    &id,
+                    Duration::from_secs(idle_timeout_secs),
+                )
+                .await;
             }
         }
 
         self.reap_finished_shutdowns().await;
+        for app in self.store.list_deployed_apps()? {
+            if let Some(desired) = self
+                .store
+                .load_meta(&format!("control-desired-instances:{}", app.0))
+                .map_err(PlatformError::storage_source)?
+                .and_then(|s| s.parse::<u32>().ok())
+            {
+                if let Some(c) = self.store.load_config(&app)? {
+                    if let Err(e) = self
+                        .reconcile_desired_instances(&app, desired.min(c.max_instances))
+                        .await
+                    {
+                        tracing::warn!(app=%app.0,error=%e,"desired instance reconciliation failed");
+                    }
+                }
+            }
+        }
 
         Ok(())
     }
@@ -178,6 +210,7 @@ impl Supervisor {
             .store
             .load_artifact(app_id)?
             .ok_or_else(|| PlatformError::AppNotFound(format!("no artifact: {}", app_id.0)))?;
-        self.runtime.prepare(&artifact, config)
+        self.prepare_or_recompile_artifact(app_id, &artifact, config)
+            .await
     }
 }

@@ -50,7 +50,7 @@ impl HealthEventPublisher {
                     NodeHealthStatus::Unhealthy => "unhealthy".to_string(),
                 },
                 cause,
-                timestamp: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                timestamp: format!("{:.0}", jiff::Timestamp::now()),
                 active_instances,
                 accepting_requests,
             };
@@ -86,7 +86,7 @@ impl HealthEventPublisher {
             nats_connected,
             disk_free_mb,
             memory_used_mb,
-            timestamp: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            timestamp: format!("{:.0}", jiff::Timestamp::now()),
         };
 
         if let Err(e) = self.bus.publish(&event).await {

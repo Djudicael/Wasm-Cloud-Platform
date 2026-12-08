@@ -145,6 +145,11 @@ pub struct NatsSection {
     /// Optional PEM client private key for NATS mutual TLS.
     #[serde(default)]
     pub client_key: Option<String>,
+    /// Optional environment variable holding a 32-byte (or 64-hex-char) shared
+    /// HMAC-SHA256 key used to authenticate control-plane NATS MessageEnvelopes.
+    /// Required in production environments.
+    #[serde(default)]
+    pub auth_hmac_key_env: Option<String>,
 }
 
 fn default_nats_url() -> String {
@@ -159,6 +164,7 @@ impl Default for NatsSection {
             ca_cert: None,
             client_cert: None,
             client_key: None,
+            auth_hmac_key_env: None,
         }
     }
 }
@@ -378,6 +384,8 @@ impl From<crate::auth::AuthConfig> for AuthSection {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RuntimeSection {
+    #[serde(default)]
+    pub network_admission: crate::policy::NetworkAdmissionConfig,
     #[serde(default = "default_port_start")]
     pub port_start: u16,
     #[serde(default = "default_port_end")]
@@ -517,6 +525,7 @@ fn default_pooling_total_component_instances() -> u32 {
 impl Default for RuntimeSection {
     fn default() -> Self {
         RuntimeSection {
+            network_admission: Default::default(),
             port_start: default_port_start(),
             port_end: default_port_end(),
             instance_bind_address: default_instance_bind_address(),

@@ -15,6 +15,7 @@
 # Unique node identifier within the cluster.
 # Override per-node via WASM_NODE_NODE_ID or --node-id.
 node_id = "prod-node-0"
+environment = "production"
 
 [storage]
 # Path to the redb database file. Ensure the directory exists and
@@ -32,6 +33,9 @@ url = "tls://nats.prod:4222"
 # Credentials file for authenticated NATS connections.
 # Required by the platform's production admission policy.
 creds_file = "/etc/wasm-node/nats.creds"
+# Environment variable holding the shared cluster HMAC-SHA256 key (32+ bytes hex/raw)
+# used to authenticate control-plane NATS envelopes. Required in production.
+auth_hmac_key_env = "WASM_NODE_NATS_AUTH_HMAC_KEY"
 # Private CA and mutual-TLS identity are optional when the NATS certificate uses
 # the host trust store and credentials are sufficient. Configure them explicitly
 # for a private NATS PKI or an mTLS policy.
@@ -124,8 +128,13 @@ key_vault_transit_key_version = 1
 # key_aws_kms_context = "prod-node-0"
 # Optional Wasmtime code cache directory for faster repeated compilation/startup.
 cache_directory = "/var/cache/wasm-node/wasmtime"
-# Optional Ed25519 public key (32-byte hex) for signed upgrade metadata.
-# upgrade_signing_public_key = "PUT-32-BYTE-HEX-PUBLIC-KEY-HERE"
+# Ed25519 public key (32-byte lowercase hex) for fail-closed signed upgrade
+# metadata and release provenance verification. Required in production.
+upgrade_signing_public_key = "PUT-64-HEX-CHAR-ED25519-PUBLIC-KEY-HERE"
+# Optional operator allowlist of host filesystem roots permitted for WASI
+# preopens. Keep empty to disallow arbitrary host preopens unless explicitly
+# scoped to dedicated data directories (e.g. ["/var/lib/wasm-apps"]).
+# allowed_preopen_roots = ["/var/lib/wasm-apps"]
 # Optional pooling allocator for higher instantiation throughput. Keep disabled
 # unless you have benchmarked it for your workload and sized the pool limits.
 # pooling_allocator = true

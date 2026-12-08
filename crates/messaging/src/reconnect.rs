@@ -121,7 +121,7 @@ impl NatsHealth {
             status,
             message,
             latency_ms: None,
-            last_check: chrono::Utc::now().to_rfc3339(),
+            last_check: jiff::Timestamp::now().to_string(),
         }
     }
 }

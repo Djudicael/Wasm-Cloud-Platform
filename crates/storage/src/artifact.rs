@@ -1,12 +1,84 @@
 // crates/storage/src/artifact.rs
 use crate::{
-    tables::{ARTIFACTS, ARTIFACT_HASHES, RAW_WASM},
+    tables::{ARTIFACTS, ARTIFACT_HASHES, RAW_WASM, SCHEMA_META},
     Store,
 };
 use common::{deploy::ArtifactVerificationRecord, error::PlatformError, types::AppId};
 use redb::{ReadableDatabase, ReadableTable};
+use std::collections::HashSet;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const RAW_WASM_TS_PREFIX: &str = "_raw_wasm_ts:";
+
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn raw_wasm_ts_key(sha256: &str) -> String {
+    format!("{RAW_WASM_TS_PREFIX}{sha256}")
+}
+
+fn version_sort_key(version_id: &str) -> (u8, Vec<u64>, &str) {
+    let suffix = version_id.rsplit(':').next().unwrap_or(version_id);
+    let trimmed = suffix.trim_start_matches('v');
+    let parts: Option<Vec<u64>> = trimmed
+        .split('.')
+        .map(|part| part.parse::<u64>().ok())
+        .collect();
+    match parts {
+        Some(nums) if !nums.is_empty() => (1, nums, suffix),
+        // Keep non-numeric tags sorted lexicographically after numeric tags or
+        // deterministically without collapsing all of them to 0.
+        _ => (0, Vec::new(), suffix),
+    }
+}
 
 impl Store {
+    /// Publish all persisted deployment state and clear its undeploy fence in
+    /// one transaction. Concurrent undeploy GC cannot observe a partial redeploy.
+    pub fn persist_deployment(
+        &self,
+        id: &AppId,
+        bytes: &[u8],
+        config: &common::types::AppConfig,
+        sha256: &str,
+    ) -> Result<(), PlatformError> {
+        if id != &config.id {
+            return Err(PlatformError::ConfigValidation(
+                "deployment identity differs from config identity".into(),
+            ));
+        }
+        common::triggers::validate(&config.triggers).map_err(PlatformError::ConfigValidation)?;
+        let json = serde_json::to_string(config).map_err(PlatformError::storage_source)?;
+        let tx = self
+            .db
+            .begin_write()
+            .map_err(PlatformError::storage_source)?;
+        tx.open_table(ARTIFACTS)
+            .map_err(PlatformError::storage_source)?
+            .insert(id.0.as_str(), bytes)
+            .map_err(PlatformError::storage_source)?;
+        tx.open_table(crate::tables::CONFIGS)
+            .map_err(PlatformError::storage_source)?
+            .insert(id.0.as_str(), json.as_str())
+            .map_err(PlatformError::storage_source)?;
+        tx.open_table(ARTIFACT_HASHES)
+            .map_err(PlatformError::storage_source)?
+            .insert(id.0.as_str(), sha256)
+            .map_err(PlatformError::storage_source)?;
+        tx.open_table(SCHEMA_META)
+            .map_err(PlatformError::storage_source)?
+            .remove(format!("_undeploy:{}", id.0).as_str())
+            .map_err(PlatformError::storage_source)?;
+        crate::deployment_history::record(&tx, config, sha256)?;
+        tx.commit().map_err(PlatformError::storage_source)?;
+        tracing::info!(app=%id.0,bytes=bytes.len(),"deployment state committed atomically");
+        Ok(())
+    }
+
     /// Persist a compiled Wasm artifact.
     /// `bytes` is the serialized Wasmtime Engine Artifact.
     pub fn store_artifact(&self, id: &AppId, bytes: &[u8]) -> Result<(), PlatformError> {
@@ -52,10 +124,11 @@ impl Store {
         let table = tx
             .open_table(ARTIFACTS)
             .map_err(PlatformError::storage_source)?;
-        Ok(table
+        let exists = table
             .get(id.0.as_str())
             .map_err(PlatformError::storage_source)?
-            .is_some())
+            .is_some();
+        Ok(exists)
     }
 
     /// Delete an artifact (e.g. when an app is undeployed).
@@ -75,7 +148,8 @@ impl Store {
         tx.commit().map_err(PlatformError::storage_source)
     }
 
-    /// Enforce max N versions. Deletes oldest when exceeded.
+    /// Enforce max N versions atomically in a single write transaction.
+    /// Deletes oldest non-active versions when exceeded.
     pub fn prune_old_versions(
         &self,
         app_name: &str,
@@ -85,64 +159,50 @@ impl Store {
         let prefix = format!("{app_name}:");
         let tx = self
             .db
-            .begin_read()
+            .begin_write()
             .map_err(PlatformError::storage_source)?;
-        let table = tx
-            .open_table(crate::tables::ARTIFACTS)
-            .map_err(PlatformError::storage_source)?;
+        {
+            let mut table = tx
+                .open_table(ARTIFACTS)
+                .map_err(PlatformError::storage_source)?;
 
-        let mut versions: Vec<String> = table
-            .iter()
-            .map_err(PlatformError::storage_source)?
-            .filter_map(|e| match e {
-                Ok(v) => Some(v),
-                Err(err) => {
-                    tracing::warn!(error = %err, "error iterating artifacts table entry, skipping");
-                    None
-                }
-            })
-            .filter(|(k, _)| k.value().starts_with(&prefix))
-            .map(|(k, _)| k.value().to_string())
-            .collect();
+            let mut versions: Vec<String> = table
+                .iter()
+                .map_err(PlatformError::storage_source)?
+                .filter_map(|e| match e {
+                    Ok(v) => Some(v),
+                    Err(err) => {
+                        tracing::warn!(error = %err, "error iterating artifacts table entry, skipping");
+                        None
+                    }
+                })
+                .filter(|(k, _)| k.value().starts_with(&prefix))
+                .map(|(k, _)| k.value().to_string())
+                .collect();
 
-        versions.sort_by(|a, b| {
-            let ka = a
-                .rsplit(':')
-                .next()
-                .unwrap_or(a)
-                .trim_start_matches('v')
-                .parse::<u32>()
-                .unwrap_or(0);
-            let kb = b
-                .rsplit(':')
-                .next()
-                .unwrap_or(b)
-                .trim_start_matches('v')
-                .parse::<u32>()
-                .unwrap_or(0);
-            ka.cmp(&kb)
-        });
-        let to_delete: Vec<_> = versions
-            .into_iter()
-            .rev()
-            .skip(keep)
-            .filter(|v| !active_versions.contains(&v.as_str()))
-            .collect();
+            versions.sort_by(|a, b| version_sort_key(a).cmp(&version_sort_key(b)));
+            let to_delete: Vec<String> = versions
+                .into_iter()
+                .rev()
+                .skip(keep)
+                .filter(|v| !active_versions.contains(&v.as_str()))
+                .collect();
 
-        drop(table);
-        drop(tx);
-
-        for key in to_delete {
-            let id = AppId(key);
-            self.delete_artifact(&id)?;
+            for key in to_delete {
+                table
+                    .remove(key.as_str())
+                    .map_err(PlatformError::storage_source)?;
+            }
         }
-        Ok(())
+        tx.commit().map_err(PlatformError::storage_source)
     }
 
     // ── Raw Wasm Storage ─────────────────────────────────────────────────────
 
-    /// Save raw .wasm bytes (pre-compilation) keyed by SHA-256.
+    /// Save raw .wasm bytes (pre-compilation) keyed by SHA-256 and record its timestamp.
     pub fn save_raw_wasm(&self, sha256: &str, bytes: &[u8]) -> Result<(), PlatformError> {
+        let now_secs = now_unix_secs().to_string();
+        let ts_key = raw_wasm_ts_key(sha256);
         let tx = self
             .db
             .begin_write()
@@ -153,6 +213,13 @@ impl Store {
                 .map_err(PlatformError::storage_source)?;
             table
                 .insert(sha256, bytes)
+                .map_err(PlatformError::storage_source)?;
+        }
+        {
+            let mut meta = tx
+                .open_table(SCHEMA_META)
+                .map_err(PlatformError::storage_source)?;
+            meta.insert(ts_key.as_str(), now_secs.as_str())
                 .map_err(PlatformError::storage_source)?;
         }
         tx.commit().map_err(PlatformError::storage_source)
@@ -167,10 +234,11 @@ impl Store {
         let table = tx
             .open_table(RAW_WASM)
             .map_err(PlatformError::storage_source)?;
-        Ok(table
+        let res = table
             .get(sha256)
             .map_err(PlatformError::storage_source)?
-            .map(|v| v.value().to_vec()))
+            .map(|v| v.value().to_vec());
+        Ok(res)
     }
 
     /// Check if raw wasm exists without loading the bytes.
@@ -182,14 +250,16 @@ impl Store {
         let table = tx
             .open_table(RAW_WASM)
             .map_err(PlatformError::storage_source)?;
-        Ok(table
+        let exists = table
             .get(sha256)
             .map_err(PlatformError::storage_source)?
-            .is_some())
+            .is_some();
+        Ok(exists)
     }
 
-    /// Delete raw wasm bytes.
+    /// Delete raw wasm bytes and its timestamp metadata.
     pub fn delete_raw_wasm(&self, sha256: &str) -> Result<(), PlatformError> {
+        let ts_key = raw_wasm_ts_key(sha256);
         let tx = self
             .db
             .begin_write()
@@ -200,6 +270,13 @@ impl Store {
                 .map_err(PlatformError::storage_source)?;
             table
                 .remove(sha256)
+                .map_err(PlatformError::storage_source)?;
+        }
+        {
+            let mut meta = tx
+                .open_table(SCHEMA_META)
+                .map_err(PlatformError::storage_source)?;
+            meta.remove(ts_key.as_str())
                 .map_err(PlatformError::storage_source)?;
         }
         tx.commit().map_err(PlatformError::storage_source)
@@ -240,46 +317,106 @@ impl Store {
         let table = tx
             .open_table(crate::tables::ARTIFACT_VERIFICATIONS)
             .map_err(PlatformError::storage_source)?;
-        match table.get(sha256).map_err(PlatformError::storage_source)? {
-            Some(value) => serde_json::from_str(value.value()).map(Some).map_err(|e| {
+        let raw = table
+            .get(sha256)
+            .map_err(PlatformError::storage_source)?
+            .map(|value| value.value().to_string());
+        match raw {
+            Some(value) => serde_json::from_str(&value).map(Some).map_err(|e| {
                 PlatformError::storage_with_msg("failed to deserialize artifact verification", e)
             }),
             None => Ok(None),
         }
     }
 
-    /// Prune all raw wasm bytes (garbage collection).
+    /// Prune unreferenced raw wasm bytes older than `hours` in a single atomic write transaction.
+    ///
+    /// Raw wasm hashes still referenced by any entry in `ARTIFACT_HASHES` (active deployed apps)
+    /// are always preserved so engine upgrades and peer bootstraps can recompile or serve them.
     /// Returns the number of entries deleted.
-    pub fn prune_raw_wasm_older_than(&self, _hours: u64) -> Result<u64, PlatformError> {
-        // For now: delete all raw wasm
-        // Future: add timestamp tracking in a metadata table
+    pub fn prune_raw_wasm_older_than(&self, hours: u64) -> Result<u64, PlatformError> {
+        let cutoff_secs = now_unix_secs().saturating_sub(hours.saturating_mul(3600));
         let tx = self
             .db
-            .begin_read()
+            .begin_write()
             .map_err(PlatformError::storage_source)?;
-        let raw_table = tx
-            .open_table(RAW_WASM)
-            .map_err(PlatformError::storage_source)?;
-        let sha256s: Vec<String> = raw_table
-            .iter()
-            .map_err(PlatformError::storage_source)?
-            .filter_map(|e| match e {
-                Ok(v) => Some(v),
-                Err(err) => {
-                    tracing::warn!(error = %err, "error iterating raw_wasm table entry, skipping");
-                    None
-                }
-            })
-            .map(|(k, _)| k.value().to_string())
-            .collect();
-        drop(raw_table);
-        drop(tx);
 
-        let mut deleted = 0u64;
-        for sha256 in sha256s {
-            self.delete_raw_wasm(&sha256)?;
-            deleted += 1;
+        let referenced_hashes: HashSet<String> = {
+            let hash_table = tx
+                .open_table(ARTIFACT_HASHES)
+                .map_err(PlatformError::storage_source)?;
+            let hashes = hash_table
+                .iter()
+                .map_err(PlatformError::storage_source)?
+                .filter_map(|e| match e {
+                    Ok((_, v)) => Some(v.value().to_string()),
+                    Err(err) => {
+                        tracing::warn!(error = %err, "error iterating artifact_hashes table entry, skipping");
+                        None
+                    }
+                })
+                .collect();
+            hashes
+        };
+
+        let to_delete: Vec<String> = {
+            let raw_table = tx
+                .open_table(RAW_WASM)
+                .map_err(PlatformError::storage_source)?;
+            let meta_table = tx
+                .open_table(SCHEMA_META)
+                .map_err(PlatformError::storage_source)?;
+
+            let mut candidates = Vec::new();
+            for entry in raw_table.iter().map_err(PlatformError::storage_source)? {
+                let (k, _) = match entry {
+                    Ok(v) => v,
+                    Err(err) => {
+                        tracing::warn!(error = %err, "error iterating raw_wasm table entry, skipping");
+                        continue;
+                    }
+                };
+                let sha256 = k.value().to_string();
+                if referenced_hashes.contains(&sha256) {
+                    continue;
+                }
+                if hours == 0 {
+                    candidates.push(sha256);
+                    continue;
+                }
+                let ts_key = raw_wasm_ts_key(&sha256);
+                let saved_at = meta_table
+                    .get(ts_key.as_str())
+                    .map_err(PlatformError::storage_source)?
+                    .and_then(|v| v.value().parse::<u64>().ok());
+                // Legacy entries without a recorded timestamp are eligible for pruning once unreferenced.
+                if saved_at.is_none_or(|ts| ts <= cutoff_secs) {
+                    candidates.push(sha256);
+                }
+            }
+            candidates
+        };
+
+        let deleted = to_delete.len() as u64;
+        if !to_delete.is_empty() {
+            let mut raw_table = tx
+                .open_table(RAW_WASM)
+                .map_err(PlatformError::storage_source)?;
+            let mut meta_table = tx
+                .open_table(SCHEMA_META)
+                .map_err(PlatformError::storage_source)?;
+            for sha256 in &to_delete {
+                raw_table
+                    .remove(sha256.as_str())
+                    .map_err(PlatformError::storage_source)?;
+                let ts_key = raw_wasm_ts_key(sha256);
+                meta_table
+                    .remove(ts_key.as_str())
+                    .map_err(PlatformError::storage_source)?;
+            }
         }
+
+        tx.commit().map_err(PlatformError::storage_source)?;
         Ok(deleted)
     }
 
@@ -311,10 +448,11 @@ impl Store {
         let table = tx
             .open_table(ARTIFACT_HASHES)
             .map_err(PlatformError::storage_source)?;
-        Ok(table
+        let res = table
             .get(app_id.0.as_str())
             .map_err(PlatformError::storage_source)?
-            .map(|v| v.value().to_string()))
+            .map(|v| v.value().to_string());
+        Ok(res)
     }
 
     /// Delete artifact hash metadata.
@@ -386,22 +524,40 @@ mod tests {
     }
 
     #[test]
-    fn test_prune_raw_wasm() {
+    fn test_prune_raw_wasm_honors_age_and_preserves_referenced() {
         let temp_file = NamedTempFile::new().unwrap();
         let store = Store::open(temp_file.path()).unwrap();
 
         // Add multiple entries
-        store.save_raw_wasm("sha1", b"data1").unwrap();
-        store.save_raw_wasm("sha2", b"data2").unwrap();
-        store.save_raw_wasm("sha3", b"data3").unwrap();
+        store.save_raw_wasm("sha_fresh", b"data1").unwrap();
+        store.save_raw_wasm("sha_old", b"data2").unwrap();
+        store.save_raw_wasm("sha_referenced_old", b"data3").unwrap();
 
-        // Prune all
+        // Reference sha_referenced_old from an active app
+        store
+            .save_artifact_hash(&AppId("default/app:v1".to_string()), "sha_referenced_old")
+            .unwrap();
+
+        // Backdate sha_old and sha_referenced_old by 48 hours
+        let old_ts = now_unix_secs().saturating_sub(48 * 3600).to_string();
+        store
+            .save_meta(&raw_wasm_ts_key("sha_old"), &old_ts)
+            .unwrap();
+        store
+            .save_meta(&raw_wasm_ts_key("sha_referenced_old"), &old_ts)
+            .unwrap();
+
+        // Pruning entries older than 24h should delete ONLY sha_old
         let deleted = store.prune_raw_wasm_older_than(24).unwrap();
-        assert_eq!(deleted, 3);
+        assert_eq!(deleted, 1);
+        assert!(store.raw_wasm_exists("sha_fresh").unwrap());
+        assert!(!store.raw_wasm_exists("sha_old").unwrap());
+        assert!(store.raw_wasm_exists("sha_referenced_old").unwrap());
 
-        // Verify all gone
-        assert!(!store.raw_wasm_exists("sha1").unwrap());
-        assert!(!store.raw_wasm_exists("sha2").unwrap());
-        assert!(!store.raw_wasm_exists("sha3").unwrap());
+        // Pruning with hours == 0 still preserves referenced artifacts
+        let deleted_zero = store.prune_raw_wasm_older_than(0).unwrap();
+        assert_eq!(deleted_zero, 1);
+        assert!(!store.raw_wasm_exists("sha_fresh").unwrap());
+        assert!(store.raw_wasm_exists("sha_referenced_old").unwrap());
     }
 }

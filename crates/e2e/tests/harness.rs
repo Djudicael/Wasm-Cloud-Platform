@@ -285,6 +285,13 @@ impl NodeProcess {
         })
     }
 
+    fn next_instance_port_range() -> (u16, u16) {
+        static NEXT_PORT_START: std::sync::atomic::AtomicU16 =
+            std::sync::atomic::AtomicU16::new(22000);
+        let start = NEXT_PORT_START.fetch_add(101, std::sync::atomic::Ordering::Relaxed);
+        (start, start + 100)
+    }
+
     fn spawn_process(spawn: NodeSpawn<'_>) -> Result<Child, Box<dyn std::error::Error>> {
         let advertised_host = advertised_node_host();
 
@@ -294,6 +301,12 @@ impl NodeProcess {
             "Starting node {} (proxy:{}, artifact:{}, admin:{})",
             spawn.node_id, spawn.proxy_port, spawn.artifact_port, spawn.admin_port
         );
+
+        let has_explicit_port_range = spawn
+            .launch
+            .extra_args
+            .iter()
+            .any(|arg| *arg == "--port-start" || *arg == "--port-end");
 
         let mut command = Command::new(&node_binary);
         command
@@ -314,7 +327,18 @@ impl NodeProcess {
             .arg("--admin-advertised-host")
             .arg(&advertised_host)
             .arg("--db-path")
-            .arg(spawn.db_path)
+            .arg(spawn.db_path);
+
+        if !has_explicit_port_range {
+            let (port_start, port_end) = Self::next_instance_port_range();
+            command
+                .arg("--port-start")
+                .arg(port_start.to_string())
+                .arg("--port-end")
+                .arg(port_end.to_string());
+        }
+
+        command
             .args(spawn.launch.extra_args)
             .env("RUST_LOG", "debug")
             .stdout(Stdio::inherit())
@@ -343,12 +367,13 @@ impl NodeProcess {
         db_path: PathBuf,
         _temp_dir: TempDir,
     ) -> Result<Self, Box<dyn std::error::Error>> {
+        let admin_port = reserve_test_port()?;
         Self::start_with_db_and_admin(
             node_id,
             nats_url,
             proxy_port,
             artifact_port,
-            9190,
+            admin_port,
             db_path,
             _temp_dir,
         )
@@ -591,8 +616,23 @@ impl Drop for DeployIngressProcess {
     }
 }
 
+fn env_binary_override(var: &str) -> Option<PathBuf> {
+    std::env::var_os(var)
+        .map(PathBuf::from)
+        .filter(|path| path.exists())
+}
+
+fn skip_auto_build() -> bool {
+    std::env::var("WCP_E2E_SKIP_AUTO_BUILD")
+        .map(|value| value == "1" || value.eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+}
+
 /// Helper to find the wasm-node binary
 fn find_node_binary() -> Result<PathBuf, Box<dyn std::error::Error>> {
+    if let Some(path) = env_binary_override("WASM_NODE_BINARY") {
+        return Ok(path);
+    }
     let manifest_dir = env!("CARGO_MANIFEST_DIR");
     let workspace_root = Path::new(manifest_dir).parent().unwrap().parent().unwrap();
     let debug_binary = cargo_target_dir(workspace_root).join("debug/wasm-node");
@@ -602,6 +642,9 @@ fn find_node_binary() -> Result<PathBuf, Box<dyn std::error::Error>> {
 
 /// Helper to find the wasm-ctl binary
 pub fn find_ctl_binary() -> Result<PathBuf, Box<dyn std::error::Error>> {
+    if let Some(path) = env_binary_override("WASM_CTL_BINARY") {
+        return Ok(path);
+    }
     let manifest_dir = env!("CARGO_MANIFEST_DIR");
     let workspace_root = Path::new(manifest_dir).parent().unwrap().parent().unwrap();
     let debug_binary = cargo_target_dir(workspace_root).join("debug/wasm-ctl");
@@ -610,6 +653,9 @@ pub fn find_ctl_binary() -> Result<PathBuf, Box<dyn std::error::Error>> {
 }
 
 fn find_deploy_ingress_binary() -> Result<PathBuf, Box<dyn std::error::Error>> {
+    if let Some(path) = env_binary_override("WASM_DEPLOY_INGRESS_BINARY") {
+        return Ok(path);
+    }
     let manifest_dir = env!("CARGO_MANIFEST_DIR");
     let workspace_root = Path::new(manifest_dir).parent().unwrap().parent().unwrap();
     let debug_binary = cargo_target_dir(workspace_root).join("debug/wasm-deploy-ingress");
@@ -691,17 +737,15 @@ fn ensure_wasm_package_built_once(
         _ => return Err(format!("unsupported wasm package: {package_name}").into()),
     };
 
+    let target = match package_name {
+        "postgres-app" => "wasm32-wasip3",
+        _ => "wasm32-wasip2",
+    };
+
     let result = cell.get_or_init(|| {
-        eprintln!("Building {}.wasm...", package_name);
+        eprintln!("Building {}.wasm for {}...", package_name, target);
         match std::process::Command::new("cargo")
-            .args([
-                "build",
-                "--release",
-                "--target",
-                "wasm32-wasip2",
-                "-p",
-                package_name,
-            ])
+            .args(["build", "--release", "--target", target, "-p", package_name])
             .current_dir(workspace_root)
             .status()
         {
@@ -767,7 +811,9 @@ pub fn find_hello_axum_wasm() -> Result<PathBuf, Box<dyn std::error::Error>> {
     let manifest_dir = env!("CARGO_MANIFEST_DIR");
     let workspace_root = Path::new(manifest_dir).parent().unwrap().parent().unwrap();
     let wasm_path = cargo_target_dir(workspace_root).join("wasm32-wasip2/release/hello-axum.wasm");
-    ensure_wasm_package_built_once("hello-axum", workspace_root)?;
+    if !(skip_auto_build() && wasm_path.exists()) {
+        ensure_wasm_package_built_once("hello-axum", workspace_root)?;
+    }
 
     if wasm_path.exists() {
         Ok(wasm_path)
@@ -783,7 +829,9 @@ pub fn find_echo_service_wasm() -> Result<PathBuf, Box<dyn std::error::Error>> {
     let workspace_root = Path::new(manifest_dir).parent().unwrap().parent().unwrap();
     let wasm_path =
         cargo_target_dir(workspace_root).join("wasm32-wasip2/release/echo-service.wasm");
-    ensure_wasm_package_built_once("echo-service", workspace_root)?;
+    if !(skip_auto_build() && wasm_path.exists()) {
+        ensure_wasm_package_built_once("echo-service", workspace_root)?;
+    }
 
     if wasm_path.exists() {
         Ok(wasm_path)
@@ -798,8 +846,10 @@ pub fn find_postgres_app_wasm() -> Result<PathBuf, Box<dyn std::error::Error>> {
     let manifest_dir = env!("CARGO_MANIFEST_DIR");
     let workspace_root = Path::new(manifest_dir).parent().unwrap().parent().unwrap();
     let wasm_path =
-        cargo_target_dir(workspace_root).join("wasm32-wasip2/release/postgres-app.wasm");
-    ensure_wasm_package_built_once("postgres-app", workspace_root)?;
+        cargo_target_dir(workspace_root).join("wasm32-wasip3/release/postgres-app.wasm");
+    if !(skip_auto_build() && wasm_path.exists()) {
+        ensure_wasm_package_built_once("postgres-app", workspace_root)?;
+    }
 
     if wasm_path.exists() {
         Ok(wasm_path)
@@ -815,7 +865,9 @@ pub fn find_http_hello_component_wasm() -> Result<PathBuf, Box<dyn std::error::E
     let workspace_root = Path::new(manifest_dir).parent().unwrap().parent().unwrap();
     let wasm_path =
         cargo_target_dir(workspace_root).join("wasm32-wasip2/release/http_hello_component.wasm");
-    ensure_wasm_package_built_once("http-hello-component", workspace_root)?;
+    if !(skip_auto_build() && wasm_path.exists()) {
+        ensure_wasm_package_built_once("http-hello-component", workspace_root)?;
+    }
 
     if wasm_path.exists() {
         Ok(wasm_path)
@@ -829,7 +881,9 @@ pub fn find_wasi_grpc_echo_wasm() -> Result<PathBuf, Box<dyn std::error::Error>>
     let workspace_root = Path::new(manifest_dir).parent().unwrap().parent().unwrap();
     let wasm_path =
         cargo_target_dir(workspace_root).join("wasm32-wasip2/release/wasi_grpc_echo.wasm");
-    ensure_wasm_package_built_once("wasi-grpc-echo", workspace_root)?;
+    if !(skip_auto_build() && wasm_path.exists()) {
+        ensure_wasm_package_built_once("wasi-grpc-echo", workspace_root)?;
+    }
 
     if wasm_path.exists() {
         Ok(wasm_path)
@@ -947,6 +1001,7 @@ pub fn build_app_config(
     common::types::AppConfig {
         id: common::types::AppId(app_id.to_string()),
         fuel_quota: common::types::FuelQuota(fuel_quota),
+        request_timeout_ms: None,
         memory_limit: common::types::MemoryPages(memory_pages),
         max_instances,
         idle_timeout_secs: 300,
@@ -962,6 +1017,7 @@ pub fn build_app_config(
         namespace: "default".to_string(),
         placement: common::types::PlacementPolicy::EveryNode,
         local_dependencies: Vec::new(),
+        triggers: Vec::new(),
     }
 }
 

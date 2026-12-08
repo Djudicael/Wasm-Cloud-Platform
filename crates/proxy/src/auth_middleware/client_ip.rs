@@ -3,30 +3,48 @@ use std::net::{IpAddr, SocketAddr};
 use axum::http::HeaderMap;
 use common::auth::TrustedProxyNet;
 
-fn extract_forwarded_client_ip(headers: &HeaderMap) -> Option<IpAddr> {
-    if let Some(xff) = headers.get("X-Forwarded-For") {
+fn peer_is_trusted(peer_ip: IpAddr, trusted_proxies: &[TrustedProxyNet]) -> bool {
+    trusted_proxies.iter().any(|net| net.contains(&peer_ip))
+}
+
+/// Extract the client IP from forwarded headers when the immediate peer is trusted.
+///
+/// For `X-Forwarded-For`, evaluates entries from **right to left** and selects
+/// the rightmost IP that is not itself a trusted proxy. Evaluating leftmost
+/// allows any client to spoof its IP (bypassing admin rate limiting) by
+/// prepending an arbitrary `X-Forwarded-For` header.
+fn extract_forwarded_client_ip(
+    headers: &HeaderMap,
+    trusted_proxies: &[TrustedProxyNet],
+) -> Option<IpAddr> {
+    let mut xff_ips: Vec<IpAddr> = Vec::new();
+    for xff in headers.get_all("X-Forwarded-For") {
         if let Ok(val) = xff.to_str() {
-            if let Some(first) = val.split(',').next() {
-                if let Ok(ip) = first.trim().parse() {
-                    return Some(ip);
+            for part in val.split(',') {
+                if let Ok(ip) = part.trim().parse::<IpAddr>() {
+                    xff_ips.push(ip);
                 }
             }
         }
     }
+    if !xff_ips.is_empty() {
+        for ip in xff_ips.iter().rev() {
+            if !peer_is_trusted(*ip, trusted_proxies) {
+                return Some(*ip);
+            }
+        }
+        return xff_ips.first().copied();
+    }
 
     if let Some(xri) = headers.get("X-Real-IP") {
         if let Ok(val) = xri.to_str() {
-            if let Ok(ip) = val.parse() {
+            if let Ok(ip) = val.trim().parse() {
                 return Some(ip);
             }
         }
     }
 
     None
-}
-
-fn peer_is_trusted(peer_ip: IpAddr, trusted_proxies: &[TrustedProxyNet]) -> bool {
-    trusted_proxies.iter().any(|net| net.contains(&peer_ip))
 }
 
 /// Extract the client IP for admin API auth/rate limiting.
@@ -43,7 +61,7 @@ pub fn extract_client_ip(
 
     match peer_ip {
         Some(ip) if peer_is_trusted(ip, trusted_proxies) => {
-            extract_forwarded_client_ip(headers).or(Some(ip))
+            extract_forwarded_client_ip(headers, trusted_proxies).or(Some(ip))
         }
         Some(ip) => {
             if headers.contains_key("X-Forwarded-For") || headers.contains_key("X-Real-IP") {

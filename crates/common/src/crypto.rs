@@ -3,39 +3,15 @@
 //! These functions are designed for security-sensitive operations where
 //! timing side-channels must be avoided.
 
+use subtle::ConstantTimeEq;
+
 /// Constant-time comparison of two byte slices.
 ///
 /// Returns `true` if they are equal, `false` otherwise.
-/// Takes the same amount of time regardless of where the first difference occurs,
-/// preventing timing attacks that could reveal token values character-by-character.
-///
-/// # How it works
-///
-/// We iterate `max(a.len(), b.len())` times, XORing corresponding bytes.
-/// For the shorter array's "missing" bytes, we substitute `0xFF` so that
-/// length differences always produce a non-zero result. The length difference
-/// itself is also ORed into the accumulator. The final check is a single
-/// branch on the accumulated result.
-///
-/// # Use cases
-///
-/// - Bearer token comparison in admin API authentication
-/// - API key validation
-/// - Any secret comparison where timing leakage is a concern
+/// Uses `subtle::ConstantTimeEq` so the compiler cannot short-circuit the
+/// byte-by-byte comparison on secret material (tokens, API keys, MACs).
 pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    let mut result: u8 = 0;
-    let max_len = std::cmp::max(a.len(), b.len());
-
-    for i in 0..max_len {
-        let x = a.get(i).copied().unwrap_or(0xFF);
-        let y = b.get(i).copied().unwrap_or(0xFF);
-        result |= x ^ y;
-    }
-
-    // Length difference must also factor into the result
-    result |= (a.len() != b.len()) as u8;
-
-    result == 0
+    bool::from(a.ct_eq(b))
 }
 
 #[cfg(test)]

@@ -1,19 +1,59 @@
 use std::collections::HashMap;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv6Addr};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+/// Maximum number of tracked client rate-limit buckets before stale/oldest eviction.
+const MAX_BUCKETS: usize = 10_000;
+/// Stale bucket age threshold used during opportunistic eviction when full.
+const EVICT_STALE_AGE: Duration = Duration::from_secs(60);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum RateLimitKey {
+    /// IPv4 address (exact /32).
+    V4(std::net::Ipv4Addr),
+    /// IPv6 /64 prefix (high 64 bits) to prevent trivial /64 address-rotation bypasses.
+    V6Prefix(u64),
+    /// Shared sentinel bucket for requests whose peer IP could not be determined.
+    UnknownPeer,
+}
+
+impl RateLimitKey {
+    fn from_ip(ip: Option<IpAddr>) -> Self {
+        match ip {
+            Some(IpAddr::V4(v4)) => Self::V4(v4),
+            Some(IpAddr::V6(v6)) => {
+                if let Some(v4) = v6.to_ipv4_mapped() {
+                    Self::V4(v4)
+                } else {
+                    Self::V6Prefix(ipv6_prefix_64(v6))
+                }
+            }
+            None => Self::UnknownPeer,
+        }
+    }
+}
+
+fn ipv6_prefix_64(addr: Ipv6Addr) -> u64 {
+    let segs = addr.segments();
+    ((segs[0] as u64) << 48)
+        | ((segs[1] as u64) << 32)
+        | ((segs[2] as u64) << 16)
+        | (segs[3] as u64)
+}
+
 /// Per-IP rate limiter for the admin API.
 ///
-/// Uses a simple token bucket algorithm. Each IP gets its own bucket
-/// with a configurable refill rate and burst capacity.
+/// Uses a simple token bucket algorithm. Each IPv4 address (or IPv6 `/64`
+/// prefix, or the shared unknown-peer sentinel) gets its own bucket with a
+/// configurable refill rate and burst capacity.
 ///
 /// Default: 10 requests/second per IP, burst of 20.
 /// This makes brute-force token guessing infeasible (16^64 possible values
 /// at 10 guesses/second ~= 10^57 years).
 pub struct AdminRateLimiter {
-    /// Per-IP token buckets.
-    buckets: Mutex<HashMap<IpAddr, TokenBucket>>,
+    /// Per-client token buckets (bounded to `MAX_BUCKETS`).
+    buckets: Mutex<HashMap<RateLimitKey, TokenBucket>>,
 
     /// Tokens added per second.
     refill_rate: f64,
@@ -49,28 +89,35 @@ impl AdminRateLimiter {
     /// Check if a request from the given IP is allowed.
     ///
     /// Returns `true` if allowed, `false` if rate-limited.
-    /// Requests with no IP information are allowed (conservative: don't block
-    /// unknown sources), but a debug log is emitted.
+    /// Requests with no IP information are rate-limited under a shared
+    /// unknown-peer bucket rather than bypassing the limiter.
     pub fn allow(&self, ip: Option<IpAddr>) -> bool {
-        let ip = match ip {
-            Some(ip) => ip,
-            None => {
-                tracing::debug!("admin API request with no client IP - skipping rate limit");
-                return true;
-            }
-        };
-
         if self.max_tokens >= 1_000_000.0 {
             return true;
         }
 
+        let key = RateLimitKey::from_ip(ip);
+        let now = Instant::now();
         let mut buckets = self.buckets.lock().unwrap();
-        let bucket = buckets.entry(ip).or_insert_with(|| TokenBucket {
+
+        if !buckets.contains_key(&key) && buckets.len() >= MAX_BUCKETS {
+            buckets.retain(|_, b| now.duration_since(b.last_refill) < EVICT_STALE_AGE);
+            if buckets.len() >= MAX_BUCKETS {
+                if let Some(oldest_key) = buckets
+                    .iter()
+                    .min_by_key(|(_, b)| b.last_refill)
+                    .map(|(k, _)| *k)
+                {
+                    buckets.remove(&oldest_key);
+                }
+            }
+        }
+
+        let bucket = buckets.entry(key).or_insert_with(|| TokenBucket {
             tokens: self.max_tokens,
-            last_refill: Instant::now(),
+            last_refill: now,
         });
 
-        let now = Instant::now();
         let elapsed = now.duration_since(bucket.last_refill).as_secs_f64();
         bucket.last_refill = now;
         bucket.tokens = (bucket.tokens + elapsed * self.refill_rate).min(self.max_tokens);

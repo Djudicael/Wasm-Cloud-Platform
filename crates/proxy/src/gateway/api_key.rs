@@ -1,6 +1,8 @@
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 
+use super::path::{normalize_request_path, path_matches_prefix};
+
 /// API key validator for endpoint-level authentication.
 /// Stores SHA-256 hashed keys and validates incoming X-Api-Key headers.
 #[derive(Debug, Clone, Default)]
@@ -18,14 +20,22 @@ impl ApiKeyValidator {
     }
 
     /// Validate an API key against the stored hashes.
-    /// Returns true if the key is valid and has scope for the given path.
+    /// Returns true if the key is valid and has scope for the normalized path.
     pub fn validate(&self, header_value: &str, path: &str) -> bool {
+        let Ok(normalized_path) = normalize_request_path(path) else {
+            return false;
+        };
+
         let mut hasher = Sha256::new();
         hasher.update(header_value);
         let hash = format!("sha256${}", hex::encode(hasher.finalize()));
 
         if let Some(record) = self.keys.get(&hash) {
-            return record.scopes.is_empty() || record.scopes.iter().any(|s| path.starts_with(s));
+            return record.scopes.is_empty()
+                || record
+                    .scopes
+                    .iter()
+                    .any(|s| path_matches_prefix(&normalized_path, s));
         }
         false
     }
@@ -55,6 +65,10 @@ mod tests {
         let validator = ApiKeyValidator::new(vec![record]);
 
         assert!(validator.validate("secret-key-123", "/api/public/users"));
+        assert!(validator.validate("secret-key-123", "/api/public"));
+        assert!(!validator.validate("secret-key-123", "/api/publicity"));
+        assert!(!validator.validate("secret-key-123", "/api/public/../admin"));
+        assert!(!validator.validate("secret-key-123", "/api/public/%2fadmin"));
         assert!(!validator.validate("secret-key-123", "/api/admin"));
         assert!(!validator.validate("wrong-key", "/api/public"));
     }

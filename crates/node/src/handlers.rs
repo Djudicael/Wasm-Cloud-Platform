@@ -83,6 +83,7 @@ fn extract_proxy_host(address: &str) -> Option<String> {
 }
 
 pub struct EventDispatcher {
+    pub(crate) lifecycle_gate: Mutex<()>,
     pub supervisor: Arc<Supervisor>,
     pub upstream: Arc<UpstreamRegistry>,
     pub host_router: Arc<HostRouter>,
@@ -92,6 +93,8 @@ pub struct EventDispatcher {
     pub artifact_server_url: String,
     pub artifact_transfer_authority: ArtifactTransferAuthority,
     pub upgrade_signing_public_key: Option<String>,
+    pub allowed_preopen_roots: Vec<String>,
+    pub production_environment: bool,
     pub secret_provider: Arc<dyn SecretProvider>,
     pub secret_transport_keypair: Arc<BootstrapKeyPair>,
     pub(crate) bootstrap_session: Option<Arc<Mutex<BootstrapSessionState>>>,
@@ -109,6 +112,53 @@ pub struct EventDispatcher {
 }
 
 impl EventDispatcher {
+    pub async fn handle_durable(
+        &self,
+        event: Event,
+        delivery: messaging::DurableDelivery,
+    ) -> Result<(), PlatformError> {
+        let (app, remove) = match &event {
+            Event::DeployApp { app_id, .. } => (app_id.clone(), false),
+            Event::RemoveApp { app_id } => (app_id.clone(), true),
+            _ => {
+                let mutates = matches!(
+                    &event,
+                    Event::RouteAdd { .. }
+                        | Event::RouteRemove { .. }
+                        | Event::ConfigUpdate { .. }
+                        | Event::GatewayConfigUpdate { .. }
+                        | Event::GatewayConfigRemove { .. }
+                        | Event::SecretUpdate { .. }
+                        | Event::SecretDelete { .. }
+                );
+                let _guard = if mutates {
+                    Some(self.lifecycle_gate.lock().await)
+                } else {
+                    None
+                };
+                return self.handle(event).await;
+            }
+        };
+        let _guard = self.lifecycle_gate.lock().await;
+        if !self.store.begin_lifecycle_event(
+            &delivery.stream,
+            &delivery.stream_created,
+            delivery.sequence,
+            &app,
+            remove,
+        )? {
+            tracing::info!(app = %app.0, sequence = delivery.sequence, "ignoring superseded or completed lifecycle delivery");
+            return Ok(());
+        }
+        self.handle(event).await?;
+        self.store.complete_lifecycle_event(
+            &delivery.stream,
+            &delivery.stream_created,
+            delivery.sequence,
+            &app,
+        )
+    }
+
     pub async fn handle(&self, event: Event) -> Result<(), PlatformError> {
         let event_name = format!("{:?}", std::mem::discriminant(&event));
         tracing::info!(event = %event_name, "received event in handler");
@@ -244,6 +294,7 @@ impl EventDispatcher {
                 new_protocol_version,
             } => {
                 self.handle_node_upgrade_complete(node_id, new_binary_version, new_protocol_version)
+                    .await
             }
             Event::NodeDraining {
                 node_id,
@@ -348,6 +399,20 @@ impl EventDispatcher {
 
         self.supervisor.check_resource_limits(&config)?;
         self.validate_local_placement(&config)?;
+        if let Some(paths) = config
+            .policy
+            .as_ref()
+            .and_then(|p| p.filesystem.as_ref())
+            .and_then(|fs| fs.allowed_paths.as_ref())
+        {
+            for path in paths {
+                common::policy::validate_preopen_path_under_roots(
+                    path,
+                    &self.allowed_preopen_roots,
+                )
+                .map_err(PlatformError::config_validation)?;
+            }
+        }
 
         let sha256 = expected_hash
             .clone()
@@ -387,6 +452,17 @@ impl EventDispatcher {
                 );
                 return Ok(());
             };
+            if size_bytes > deploy_intent::MAX_REMOTE_ARTIFACT_BYTES {
+                return Err(PlatformError::security(format!(
+                    "deploy event artifact size {} exceeds limit {}",
+                    size_bytes,
+                    deploy_intent::MAX_REMOTE_ARTIFACT_BYTES
+                )));
+            }
+            let parsed_artifact_url = Url::parse(&artifact_url).map_err(|e| {
+                PlatformError::config_validation(format!("invalid deploy artifact URL: {e}"))
+            })?;
+            deploy_intent::validate_remote_artifact_url(&parsed_artifact_url)?;
             let bytes = fetch_artifact(
                 &artifact_url,
                 Some(self.node_id.as_str()),
@@ -411,12 +487,11 @@ impl EventDispatcher {
             .map_err(|e| PlatformError::runtime(format!("spawn_blocking panic: {e}")))?;
         let artifact_bytes = artifact?;
 
-        // 6. Store compiled artifact, config, and hash
-        self.store.store_artifact(&app_id, &artifact_bytes)?;
-        self.store.save_config(&config)?;
+        // Publish one complete deployment atomically with its undeploy fence.
+        // GC must never observe a new artifact under an older undeploy marker.
+        self.store
+            .persist_deployment(&app_id, &artifact_bytes, &config, &sha256)?;
         self.apply_rate_limit(&app_id, &config);
-        self.store.save_artifact_hash(&app_id, &sha256)?;
-        self.store.mark_deployed(&app_id.0)?;
         info!(
             app = %app_id.0,
             "deploy complete, waiting for first request"
@@ -427,8 +502,11 @@ impl EventDispatcher {
     async fn handle_remove(&self, app_id: AppId) -> Result<(), PlatformError> {
         info!(app = %app_id.0, "removing app");
 
-        // Remove routes before stopping instances so new requests cannot race
-        // the undeploy and cold-start an application being removed.
+        // Fence new admissions before any await in route/instance cleanup.
+        // Persisted artifacts remain available for the storage GC grace period.
+        self.supervisor.undeploy_app(&app_id).await?;
+
+        // Admissions are fenced while persisted routes are removed.
         let route_hosts: std::collections::BTreeSet<_> = self
             .store
             .list_routes_for_app(&app_id.0)?
@@ -439,13 +517,6 @@ impl EventDispatcher {
             self.handle_route_remove(host).await?;
         }
 
-        // Kill all running instances first (this creates billing records)
-        self.supervisor.kill_all_instances(&app_id).await?;
-
-        // Mark app as undeployed - starts grace period
-        // Actual deletion happens after grace period expires in GC loop
-        self.store.mark_undeployed(&app_id.0)?;
-        self.supervisor.forget_app(&app_id).await?;
         self.rate_limiter.remove_app_config(&app_id.0);
 
         // Note: We don't immediately delete artifacts/configs anymore
@@ -555,6 +626,7 @@ impl EventDispatcher {
                 node_id: &self.node_id,
                 cluster_node_stale_after_secs: self.cluster_node_stale_after_secs,
                 upgrade_signing_public_key: self.upgrade_signing_public_key.as_deref(),
+                production_environment: self.production_environment,
                 bus: &self.bus,
             },
             event,
@@ -755,13 +827,27 @@ impl EventDispatcher {
     ) -> Result<(), PlatformError> {
         self.supervisor.check_resource_limits(&config)?;
         self.validate_local_placement(&config)?;
+        if let Some(paths) = config
+            .policy
+            .as_ref()
+            .and_then(|p| p.filesystem.as_ref())
+            .and_then(|fs| fs.allowed_paths.as_ref())
+        {
+            for path in paths {
+                common::policy::validate_preopen_path_under_roots(
+                    path,
+                    &self.allowed_preopen_roots,
+                )
+                .map_err(PlatformError::config_validation)?;
+            }
+        }
         self.store.save_config(&config)?;
         self.apply_rate_limit(&app_id, &config);
         info!(app = %app_id.0, "config updated");
         Ok(())
     }
 
-    fn validate_local_placement(
+    pub(crate) fn validate_local_placement(
         &self,
         config: &common::types::AppConfig,
     ) -> Result<(), PlatformError> {
@@ -780,7 +866,7 @@ impl EventDispatcher {
         Ok(())
     }
 
-    fn apply_rate_limit(&self, app_id: &AppId, config: &common::types::AppConfig) {
+    pub(crate) fn apply_rate_limit(&self, app_id: &AppId, config: &common::types::AppConfig) {
         if let Some(limit) = &config.rate_limit {
             self.rate_limiter.set_app_config(
                 &app_id.0,
@@ -795,7 +881,7 @@ impl EventDispatcher {
         }
     }
 
-    fn handle_node_upgrade_complete(
+    async fn handle_node_upgrade_complete(
         &self,
         node_id: String,
         new_binary_version: String,
@@ -807,6 +893,21 @@ impl EventDispatcher {
             protocol = new_protocol_version,
             "node upgrade completed"
         );
+        upgrade_runtime::handle_node_upgrade_complete(
+            UpgradeContext {
+                supervisor: &self.supervisor,
+                store: &self.store,
+                node_id: &self.node_id,
+                cluster_node_stale_after_secs: self.cluster_node_stale_after_secs,
+                upgrade_signing_public_key: self.upgrade_signing_public_key.as_deref(),
+                production_environment: self.production_environment,
+                bus: &self.bus,
+            },
+            node_id,
+            new_binary_version,
+            new_protocol_version,
+        )
+        .await;
         Ok(())
     }
 
@@ -907,15 +1008,24 @@ impl EventDispatcher {
     }
 }
 
-/// Fetch an artifact from a URL and verify its SHA-256 hash.
+/// Fetch an artifact from a URL with timeouts, no-redirect policy, streaming
+/// size cap, URL validation, and SHA-256 verification.
 async fn fetch_artifact(
     url: &str,
     requester_node_id: Option<&str>,
     artifact_transfer_manifest: Option<&SignedArtifactTransferManifest>,
     expected_sha256: &str,
 ) -> Result<Vec<u8>, String> {
-    let client = reqwest::Client::new();
-    let mut request = client.get(url);
+    let parsed = Url::parse(url).map_err(|e| format!("invalid artifact URL: {e}"))?;
+    deploy_intent::validate_remote_artifact_url(&parsed).map_err(|e| e.to_string())?;
+
+    let client = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .timeout(std::time::Duration::from_secs(60))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| format!("failed to build HTTP client: {e}"))?;
+    let mut request = client.get(parsed);
     if let Some(manifest) = artifact_transfer_manifest {
         let header_value = manifest.encode_header_value()?;
         request = request.header(ARTIFACT_TRANSFER_MANIFEST_HEADER, header_value);
@@ -927,7 +1037,7 @@ async fn fetch_artifact(
         }
     }
 
-    let response = request
+    let mut response = request
         .send()
         .await
         .map_err(|e| format!("download failed: {e}"))?;
@@ -936,17 +1046,41 @@ async fn fetch_artifact(
         return Err(format!("download failed with HTTP {}", response.status()));
     }
 
-    let bytes = response
-        .bytes()
+    let max_bytes = deploy_intent::MAX_REMOTE_ARTIFACT_BYTES;
+    if let Some(content_length) = response.content_length() {
+        if content_length > max_bytes {
+            return Err(format!(
+                "artifact download exceeds maximum size: {} bytes > {} bytes",
+                content_length, max_bytes
+            ));
+        }
+    }
+
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
         .await
-        .map_err(|e| format!("failed to read artifact response body: {e}"))?;
+        .map_err(|e| format!("failed to read artifact response body: {e}"))?
+    {
+        if (bytes.len() as u64).saturating_add(chunk.len() as u64) > max_bytes {
+            return Err(format!(
+                "artifact download exceeds maximum size: {} bytes",
+                max_bytes
+            ));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+
     let actual_sha256 = hex::encode(sha2::Sha256::digest(&bytes));
-    if actual_sha256 != expected_sha256 {
+    if !common::crypto::constant_time_eq(
+        actual_sha256.as_bytes(),
+        expected_sha256.to_ascii_lowercase().as_bytes(),
+    ) {
         return Err(format!(
             "artifact hash mismatch: expected {}, got {}",
             expected_sha256, actual_sha256
         ));
     }
 
-    Ok(bytes.to_vec())
+    Ok(bytes)
 }

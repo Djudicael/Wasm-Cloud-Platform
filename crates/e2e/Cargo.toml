@@ -1,5 +1,5 @@
 [package]
-name    = "e2e"
+name = "e2e"
 version = "0.1.0"
 license.workspace = true
 edition = "2021"
@@ -16,45 +16,44 @@ description = "End-to-end and chaos testing framework for the Wasm Cloud Platfor
 
 [dependencies]
 # Async runtime
-tokio         = { workspace = true }
+tokio = { workspace = true }
 
 # HTTP client (verification probes, admin API calls)
-reqwest       = { workspace = true, features = ["json"] }
+reqwest = { workspace = true, features = ["json"] }
 
 # Serialization
-serde         = { workspace = true, features = ["derive"] }
-serde_json    = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
 
 # Logging
-tracing       = { workspace = true }
+tracing = { workspace = true }
 
 # NATS client (event bus, JetStream replay)
-async-nats    = { workspace = true }
+async-nats = { workspace = true }
 
 # Hashing (SHA-256 for artifact verification)
-sha2          = { workspace = true }
-hex           = { workspace = true }
+sha2 = { workspace = true }
+hex = { workspace = true }
 
 # Unix signals (SIGTERM for graceful node shutdown) - Linux/WSL only
-libc          = "0.2.189"
+libc = "0.2.189"
 
 # Temp directories (per-node redb isolation)
-tempfile      = "3.27.0"
+tempfile = "3.27.0"
 
 # Ctrl+C handler (cleanup iptables rules on interrupt)
-ctrlc         = "3.5.2"
+ctrlc = "3.5.2"
 
 # Timestamps in test reports
-chrono        = { workspace = true, features = ["serde"] }
+jiff = { workspace = true }
 
 # UUID (unique test run identifiers)
-uuid          = { workspace = true, features = ["v4"] }
+uuid = { workspace = true, features = ["v4"] }
 
-# Local crates - types, events, storage, supervisor
-common        = { version = "0.1.0", path = "../common" }
-messaging     = { version = "0.1.0", path = "../messaging" }
-storage       = { version = "0.1.0", path = "../storage" }
-supervisor    = { version = "0.1.0", path = "../supervisor" }
+# Local crates - types, events, storage
+common = { version = "0.1.0", path = "../common" }
+messaging = { version = "0.1.0", path = "../messaging" }
+storage = { version = "0.1.0", path = "../storage" }
 
 [dev-dependencies]
 # Tracing subscriber (test log initialization)
@@ -63,23 +62,23 @@ base64 = "0.23.1"
 ed25519-dalek = "3.0.0"
 
 # CLI assertion helpers
-assert_cmd    = "2.2.2"
+assert_cmd = "2.2.2"
 
 # Axum for embedded file servers in tests
-axum          = { workspace = true }
+axum = { workspace = true }
 
 # Runtime and billing for test-only direct access
-runtime       = { version = "0.1.0", path = "../runtime" }
-billing       = { version = "0.1.0", path = "../billing" }
-tonic = { version = "0.14.6", features = ["transport"] }
-tonic-prost = "0.14.6"
+runtime = { version = "0.1.0", path = "../runtime" }
+billing = { version = "0.1.0", path = "../billing" }
+tonic = { version = "0.14.9", features = ["transport"] }
+tonic-prost = "0.14.9"
 prost = "0.14.4"
 tower = "0.5.3"
 hyper-util = { version = "0.1.20", features = ["tokio"] }
 tokio-stream = "0.1.19"
 
 [build-dependencies]
-tonic-prost-build = "0.14.6"
+tonic-prost-build = "0.14.9"
 protoc-bin-vendored = "3.2.0"
 
 [features]

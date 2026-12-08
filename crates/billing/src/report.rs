@@ -95,11 +95,13 @@ impl TenantBillingReport {
         let mut output = String::new();
         output.push_str(&format!("Tenant: {}\n", self.tenant_id));
 
-        let start = chrono::DateTime::from_timestamp_millis(self.period_start_ms as i64)
-            .map(|dt| dt.format("%Y-%m-%d %H:%M").to_string())
+        let start = jiff::Timestamp::from_millisecond(self.period_start_ms as i64)
+            .ok()
+            .map(|dt| dt.strftime("%Y-%m-%d %H:%M").to_string())
             .unwrap_or_else(|| self.period_start_ms.to_string());
-        let end = chrono::DateTime::from_timestamp_millis(self.period_end_ms as i64)
-            .map(|dt| dt.format("%Y-%m-%d %H:%M").to_string())
+        let end = jiff::Timestamp::from_millisecond(self.period_end_ms as i64)
+            .ok()
+            .map(|dt| dt.strftime("%Y-%m-%d %H:%M").to_string())
             .unwrap_or_else(|| self.period_end_ms.to_string());
 
         output.push_str(&format!("Period: {} to {}\n", start, end));

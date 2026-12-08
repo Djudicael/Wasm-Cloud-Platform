@@ -243,6 +243,8 @@ fn test_build_deploy_payload_extracts_manifest_routes() {
         "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
     ]);
     let manifest = super::super::manifest::DeployManifest {
+        triggers: Vec::new(),
+        limits: None,
         app: super::super::manifest::AppManifestSection {
             name: "api".to_string(),
             version: "v1".to_string(),
@@ -254,6 +256,7 @@ fn test_build_deploy_payload_extracts_manifest_routes() {
         fuel: super::super::manifest::FuelManifestSection::default(),
         policy: None,
         gateway: Some(super::super::manifest::GatewayManifestSection {
+            allowed_callers: None,
             host: Some("api.example.com".to_string()),
             routes: vec![super::super::manifest::RouteManifestSection {
                 host: "api.example.com".to_string(),
@@ -299,8 +302,21 @@ async fn test_registry_backed_manifest_fanout_uses_exact_active_peers() {
     };
 
     async fn cluster_nodes(State(state): State<TestState>) -> Json<serde_json::Value> {
+        // Client/TLS initialization can be slow on a cold runner. Heartbeats
+        // describe response-time liveness, not the fixture setup timestamp.
+        let now = now_secs();
+        let nodes: Vec<_> = state
+            .nodes
+            .into_iter()
+            .map(|node| match node.node_id.as_str() {
+                "node-1" => active_node("node-1", now),
+                "node-2" => active_node("node-2", now),
+                "node-3" => active_node("node-3", now.saturating_sub(10_000)),
+                _ => node,
+            })
+            .collect();
         Json(serde_json::json!({
-            "nodes": state.nodes,
+            "nodes": nodes,
             "active_staleness_secs": 60,
         }))
     }

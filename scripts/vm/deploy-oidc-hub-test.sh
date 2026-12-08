@@ -1,9 +1,16 @@
 #!/usr/bin/env bash
-# Build and deploy OpenID-Connect-WASI-Hub into an existing local testbed.
+# Deploy OpenID-Connect-WASI-Hub (default: published GitHub Release v0.1.0 WASI Preview 3
+# components, or GHCR OCI packages, or an explicit local checkout) into an existing local testbed.
 
 set -euo pipefail
 
-app_dir=/mnt/d/dev/openid_connect_wasi
+script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+# shellcheck source=scripts/vm/lib-oidc-hub.sh
+source "$script_dir/lib-oidc-hub.sh"
+
+oidc_source=$OIDC_HUB_DEFAULT_SOURCE
+oidc_version=$OIDC_HUB_DEFAULT_VERSION
+app_dir=
 state_file=.vm-testbed-state.json
 public_url=http://localhost:8088
 database_url='postgresql://oidc:oidc-local-test@172.20.0.20:5432/oidc?sslmode=disable'
@@ -13,14 +20,16 @@ admin_password=Admin123
 
 while (($#)); do
   case "$1" in
-    --app-dir) app_dir=${2:?missing application directory}; shift 2 ;;
+    --oidc-source) oidc_source=${2:?missing OIDC artifact source (release|ghcr|local)}; shift 2 ;;
+    --oidc-version) oidc_version=${2:?missing OIDC release version/tag}; shift 2 ;;
+    --app-dir) app_dir=${2:?missing application directory}; oidc_source=local; shift 2 ;;
     --state-file) state_file=${2:?missing state path}; shift 2 ;;
     --public-url) public_url=${2:?missing public URL}; shift 2 ;;
     --database-url) database_url=${2:?missing database URL}; shift 2 ;;
     --admin-email) admin_email=${2:?missing admin email}; shift 2 ;;
     --admin-password) admin_password=${2:?missing admin password}; shift 2 ;;
     -h|--help)
-      echo "Usage: deploy-oidc-hub-test.sh [--app-dir PATH] [--state-file PATH] [--public-url URL]"
+      echo "Usage: deploy-oidc-hub-test.sh [--oidc-source release|ghcr|local] [--oidc-version TAG] [--app-dir PATH] [--state-file PATH] [--public-url URL] [--database-url URL]"
       exit 0
       ;;
     *) echo "Unknown argument: $1" >&2; exit 2 ;;
@@ -31,13 +40,12 @@ done
 repo_root=$(git rev-parse --show-toplevel 2>/dev/null) || { echo "Run inside the platform repository." >&2; exit 1; }
 cd "$repo_root"
 [[ -f "$state_file" ]] || { echo "Missing topology state: $state_file" >&2; exit 1; }
-[[ -f "$app_dir/Cargo.toml" && -f "$app_dir/front/admin/package-lock.json" ]] || {
-  echo "OpenID Connect Hub checkout is incomplete: $app_dir" >&2
-  exit 1
-}
-for command_name in cargo npm openssl curl python3; do
+for command_name in cargo openssl curl python3 sha256sum; do
   command -v "$command_name" >/dev/null || { echo "Missing required command: $command_name" >&2; exit 1; }
 done
+if [[ "$oidc_source" == local ]]; then
+  command -v npm >/dev/null || { echo "Missing required command for local build: npm" >&2; exit 1; }
+fi
 
 state_file=$(python3 -c 'import os, sys; print(os.path.abspath(sys.argv[1]))' "$state_file")
 secret_root="${XDG_RUNTIME_DIR:-/tmp}/wasm-cloud-platform-oidc-secrets-$(id -u)"
@@ -66,19 +74,15 @@ ed25519_key=$(<"$secret_dir/ed25519.pem")
 encryption_key=$(<"$secret_dir/encryption-key")
 pairwise_salt=$(<"$secret_dir/pairwise-salt")
 
+oidc_hub_resolve_artifacts "$oidc_source" "$oidc_version" "$app_dir" true
+oidc_hub_ensure_source_dir "$oidc_source" "$oidc_version" "$app_dir"
+
 app_target_dir=${OIDC_CARGO_TARGET_DIR:-/tmp/openid-connect-wasi-target}
-echo "Building admin frontend in WSL..."
-(cd "$app_dir" && npm --prefix front/admin ci && npm --prefix front/admin run build)
-
-echo "Building both WASI components in WSL..."
-(cd "$app_dir" && CARGO_TARGET_DIR="$app_target_dir" cargo build \
-  -p oidc-admin-wasi -p openid-connect-wasi --target wasm32-wasip2 --release)
-
 echo "Applying migrations and creating repeatable local test data..."
 seed_log=$(mktemp)
 chmod 600 "$seed_log"
 trap 'rm -f -- "${seed_log:-}"' EXIT
-if ! (cd "$app_dir" && \
+if ! (cd "$OIDC_SOURCE_DIR" && \
   OIDC_DATABASE_URL="$database_url" \
   OIDC_PROXY_PORT=8088 \
   DEFAULT_EMAIL="$admin_email" \
@@ -95,8 +99,8 @@ rm -f -- "$seed_log"
 seed_log=
 trap - EXIT
 
-frontend_wasm="$app_target_dir/wasm32-wasip2/release/oidc_admin_wasi.wasm"
-backend_wasm="$app_target_dir/wasm32-wasip2/release/openid_connect_wasi.wasm"
+frontend_wasm="$OIDC_FRONTEND_WASM"
+backend_wasm="$OIDC_BACKEND_WASM"
 frontend_version="v$(sha256sum "$frontend_wasm" | cut -c1-12)"
 backend_fuel=10000000000
 database_connect_timeout_secs=2
@@ -279,11 +283,13 @@ cat > "$secret_dir/credentials.txt" <<EOF
 Application URL: $public_url
 Admin email: $admin_email
 Admin password: $admin_password
+OIDC source: $oidc_source ($oidc_version)
 HAProxy stats: http://${front_door%:*}:8404/stats
 EOF
 chmod 600 "$secret_dir/credentials.txt"
 
 echo "OIDC Hub is ready for browser testing: $public_url"
+echo "OIDC source: $oidc_source ($oidc_version)"
 echo "Admin email: $admin_email"
 echo "Admin password is stored only in the mode-0600 test credential file: $secret_dir/credentials.txt"
 echo "HAProxy stats: http://${front_door%:*}:8404/stats"

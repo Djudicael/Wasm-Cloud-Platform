@@ -107,6 +107,8 @@ async fn billing_writer_loop(
         ),
     };
 
+    let mut committed_seq = seq;
+    let mut committed_prev_hash = prev_hash.clone();
     let mut batch: Vec<BillingRecord> = Vec::with_capacity(BATCH_SIZE);
     let mut deadline = tokio::time::Instant::now() + BATCH_TIMEOUT;
 
@@ -115,7 +117,16 @@ async fn billing_writer_loop(
 
         // Flush conditions: batch full, timeout elapsed, or channel closed
         if batch.len() >= BATCH_SIZE || (deadline_hit && !batch.is_empty()) {
-            flush_batch(&store, &node_id, &mut batch, &mut seq, &prev_hash);
+            flush_batch(
+                &store,
+                &node_id,
+                &mut batch,
+                &mut seq,
+                &mut prev_hash,
+                &mut committed_seq,
+                &mut committed_prev_hash,
+            )
+            .await;
             deadline = tokio::time::Instant::now() + BATCH_TIMEOUT;
         }
 
@@ -155,26 +166,22 @@ async fn billing_writer_loop(
 
                         // Flush immediately if batch is full
                         if batch.len() >= BATCH_SIZE {
-                            flush_batch(&store, &node_id, &mut batch, &mut seq, &prev_hash);
+                            flush_batch(&store, &node_id, &mut batch, &mut seq, &mut prev_hash, &mut committed_seq, &mut committed_prev_hash).await;
                             deadline = tokio::time::Instant::now() + BATCH_TIMEOUT;
                         }
                     }
                     Ok(None) => {
-                        // Channel closed — flush any remaining records and exit
                         if !batch.is_empty() {
-                            flush_batch(&store, &node_id, &mut batch, &mut seq, &prev_hash);
+                            flush_batch(&store, &node_id, &mut batch, &mut seq, &mut prev_hash, &mut committed_seq, &mut committed_prev_hash).await;
                         }
                         break;
                     }
-                    Err(_) => {
-                        // Timeout elapsed — will flush at the top of the loop
-                    }
+                    Err(_) => {}
                 }
             }
             _ = &mut shutdown_rx => {
-                // Shutdown signal received — flush any remaining records and exit
                 if !batch.is_empty() {
-                    flush_batch(&store, &node_id, &mut batch, &mut seq, &prev_hash);
+                    flush_batch(&store, &node_id, &mut batch, &mut seq, &mut prev_hash, &mut committed_seq, &mut committed_prev_hash).await;
                 }
                 tracing::info!("billing writer loop shut down gracefully");
                 break;
@@ -192,52 +199,61 @@ async fn billing_writer_loop(
 ///
 /// After flushing, the current `seq` and `prev_hash` are persisted to the
 /// store's meta table so they can be recovered after a crash.
-fn flush_batch(
+#[allow(clippy::too_many_arguments)]
+async fn flush_batch(
     store: &Store,
     node_id: &str,
     batch: &mut Vec<BillingRecord>,
     seq: &mut u64,
-    prev_hash: &str,
+    prev_hash: &mut String,
+    committed_seq: &mut u64,
+    committed_prev_hash: &mut String,
 ) {
     if batch.is_empty() {
         return;
     }
 
-    let count = batch.len();
+    let records = std::mem::take(batch);
+    let count = records.len();
     let start = std::time::Instant::now();
+    let store_clone = store.clone();
+    let cursor_key = billing_cursor_key(node_id);
+    let next_seq = *seq;
+    let next_prev_hash = prev_hash.clone();
 
-    // Write all records in the batch. Each record is still written
-    // individually to redb (the redb API doesn't support bulk insert),
-    // but we log the batch as a unit for observability.
-    let mut errors = 0u64;
-    for record in batch.drain(..) {
-        if let Err(e) = store.write_billing_record(&record) {
-            errors += 1;
-            error!(seq = record.seq, error = %e, "failed to write billing record");
+    let commit_result = tokio::task::spawn_blocking(move || -> Result<(), String> {
+        store_clone
+            .write_billing_records_batch(&records)
+            .map_err(|e| e.to_string())?;
+        if let Ok(data) = serde_json::to_string(&(next_seq, next_prev_hash.as_str())) {
+            if let Err(e) = store_clone.save_meta(&cursor_key, &data) {
+                tracing::warn!(error = %e, "failed to persist billing cursor");
+            }
         }
-    }
+        Ok(())
+    })
+    .await;
 
-    // Persist seq and prev_hash for crash recovery
-    if let Ok(data) = serde_json::to_string(&(*seq, prev_hash)) {
-        if let Err(e) = store.save_meta(&billing_cursor_key(node_id), &data) {
-            tracing::warn!(error = %e, "failed to persist billing cursor");
+    match commit_result {
+        Ok(Ok(())) => {
+            *committed_seq = *seq;
+            *committed_prev_hash = prev_hash.clone();
+            tracing::debug!(
+                count,
+                elapsed_ms = start.elapsed().as_millis(),
+                "billing batch committed atomically"
+            );
         }
-    }
-
-    let elapsed = start.elapsed();
-    if errors == 0 {
-        tracing::debug!(
-            count,
-            elapsed_ms = elapsed.as_millis(),
-            "billing batch flushed"
-        );
-    } else {
-        tracing::warn!(
-            count,
-            errors,
-            elapsed_ms = elapsed.as_millis(),
-            "billing batch flushed with errors"
-        );
+        Ok(Err(e)) => {
+            error!(count, error = %e, "failed to commit billing batch; rolling back uncommitted cursor");
+            *seq = *committed_seq;
+            *prev_hash = committed_prev_hash.clone();
+        }
+        Err(e) => {
+            error!(count, error = %e, "billing batch writer task failed; rolling back uncommitted cursor");
+            *seq = *committed_seq;
+            *prev_hash = committed_prev_hash.clone();
+        }
     }
 }
 

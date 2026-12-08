@@ -314,6 +314,7 @@ fn test_app_config(app_id: &str) -> AppConfig {
     AppConfig {
         id: AppId(app_id.to_string()),
         fuel_quota: FuelQuota(1_000_000),
+        request_timeout_ms: None,
         memory_limit: MemoryPages(4),
         max_instances: 1,
         idle_timeout_secs: 30,
@@ -329,6 +330,7 @@ fn test_app_config(app_id: &str) -> AppConfig {
         namespace: "default".to_string(),
         placement: common::types::PlacementPolicy::EveryNode,
         local_dependencies: Vec::new(),
+        triggers: Vec::new(),
     }
 }
 
@@ -377,6 +379,11 @@ fn external_seal_key_rotation_rewraps_all_node_secret_material() {
         Some(&old_seal_key),
     )
     .unwrap();
+    assert_ne!(
+        original_kek.as_bytes(),
+        old_seal_key.as_bytes(),
+        "initial persisted KEK must be randomly generated rather than reusing the seal key"
+    );
     assert_eq!(original_kek.as_bytes(), reloaded_kek.as_bytes());
     assert_eq!(
         original_transport.secret_bytes(),
@@ -961,6 +968,15 @@ fn test_load_passphrase_from_env_spec_rejects_empty_value() {
     std::env::remove_var(var_name);
 }
 
+fn write_private_key_file(path: &std::path::Path, bytes: &[u8]) {
+    std::fs::write(path, bytes).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+}
+
 #[test]
 fn test_file_key_source_initializes_sealed_kek_from_key_file() {
     let temp_db = NamedTempFile::new().unwrap();
@@ -969,7 +985,7 @@ fn test_file_key_source_initializes_sealed_kek_from_key_file() {
     let temp_dir = TempDir::new().unwrap();
     let key_path = temp_dir.path().join("master.key");
     let seal_key = [0x22u8; 32];
-    std::fs::write(&key_path, seal_key).unwrap();
+    write_private_key_file(&key_path, &seal_key);
 
     let runtime = RuntimeSection {
         key_source: "file".to_string(),
@@ -978,10 +994,14 @@ fn test_file_key_source_initializes_sealed_kek_from_key_file() {
     };
 
     let key = load_kek_from_config(&store, &runtime).unwrap();
-    assert_eq!(key.as_bytes(), &seal_key);
+    assert_ne!(key.as_bytes(), &seal_key);
+
+    let reloaded = load_kek_from_config(&store, &runtime).unwrap();
+    assert_eq!(reloaded.as_bytes(), key.as_bytes());
 
     let persisted = store.load_kek().unwrap().unwrap();
     assert_ne!(persisted, seal_key.to_vec());
+    assert_ne!(persisted, key.as_bytes().to_vec());
     assert!(persisted.len() > 32);
 }
 
@@ -993,7 +1013,7 @@ fn test_file_key_source_reloads_existing_sealed_kek() {
     let temp_dir = TempDir::new().unwrap();
     let key_path = temp_dir.path().join("master.key");
     let seal_key = [0x44u8; 32];
-    std::fs::write(&key_path, seal_key).unwrap();
+    write_private_key_file(&key_path, &seal_key);
 
     let runtime = RuntimeSection {
         key_source: "file".to_string(),
@@ -1014,7 +1034,7 @@ fn test_file_key_source_initializes_and_reloads_secret_transport_keypair() {
     let temp_dir = TempDir::new().unwrap();
     let key_path = temp_dir.path().join("master.key");
     let seal_key = [0x77u8; 32];
-    std::fs::write(&key_path, seal_key).unwrap();
+    write_private_key_file(&key_path, &seal_key);
 
     let runtime = RuntimeSection {
         key_source: "file".to_string(),
@@ -1387,7 +1407,7 @@ fn test_file_key_source_migrates_legacy_plaintext_db_kek_into_sealed_blob() {
 
     let temp_dir = TempDir::new().unwrap();
     let key_path = temp_dir.path().join("master.key");
-    std::fs::write(&key_path, [0x66u8; 32]).unwrap();
+    write_private_key_file(&key_path, &[0x66u8; 32]);
     let runtime = RuntimeSection {
         key_source: "file".to_string(),
         key_file: Some(key_path.to_string_lossy().to_string()),
@@ -1408,7 +1428,7 @@ fn test_wrong_file_seal_key_rejects_sealed_kek() {
 
     let temp_dir = TempDir::new().unwrap();
     let key_path = temp_dir.path().join("master.key");
-    std::fs::write(&key_path, [0x77u8; 32]).unwrap();
+    write_private_key_file(&key_path, &[0x77u8; 32]);
     let runtime = RuntimeSection {
         key_source: "file".to_string(),
         key_file: Some(key_path.to_string_lossy().to_string()),
@@ -1416,7 +1436,7 @@ fn test_wrong_file_seal_key_rejects_sealed_kek() {
     };
     let _ = load_kek_from_config(&store, &runtime).unwrap();
 
-    std::fs::write(&key_path, [0x88u8; 32]).unwrap();
+    write_private_key_file(&key_path, &[0x88u8; 32]);
     assert!(load_kek_from_config(&store, &runtime).is_err());
 }
 
@@ -1436,4 +1456,46 @@ fn test_generate_key_source_rejects_persisted_kek() {
         Err(err) => err,
     };
     assert!(err.to_string().contains("persisted KEK detected"));
+}
+
+#[test]
+fn rustls_default_provider_prefers_post_quantum_x25519mlkem768() {
+    let provider = rustls::crypto::aws_lc_rs::default_provider();
+    let first = provider
+        .kx_groups
+        .first()
+        .expect("aws-lc-rs provider must expose key exchange groups");
+    assert_eq!(
+        first.name(),
+        rustls::NamedGroup::X25519MLKEM768,
+        "rustls prefer-post-quantum must select hybrid X25519MLKEM768 as the first key exchange group"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn test_file_key_source_rejects_world_readable_key_file() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp_db = NamedTempFile::new().unwrap();
+    let store = Store::open(temp_db.path()).unwrap();
+    let temp_dir = TempDir::new().unwrap();
+    let key_path = temp_dir.path().join("master.key");
+    std::fs::write(&key_path, [0x22u8; 32]).unwrap();
+    std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+    let runtime = RuntimeSection {
+        key_source: "file".to_string(),
+        key_file: Some(key_path.to_string_lossy().to_string()),
+        ..Default::default()
+    };
+
+    let err = match load_kek_from_config(&store, &runtime) {
+        Ok(_) => panic!("expected insecure permissions rejection"),
+        Err(err) => err,
+    };
+    assert!(
+        err.to_string().contains("insecure permissions"),
+        "expected insecure permissions rejection, got: {err}"
+    );
 }

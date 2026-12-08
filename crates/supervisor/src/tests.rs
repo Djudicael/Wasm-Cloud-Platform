@@ -1,6 +1,24 @@
 use crate::instance::wait_for_ready;
 use crate::instance::{BillingInfo, ManagedInstance, PolicyCounterSnapshot};
 use crate::is_instance_bind_allowed;
+use crate::is_instance_ephemeral_bind_allowed;
+
+#[test]
+fn ephemeral_client_bind_is_limited_to_local_zero_ports() {
+    let own_ip = "127.0.0.2".parse().unwrap();
+    for address in ["0.0.0.0:0", "[::]:0", "127.0.0.2:0"] {
+        assert!(is_instance_ephemeral_bind_allowed(
+            address.parse().unwrap(),
+            own_ip
+        ));
+    }
+    for address in ["127.0.0.3:0", "127.0.0.2:8080", "0.0.0.0:8080"] {
+        assert!(!is_instance_ephemeral_bind_allowed(
+            address.parse().unwrap(),
+            own_ip
+        ));
+    }
+}
 use crate::network::LocalServiceRegistry;
 use crate::pool::InstancePool;
 use crate::port_alloc::PortAllocator;
@@ -377,7 +395,310 @@ fn dummy_managed_instance_with_counters(counters: Arc<PolicyCounters>) -> Manage
         tid: None,
         policy_counters: Some(counters),
         last_policy_export: PolicyCounterSnapshot::default(),
+        trigger_handle: None,
     }
+}
+
+#[tokio::test]
+async fn conditional_eviction_fences_spawn_drift_and_never_kills_replacement_instances() {
+    use std::collections::BTreeSet;
+    use std::sync::atomic::AtomicUsize;
+    let (supervisor, _, _, _) =
+        make_test_supervisor(IpAddr::V4(Ipv4Addr::LOCALHOST), 18201, 18210).await;
+    let app = AppId::new_namespaced("test", "conditional", "v1");
+    let exited = Arc::new(AtomicUsize::new(0));
+    let make_instance = || {
+        let mut instance = dummy_managed_instance_with_counters(Arc::new(PolicyCounters::new()));
+        instance.app_id = app.clone();
+        let (tx, rx) = oneshot::channel();
+        let exited = exited.clone();
+        instance.shutdown_tx = Some(tx);
+        instance.task = Some(tokio::spawn(async move {
+            let _ = rx.await;
+            exited.fetch_add(1, Ordering::SeqCst);
+            dummy_stats()
+        }));
+        instance
+    };
+    let first = make_instance();
+    let old = BTreeSet::from([first.id.0.to_string()]);
+    let runtime = runtime::WasmRuntime::new().unwrap();
+    supervisor.pools.write().await.insert(
+        app.0.clone(),
+        InstancePool {
+            config: AppConfig::default_for(app.clone()),
+            prepared: minimal_prepared_module(&runtime, &app),
+            instances: vec![first],
+        },
+    );
+    let spawn_gate = supervisor.spawn_gate(&app).await;
+    let spawn_guard = spawn_gate.lock().await;
+    let s = supervisor.clone();
+    let a = app.clone();
+    let expected = old.clone();
+    let mut eviction = tokio::spawn(async move { s.evict_instances_if(&a, &expected).await });
+    assert!(
+        tokio::time::timeout(Duration::from_millis(30), &mut eviction)
+            .await
+            .is_err()
+    );
+    // The in-flight spawn completes before relinquishing its gate.
+    supervisor
+        .pools
+        .write()
+        .await
+        .get_mut(&app.0)
+        .unwrap()
+        .instances
+        .push(make_instance());
+    drop(spawn_guard);
+    assert!(!eviction.await.unwrap().unwrap());
+    assert_eq!(exited.load(Ordering::SeqCst), 0);
+    assert_eq!(supervisor.list_instances(&app).await.len(), 2);
+    let current = supervisor
+        .list_instances(&app)
+        .await
+        .into_iter()
+        .map(|id| id.0.to_string())
+        .collect();
+    assert!(supervisor.evict_instances_if(&app, &current).await.unwrap());
+    assert_eq!(exited.load(Ordering::SeqCst), 2);
+    assert!(supervisor.list_instances(&app).await.is_empty());
+    supervisor
+        .pools
+        .write()
+        .await
+        .get_mut(&app.0)
+        .unwrap()
+        .instances
+        .push(make_instance());
+    assert!(!supervisor.evict_instances_if(&app, &current).await.unwrap());
+    assert_eq!(exited.load(Ordering::SeqCst), 2);
+    assert_eq!(supervisor.list_instances(&app).await.len(), 1);
+    let current = supervisor
+        .list_instances(&app)
+        .await
+        .into_iter()
+        .map(|id| id.0.to_string())
+        .collect();
+    assert!(supervisor.evict_instances_if(&app, &current).await.unwrap());
+    assert_eq!(exited.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test]
+async fn zero_desired_and_node_admission_fences_block_real_spawn_paths() {
+    let (supervisor, _, _, _) =
+        make_test_supervisor(IpAddr::V4(Ipv4Addr::LOCALHOST), 18401, 18410).await;
+    let app = AppId::new_namespaced("test", "paused", "v1");
+    let mut config = AppConfig::default_for(app.clone());
+    config.max_instances = 1;
+    supervisor.store.save_config(&config).unwrap();
+    supervisor
+        .store
+        .save_meta(&format!("control-desired-instances:{}", app.0), "0")
+        .unwrap();
+    assert!(supervisor
+        .spawn(&app)
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("paused"));
+    supervisor
+        .store
+        .save_meta(&format!("control-desired-instances:{}", app.0), "1")
+        .unwrap();
+    let signal = proxy::backpressure::BackpressureSignal::new();
+    let expected = supervisor.node_execution_fence().await;
+    assert!(supervisor
+        .change_node_admission_if(&expected, Some(true), Some(true), &signal)
+        .await
+        .unwrap());
+    assert!(!signal.is_accepting());
+    assert!(supervisor.spawn(&app).await.is_err());
+    signal.set_rejecting();
+    assert!(supervisor
+        .change_node_admission_if(&expected, Some(false), Some(false), &signal)
+        .await
+        .unwrap());
+    assert!(
+        !signal.is_accepting(),
+        "operator resume must preserve active memory rejection"
+    );
+}
+
+#[tokio::test]
+async fn persisted_operator_fences_restore_without_changing_memory_protection() {
+    let (supervisor, _, _, _) =
+        make_test_supervisor(IpAddr::V4(Ipv4Addr::LOCALHOST), 18411, 18420).await;
+    for (cordoned, draining) in [(true, false), (false, true), (true, true), (false, false)] {
+        supervisor
+            .store
+            .save_meta(
+                "control-node-cordoned",
+                if cordoned { "true" } else { "false" },
+            )
+            .unwrap();
+        supervisor
+            .store
+            .save_meta(
+                "control-node-draining",
+                if draining { "true" } else { "false" },
+            )
+            .unwrap();
+        let signal = proxy::backpressure::BackpressureSignal::new();
+        supervisor.restore_node_admission(&signal).unwrap();
+        assert_eq!(signal.is_accepting(), !draining);
+        assert_eq!(signal.can_cold_start(), !draining && !cordoned);
+        signal.set_rejecting();
+        supervisor.restore_node_admission(&signal).unwrap();
+        assert!(!signal.is_accepting());
+        assert!(!signal.can_cold_start());
+    }
+}
+
+#[tokio::test]
+async fn cancelling_control_waiter_does_not_drop_detached_shutdown_handles() {
+    use std::collections::BTreeSet;
+    let (supervisor, _, _, _) =
+        make_test_supervisor(IpAddr::V4(Ipv4Addr::LOCALHOST), 18501, 18510).await;
+    let app = AppId::new_namespaced("test", "cancelled-control", "v1");
+    let mut instance = dummy_managed_instance_with_counters(Arc::new(PolicyCounters::new()));
+    instance.app_id = app.clone();
+    let (tx, rx) = oneshot::channel();
+    let (finished_tx, finished_rx) = oneshot::channel();
+    let (release_tx, release_rx) = oneshot::channel();
+    instance.shutdown_tx = Some(tx);
+    instance.task = Some(tokio::spawn(async move {
+        let _ = rx.await;
+        let _ = release_rx.await;
+        let _ = finished_tx.send(());
+        dummy_stats()
+    }));
+    let expected = BTreeSet::from([instance.id.0.to_string()]);
+    let runtime = runtime::WasmRuntime::new().unwrap();
+    supervisor.pools.write().await.insert(
+        app.0.clone(),
+        InstancePool {
+            config: AppConfig::default_for(app.clone()),
+            prepared: minimal_prepared_module(&runtime, &app),
+            instances: vec![instance],
+        },
+    );
+    let owner = supervisor.clone();
+    let target = app.clone();
+    let waiter = tokio::spawn(async move { owner.evict_instances_if(&target, &expected).await });
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while !supervisor.list_instances(&app).await.is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    waiter.abort();
+    let _ = waiter.await;
+    let contender = supervisor.clone();
+    let target = app.clone();
+    let mut spawn = tokio::spawn(async move { contender.spawn(&target).await });
+    assert!(
+        tokio::time::timeout(Duration::from_millis(30), &mut spawn)
+            .await
+            .is_err(),
+        "cancelled control waiter must not admit a replacement while old guests retain capacity"
+    );
+    release_tx.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(1), finished_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(1), spawn)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(supervisor.list_instances(&app).await.is_empty());
+}
+
+#[tokio::test]
+async fn idle_reaper_rechecks_stale_candidate_and_preserves_active_http() {
+    let (supervisor, _, _, _) =
+        make_test_supervisor(IpAddr::V4(Ipv4Addr::LOCALHOST), 18101, 18110).await;
+    let app_id = AppId::new("idle-http", "v1");
+    let counters = Arc::new(PolicyCounters::new());
+    counters.http_activity.enable_http_serving();
+    let mut instance = dummy_managed_instance_with_counters(counters.clone());
+    instance.app_id = app_id.clone();
+    instance.addr = "127.0.0.1:9".parse().unwrap();
+    instance.last_request_at = Instant::now() - Duration::from_secs(3600);
+    let id = instance.id.clone();
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    instance.shutdown_tx = Some(shutdown_tx);
+    instance.task = Some(tokio::spawn(async move {
+        let _ = shutdown_rx.await;
+        dummy_stats()
+    }));
+    let runtime = runtime::WasmRuntime::new().unwrap();
+    supervisor.pools.write().await.insert(
+        app_id.0.clone(),
+        InstancePool {
+            config: AppConfig::default_for(app_id.clone()),
+            prepared: minimal_prepared_module(&runtime, &app_id),
+            instances: vec![instance],
+        },
+    );
+    let candidates = supervisor
+        .pools
+        .read()
+        .await
+        .get(&app_id.0)
+        .unwrap()
+        .idle_instance_ids(0);
+    assert_eq!(candidates, vec![id.clone()]);
+    // A request admitted after the health-loop snapshot wins over retirement.
+    let handler = counters.http_activity.begin().unwrap();
+    let response_body = handler.clone();
+    assert!(
+        !supervisor
+            .kill_idle_instance_internal(&app_id, &id, Duration::ZERO)
+            .await
+    );
+    supervisor.prune_idle_instances(0).await;
+    assert_eq!(
+        supervisor
+            .pools
+            .read()
+            .await
+            .get(&app_id.0)
+            .unwrap()
+            .instances
+            .len(),
+        1
+    );
+    drop(handler);
+    assert!(
+        !supervisor
+            .kill_idle_instance_internal(&app_id, &id, Duration::ZERO)
+            .await
+    );
+    drop(response_body);
+    // The timeout starts at completion, rather than the instance creation time.
+    assert!(
+        !supervisor
+            .kill_idle_instance_internal(&app_id, &id, Duration::from_secs(60))
+            .await
+    );
+    assert!(
+        supervisor
+            .kill_idle_instance_internal(&app_id, &id, Duration::ZERO)
+            .await
+    );
+    assert!(counters.http_activity.begin().is_none());
+    assert!(supervisor
+        .pools
+        .read()
+        .await
+        .get(&app_id.0)
+        .unwrap()
+        .instances
+        .is_empty());
 }
 
 #[tokio::test]
@@ -410,11 +731,28 @@ async fn ebpf_tcp_close_releases_only_outbound_connection_reservations() {
         1
     );
 
+    // The HTTP transport already released its slot. A delayed kernel event
+    // must not consume the remaining raw socket's reservation.
+    counters.enable_host_tcp_close_tracking();
+    assert!(counters.track_host_tcp_close(40_001, 443));
+    release_outbound_connection(&supervisor, 77, 40_001, 443).await;
+    assert_eq!(
+        counters.outbound_connections_active.load(Ordering::Relaxed),
+        1
+    );
+
     release_outbound_connection(&supervisor, 77, 18_105, 40_000).await;
     assert_eq!(
         counters.outbound_connections_active.load(Ordering::Relaxed),
         1,
         "closing an accepted inbound socket must not release an outbound slot"
+    );
+    counters.enable_host_socket_lifecycle();
+    release_outbound_connection(&supervisor, 77, 40_002, 443).await;
+    assert_eq!(
+        counters.outbound_connections_active.load(Ordering::Relaxed),
+        1,
+        "host-owned resource lifetimes must not be decremented by delayed kernel events"
     );
 }
 
@@ -557,10 +895,13 @@ async fn undeployed_application_cannot_be_cold_started_from_retained_artifacts()
 
 #[test]
 fn test_policy_metrics_export_flushes_deltas_once() {
-    let policy_metrics = metrics::exporter::Metrics::new().policy;
+    let exported_metrics = metrics::exporter::Metrics::new();
+    let policy_metrics = exported_metrics.policy.clone();
     let counters = Arc::new(PolicyCounters::new());
     counters.connection_denied_total.store(2, Ordering::Relaxed);
     counters.egress_denied_total.store(3, Ordering::Relaxed);
+    counters.egress_bytes.store(101, Ordering::Relaxed);
+    counters.io_read_timeouts.store(2, Ordering::Relaxed);
     counters.fd_denied_total.store(5, Ordering::Relaxed);
     counters.fs_write_denied_total.store(7, Ordering::Relaxed);
     counters.bind_denied_total.store(11, Ordering::Relaxed);
@@ -592,6 +933,61 @@ fn test_policy_metrics_export_flushes_deltas_once() {
     assert_eq!(policy_metrics.table_growth_denied_total.get(), 37);
     assert_eq!(policy_metrics.active_outbound_connections.get(), 17);
     assert_eq!(policy_metrics.open_fds.get(), 19);
+    assert_eq!(
+        policy_metrics
+            .io_timeouts_total
+            .with_label_values(&["read"])
+            .get(),
+        2
+    );
+    let app = instances[0].app_id.0.as_str();
+    let id = instances[0].id.0.to_string();
+    assert_eq!(
+        policy_metrics
+            .instance_egress_bytes
+            .with_label_values(&[app, &id])
+            .get(),
+        101
+    );
+    assert_eq!(
+        policy_metrics
+            .instance_outbound_connections
+            .with_label_values(&[app, &id])
+            .get(),
+        17
+    );
+    assert_eq!(
+        policy_metrics
+            .instance_network_denials
+            .with_label_values(&[app, &id, "egress"])
+            .get(),
+        3
+    );
+    assert_eq!(
+        policy_metrics
+            .instance_io_timeouts
+            .with_label_values(&[app, &id, "read"])
+            .get(),
+        2
+    );
+    policy_metrics.remove_instance_network(app, &id);
+    let families = exported_metrics.registry.gather();
+    for name in [
+        "wasm_policy_instance_egress_bytes",
+        "wasm_policy_instance_io_timeouts",
+    ] {
+        assert!(families
+            .iter()
+            .find(|family| family.name() == name)
+            .is_none_or(|family| family.get_metric().is_empty()));
+    }
+    assert_eq!(
+        policy_metrics
+            .io_timeouts_total
+            .with_label_values(&["read"])
+            .get(),
+        2
+    );
     assert_eq!(policy_metrics.current_memory_bytes.get(), 23);
     assert_eq!(policy_metrics.current_table_elements.get(), 29);
 }
@@ -722,6 +1118,7 @@ async fn test_shutdown_timeout_keeps_stale_listener_fenced_until_reap() {
                     tid: None,
                     policy_counters: None,
                     last_policy_export: PolicyCounterSnapshot::default(),
+                    trigger_handle: None,
                 }],
             },
         );
@@ -737,6 +1134,10 @@ async fn test_shutdown_timeout_keeps_stale_listener_fenced_until_reap() {
         .await
         .unwrap_err();
     assert!(err.to_string().contains("shutdown timed out"));
+    assert!(
+        supervisor.forget_app(&app_id).await.is_err(),
+        "timed-out guests must remain tracked until their exit is reaped"
+    );
 
     assert_eq!(upstream_registry.count(&app_id).await, 0);
     assert!(service_registry
@@ -769,4 +1170,165 @@ async fn test_shutdown_timeout_keeps_stale_listener_fenced_until_reap() {
         let pool = pools.get(&app_id.0).unwrap();
         assert_eq!(pool.instance_count(), 0);
     }
+}
+
+#[tokio::test]
+async fn restrictive_network_contract_is_enforced_at_supervisor_admission() {
+    let (mut supervisor, _, _, _) =
+        make_test_supervisor(IpAddr::V4(Ipv4Addr::LOCALHOST), 18080, 18090).await;
+    Arc::get_mut(&mut supervisor)
+        .unwrap()
+        .configure_network_admission(common::policy::NetworkAdmissionConfig {
+            protected_namespaces: vec!["agents".into()],
+            denied_cidrs: vec!["172.20.0.10/32".into()],
+            allowed_preopen_roots: Vec::new(),
+        })
+        .unwrap();
+    let mut app = AppConfig::default_for(AppId::new_namespaced("agents", "harness", "v1"));
+    assert!(supervisor.check_resource_limits(&app).is_err());
+    app.policy = Some(common::policy::PolicyConfig {
+        network: Some(common::policy::NetworkPolicyConfig {
+            profile: Some(common::policy::NetworkProfile::Isolated),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    supervisor.check_resource_limits(&app).unwrap();
+    app.extended_limits = Some(
+        serde_json::from_value(serde_json::json!({
+            "max_net_egress_bytes": 1024,
+            "max_outbound_connections": 0,
+        }))
+        .unwrap(),
+    );
+    let effective = supervisor.effective_network_policy(&app).unwrap();
+    assert_eq!(effective.network.max_egress_bytes, 1024);
+    assert_eq!(effective.network.max_outbound_connections, 0);
+    assert!(supervisor
+        .effective_network_policy(&app)
+        .unwrap()
+        .network
+        .denied_cidrs
+        .contains(&"172.20.0.10/32".into()));
+}
+
+#[tokio::test]
+async fn caller_restricted_v2_target_cannot_be_reached_through_direct_port() {
+    let (store, _file) = make_supervisor_test_store();
+    let registry = Arc::new(LocalServiceRegistry::default());
+    let target = AppId::new_namespaced("agents", "broker", "v2");
+    let addr = "127.0.0.1:18105".parse().unwrap();
+    registry.register(&target, addr).await;
+    store
+        .save_gateway_config(
+            &target.0,
+            &common::types::GatewayRouteConfig {
+                allowed_callers: Some(vec!["agents/harness:v1".into()]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let caller = crate::network_interceptor::NetworkInterceptor::new(
+        registry.clone(),
+        AppId::new_namespaced("agents", "harness", "v1"),
+    )
+    .with_store(store);
+    assert!(matches!(
+        caller
+            .check_connect("127.0.0.1:40000".parse().unwrap(), addr)
+            .await,
+        crate::network_interceptor::ConnectDecision::Deny { .. }
+    ));
+    assert_eq!(registry.resolve_app_by_port(18105).await, Some(target));
+}
+
+#[tokio::test]
+async fn restore_from_storage_recompiles_verified_raw_wasm_after_hmac_key_rotation() {
+    use sha2::Digest;
+
+    let (store, _db) = make_supervisor_test_store();
+    let app_id = AppId::new("restart-app", "v1");
+    let config = AppConfig::default_for(app_id.clone());
+    let wasm_bytes = wat::parse_str(
+        r#"
+        (component
+            (core module $m
+                (func (export "run")
+                    nop
+                )
+            )
+            (core instance $i (instantiate $m))
+            (type $run-func (func))
+            (func $run (type $run-func) (canon lift (core func $i "run")))
+            (instance $cli-run
+                (export "run" (func $run))
+            )
+            (export "wasi:cli/run@0.2.6" (instance $cli-run))
+        )
+        "#,
+    )
+    .unwrap();
+    let sha256 = hex::encode(sha2::Sha256::digest(&wasm_bytes));
+
+    let runtime_old = runtime::WasmRuntime::new()
+        .unwrap()
+        .with_artifact_hmac_key([0x11u8; 32]);
+    let old_artifact = runtime_old.compile(&wasm_bytes).unwrap();
+    store.save_raw_wasm(&sha256, &wasm_bytes).unwrap();
+    store
+        .persist_deployment(&app_id, &old_artifact, &config, &sha256)
+        .unwrap();
+
+    // Simulate a node restart with a new ephemeral HMAC key.
+    let runtime_new = runtime::WasmRuntime::new()
+        .unwrap()
+        .with_artifact_hmac_key([0x22u8; 32]);
+    let bind_ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let (event_tx, _event_rx) = mpsc::channel(8);
+    let supervisor = Supervisor::new(
+        store.clone(),
+        "test-node".to_string(),
+        runtime_new.clone(),
+        Arc::new(PortAllocator::new(bind_ip, 32200, 32210)),
+        Arc::new(UpstreamRegistry::new()),
+        Arc::new(HostRouter::default()),
+        Arc::new(LocalServiceRegistry::default()),
+        9080,
+        4 * 1024 * 1024 * 1024,
+        Arc::new(|_, _| Vec::new()),
+        event_tx,
+        None,
+    );
+
+    supervisor
+        .restore_from_storage()
+        .await
+        .expect("restore_from_storage should recompile from SHA-256 verified raw_wasm");
+    assert!(supervisor.pools.read().await.contains_key(&app_id.0));
+
+    // Re-stored artifact should now verify directly under the new runtime key.
+    let refreshed = store.load_artifact(&app_id).unwrap().unwrap();
+    assert!(runtime_new.prepare(&refreshed, config.clone()).is_ok());
+
+    // Tampering with raw_wasm must fail closed when the artifact MAC does not match.
+    store.save_raw_wasm(&sha256, b"corrupted-wasm").unwrap();
+    let runtime_third = runtime::WasmRuntime::new()
+        .unwrap()
+        .with_artifact_hmac_key([0x33u8; 32]);
+    let (event_tx2, _event_rx2) = mpsc::channel(8);
+    let supervisor_tampered = Supervisor::new(
+        store,
+        "test-node".to_string(),
+        runtime_third,
+        Arc::new(PortAllocator::new(bind_ip, 32220, 32230)),
+        Arc::new(UpstreamRegistry::new()),
+        Arc::new(HostRouter::default()),
+        Arc::new(LocalServiceRegistry::default()),
+        9080,
+        4 * 1024 * 1024 * 1024,
+        Arc::new(|_, _| Vec::new()),
+        event_tx2,
+        None,
+    );
+    assert!(supervisor_tampered.restore_from_storage().await.is_err());
 }

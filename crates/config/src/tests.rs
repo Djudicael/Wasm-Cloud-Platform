@@ -23,6 +23,9 @@ fn production_config_with_non_exportable_key() -> NodeConfig {
     config.admin.tls_key = Some("/run/secrets/admin.key".to_string());
     config.nats.url = "tls://nats.internal:4222".to_string();
     config.nats.creds_file = Some("/run/secrets/nats.creds".to_string());
+    config.nats.auth_hmac_key_env = Some("WASM_CLUSTER_HMAC_KEY".to_string());
+    config.runtime.upgrade_signing_public_key =
+        Some("1111111111111111111111111111111111111111111111111111111111111111".to_string());
     config.runtime.key_source = "vault-transit".to_string();
     config.runtime.key_vault_url = Some("https://vault.internal".to_string());
     config.runtime.key_vault_token_env = Some("VAULT_TOKEN".to_string());
@@ -39,6 +42,32 @@ fn production_config_with_non_exportable_key() -> NodeConfig {
 fn test_default_config_valid() {
     let config = NodeConfig::default();
     assert!(validate_config(&config).is_ok());
+}
+
+#[test]
+fn nats_csv_survives_toml_and_cli_configuration_and_preserves_production_tls_policy() {
+    let csv = "nats://user:password@127.0.0.1:4222,nats://user:password@127.0.0.1:4223";
+    let mut config: NodeConfig = toml::from_str(&format!("[nats]\nurl={csv:?}\n")).unwrap();
+    assert_eq!(config.nats.url, csv);
+    assert!(validate_config(&config).is_ok());
+    let override_csv = "tls://node-a:4222,tls://node-b:4222";
+    config = apply_cli_overrides(
+        config,
+        &CliOverrides {
+            nats_url: Some(override_csv.into()),
+            ..Default::default()
+        },
+    );
+    assert_eq!(config.nats.url, override_csv);
+    assert!(validate_config(&config).is_ok());
+    let mut production = production_config_with_non_exportable_key();
+    production.nats.url = override_csv.into();
+    assert!(validate_config(&production).is_ok());
+    production.nats.url = "tls://node-a:4222,nats://node-b:4222".into();
+    assert!(validate_config(&production)
+        .unwrap_err()
+        .to_string()
+        .contains("tls:// NATS URL"));
 }
 
 #[test]
@@ -64,12 +93,30 @@ fn production_rejects_local_secret_defaults() {
     assert!(error.contains("runtime.key_source"));
     assert!(error.contains("nats.creds_file"));
     assert!(error.contains("tls:// NATS"));
+    assert!(error.contains("upgrade_signing_public_key"));
+    assert!(error.contains("nats.auth_hmac_key_env"));
 }
 
 #[test]
 fn production_accepts_non_exportable_external_key_policy() {
     let config = production_config_with_non_exportable_key();
     assert!(validate_config(&config).is_ok());
+}
+
+#[test]
+fn production_toml_template_passes_production_validation_with_real_secrets() {
+    let template = include_str!("../../../config/production.toml");
+    let mut config: NodeConfig =
+        toml::from_str(template).expect("config/production.toml must deserialize cleanly");
+    assert_eq!(config.node.environment, DeploymentEnvironment::Production);
+    // Replace documented placeholder secrets with valid 64-hex production credentials.
+    config.auth.read_token =
+        Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_string());
+    config.auth.write_token =
+        Some("fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210".to_string());
+    config.runtime.upgrade_signing_public_key =
+        Some("1111111111111111111111111111111111111111111111111111111111111111".to_string());
+    validate_config(&config).expect("config/production.toml should satisfy production validation");
 }
 
 #[test]
@@ -879,4 +926,23 @@ fn test_load_config_with_cli_overrides() {
     assert_eq!(config.node.node_id, "cli-node");
     assert_eq!(config.proxy.http_port, 3000);
     assert_eq!(config.logging.level, "trace");
+}
+
+#[test]
+fn network_admission_config_rejects_invalid_ranges_and_survives_overlay() {
+    let mut base = NodeConfig::default();
+    base.runtime.network_admission.protected_namespaces = vec!["agents".into()];
+    base.runtime.network_admission.denied_cidrs = vec!["172.20.0.0/24".into()];
+    let merged = merge_config(base, NodeConfig::default());
+    assert_eq!(
+        merged.runtime.network_admission.protected_namespaces,
+        vec!["agents"]
+    );
+    assert_eq!(
+        merged.runtime.network_admission.denied_cidrs,
+        vec!["172.20.0.0/24"]
+    );
+    let mut bad = merged;
+    bad.runtime.network_admission.denied_cidrs = vec!["not-a-cidr".into()];
+    assert!(validate_config(&bad).is_err());
 }

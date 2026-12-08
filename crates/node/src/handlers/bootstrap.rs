@@ -44,23 +44,6 @@ struct BootstrapSessionRecord {
     applied_at_ms: Option<u64>,
 }
 
-fn decode_plaintext_secret(envelope: &SecretTransportEnvelope) -> Result<String, PlatformError> {
-    if envelope.version != SecretTransportEnvelope::VERSION_1 {
-        return Err(PlatformError::messaging(format!(
-            "unsupported secret transport version {}",
-            envelope.version
-        )));
-    }
-
-    match &envelope.payload {
-        SecretTransportPayload::PlaintextUtf8V1 { value } => Ok(value.clone()),
-        other => Err(PlatformError::messaging(format!(
-            "unexpected secret payload variant for secret rotation: {:?}",
-            other
-        ))),
-    }
-}
-
 fn decrypt_node_transport_secret(
     keypair: &BootstrapKeyPair,
     envelope: &SecretTransportEnvelope,
@@ -121,7 +104,11 @@ pub(crate) async fn apply_secret_update<S: SecretProvider + ?Sized>(
     secret: &SecretTransportEnvelope,
 ) -> Result<(), PlatformError> {
     let plaintext = match &secret.payload {
-        SecretTransportPayload::PlaintextUtf8V1 { .. } => decode_plaintext_secret(secret)?,
+        SecretTransportPayload::PlaintextUtf8V1 { .. } => {
+            return Err(PlatformError::security(
+                "plaintext secret transport (PlaintextUtf8V1) is rejected; use NodeTransportCiphertextV1",
+            ));
+        }
         SecretTransportPayload::NodeTransportCiphertextV1 { .. } => {
             decrypt_node_transport_secret(transport_keypair, secret)?
         }
@@ -342,6 +329,21 @@ pub(crate) async fn handle_state_snapshot(
         return Ok(());
     }
 
+    // Validate and decrypt all snapshot secrets BEFORE mutating any persisted
+    // configs, routes, gateway policies, or API keys so a corrupt or forged
+    // secret entry aborts cleanly without leaving partial state.
+    let mut decrypted_secrets = Vec::with_capacity(encrypted_secrets.len());
+    for SecretTransportEntry {
+        app_id: app_id_str,
+        key,
+        envelope,
+    } in encrypted_secrets
+    {
+        let app_id = AppId::new_validate(&app_id_str).map_err(PlatformError::config_validation)?;
+        let plaintext = decrypt_bootstrap_secret(&bootstrap_state.keypair, &envelope)?;
+        decrypted_secrets.push((app_id, app_id_str, key, plaintext));
+    }
+
     for config in &configs {
         ctx.store.save_config(config)?;
     }
@@ -375,14 +377,7 @@ pub(crate) async fn handle_state_snapshot(
         }
     }
 
-    for SecretTransportEntry {
-        app_id: app_id_str,
-        key,
-        envelope,
-    } in encrypted_secrets
-    {
-        let app_id = AppId(app_id_str.clone());
-        let plaintext = decrypt_bootstrap_secret(&bootstrap_state.keypair, &envelope)?;
+    for (app_id, app_id_str, key, plaintext) in decrypted_secrets {
         ctx.secret_provider.set(&app_id, &key, &plaintext).await?;
         info!(app = app_id_str, key, "secret decrypted and stored");
     }

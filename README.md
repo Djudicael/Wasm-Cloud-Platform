@@ -14,43 +14,77 @@ This project targets Linux production environments. Windows is not a production 
 ## Core platform goals
 
 - **Low cold-start latency** via AOT-compiled Wasm artifacts and runtime caching
+- **WASI Preview 2 & Preview 3 runtime** (`wasmtime 51.0.1`, `wasm32-wasip2` and `wasm32-wasip3` components, async `wasi:http`/`wasi:sockets`, and `wasi-pg-client` PQ TLS)
+- **Post-Quantum Hybrid TLS** (`X25519MLKEM768`) enabled by default across platform TLS paths via `rustls` + `aws-lc-rs` (`prefer-post-quantum`)
 - **Fuel-based CPU accounting** for deterministic multi-tenant fairness
 - **Shared-nothing node architecture** with local `redb` persistence
-- **NATS control plane** for deploys, secrets, and cluster coordination
+- **NATS control plane & dedicated deploy ingress** (`wasm-deploy-ingress`) for signed remote URL/OCI deploys, HA artifact replication, secrets, and cluster coordination
 - **Pingora proxy** for North-South routing, TLS, rate limiting, and health checks
 - **Extended resource isolation** beyond fuel and memory, including I/O limits
 - **Zero-downtime deploys** with rolling upgrades and graceful drain
 
 ## Key concepts
 
-- **Wasm modules instead of containers**: lighter isolation, smaller memory footprint, architecture-neutral binaries.
+- **Wasm components instead of containers**: lighter isolation, smaller memory footprint, architecture-neutral `wasm32-wasip2` and `wasm32-wasip3` binaries.
 - **Fuel metering**: CPU usage is measured in Wasm instruction units, not wall-clock time.
 - **WASI environment injection**: app config and secrets are injected as environment variables.
 - **Per-node local persistence**: `redb` stores artifacts, configs, secrets, metrics, and routing data locally.
 - **Proxy + supervisor split**: Pingora handles incoming HTTP traffic, while the Supervisor manages instance lifecycle.
-- **Internal mesh gateway**: East-West traffic between services is transparently proxied with service-discovery-based namespace isolation and an embedded DNS stub — no external DNS required.
-- **eBPF kernel monitoring**: Sub-millisecond detection of failures, anomalies, and security incidents.
+- **Dedicated deploy ingress (`wasm-deploy-ingress`)**: control-plane ingress for remote URL/OCI deploys with pre-fetch signature policy validation (`ed25519`, `cosign-ed25519`, `sigstore-bundle`), digest verification, and JetStream-backed HA failover. Direct node `deploy_intent` calls are rejected when `wasm-node` runs in `production` mode.
+- **Internal mesh gateway**: East-West traffic between services is transparently proxied with node-local namespace isolation and an embedded DNS stub — no external DNS required.
+- **eBPF kernel monitoring**: Event-driven kernel signals across 7 compiled eBPF ELF objects (process lifecycle, TCP, file descriptors, memory pressure, disk I/O, syscalls, and node-local namespace identity). `wasm-node` discovers eBPF ELFs from `WASM_NODE_EBPF_DIR`, `<wasm-node-exe-dir>/ebpf/`, workspace build paths, or `/opt/wasm-node/ebpf/`.
+
+```mermaid
+flowchart LR
+    CI["CI / wasm-ctl (--ca-cert)"] -->|HTTPS + Bearer| Ingress["wasm-deploy-ingress"]
+    Ingress -->|Signed manifests + JetStream| NATS["NATS JetStream"]
+    NATS --> Node["wasm-node (--features ebpf)"]
+    Client["External Client"] -->|PQC Hybrid TLS X25519MLKEM768| Proxy["Pingora Proxy & API Gateway"]
+    Proxy --> Node
+    Node --> Wasm["Wasmtime 51 (WASI P2 / P3)"]
+    Node --> Mesh["Node-local Internal Gateway (.internal)"]
+    Node --> EBPF["7 eBPF ELF Objects (ebpf/)"]
+```
 
 ## Quick Start
 
+### Option A: Prebuilt full-feature release (Linux / WSL2)
+
+Tagged releases (`v*`) publish a verified `wasm-cloud-platform-release.tar.gz` bundle on GitHub Releases containing `wasm-node` built with `--features ebpf`, `wasm-ctl`, `wasm-deploy-ingress`, `hello-axum.wasm`, all 7 compiled eBPF ELF objects under `ebpf/`, `SHA256SUMS`, `RELEASE-MANIFEST.json`, SBOM, `security-audit.json`, and Sigstore/SLSA attestations:
+
 ```bash
-# Run Rust commands in Linux or WSL2. This checkout is under /mnt/d.
+# Verify and unpack a GitHub Release bundle
+sha256sum -c wasm-cloud-platform-release.tar.gz.sha256
+mkdir -p /opt/wasm-platform
+tar -xzf wasm-cloud-platform-release.tar.gz -C /opt/wasm-platform
+
+# wasm-node automatically discovers /opt/wasm-platform/ebpf/* next to the binary
+# (or override with WASM_NODE_EBPF_DIR=/path/to/ebpf)
+/opt/wasm-platform/wasm-node --config config/dev.toml
+```
+
+### Option B: Build from source (Linux / WSL2)
+
+```bash
+# Run Rust commands in Linux or WSL2 (pinned Rust 1.100.1 via rust-toolchain.toml).
+# When this checkout is under /mnt/<drive>, keep Cargo artifacts on the Linux filesystem:
 export CARGO_TARGET_DIR=/tmp/wasm-cloud-platform-target
 
-# Build the platform
-cargo build --release
+# Build the workspace (add --features ebpf + scripts/ebpf/build-ebpf.sh for full Linux eBPF support)
+cargo build --release --bin wasm-node --features ebpf --bin wasm-ctl --bin wasm-deploy-ingress
+bash scripts/ebpf/build-ebpf.sh
 
 # Start a single node
-$CARGO_TARGET_DIR/release/wasm-node --config config/dev.toml
+"$CARGO_TARGET_DIR/release/wasm-node" --config config/dev.toml
 
 # Deploy your first app
-wasm-ctl deploy \
+"$CARGO_TARGET_DIR/release/wasm-ctl" deploy \
   --app hello-world \
   --version v1 \
   --wasm hello-world.wasm
 
 # Check node health
-wasm-ctl node health
+"$CARGO_TARGET_DIR/release/wasm-ctl" node health
 
 # View metrics
 curl http://localhost:9090/metrics
@@ -81,6 +115,9 @@ The index routes to one operator guide per level, so each audience gets a concre
 
 ## Documentation
 
+- [Scoped application control](docs/scoped-application-control.md) for the
+  optional least-privilege application-control listener and restart fences
+
 - [`docs/README.md`](docs/README.md) is the complete user and operator manual index
 - [`docs/performance-benchmarks.md`](docs/performance-benchmarks.md) for the supported measurement paths, including the real platform cold-start benchmark
 
@@ -90,18 +127,23 @@ The index routes to one operator guide per level, so each audience gets a concre
 |-------|-------------|
 | [`docs/getting-started.md`](docs/getting-started.md) | Build, install, and run your first node |
 | [`docs/deployment-levels.md`](docs/deployment-levels.md) | Index for the graduated Linux deployment guides |
-| [`docs/deploying-applications.md`](docs/deploying-applications.md) | Deploy apps with manifests, public routes, security, and secrets |
+| [`docs/deploying-applications.md`](docs/deploying-applications.md) | Deploy WASI P2/P3 apps with manifests, public routes, security, and secrets |
+| [`docs/deploy-ingress-operations.md`](docs/deploy-ingress-operations.md) | Operate `wasm-deploy-ingress` for HA remote URL/OCI deploys, signature verification, and KEK/token rotation |
+| [`apps/README.md`](apps/README.md) | Example WASI Preview 2 and Preview 3 applications (`hello-axum`, `http-p3-probe`, `postgres-app`, gRPC) |
 | [`docs/grpc-compatibility.md`](docs/grpc-compatibility.md) | Current gRPC compatibility boundary: `wasi:http` components are validated for unary and streaming gRPC |
 | [`docs/internal-mesh.md`](docs/internal-mesh.md) | East-West communication, namespaces, and service discovery |
 | [`docs/nats-setup.md`](docs/nats-setup.md) | NATS deployment, clustering, security, and monitoring |
 | [`docs/full-stack-example.md`](docs/full-stack-example.md) | End-to-end example: 2 apps + database + auth |
 
-### Observability & Operations
+### Observability, Release & Operations
 
 | Guide | Description |
 |-------|-------------|
 | [`docs/observability.md`](docs/observability.md) | Metrics, logging, tracing, health checks, alerting, and SRE playbooks |
-| [`docs/ebpf.md`](docs/ebpf.md) | eBPF kernel monitoring, security incident detection, and automated recovery |
+| [`docs/ebpf.md`](docs/ebpf.md) | eBPF kernel monitoring, portable ELF discovery, security incident detection, and automated recovery |
+| [`docs/local-memory-isolation.md`](docs/local-memory-isolation.md) | Dedicated node cgroup setup and bounded local memory-isolation validation |
+| [`docs/vm-testbed/service-microvms.md`](docs/vm-testbed/service-microvms.md) | Local PostgreSQL, Vault Transit, RustFS, and observability service microVM rehearsals |
+| [`INFRA_IMPL/process/RELEASE_ARTIFACT_PROMOTION.md`](INFRA_IMPL/process/RELEASE_ARTIFACT_PROMOTION.md) | CI release bundle contents, GitHub Release publishing, verification, and promotion gates |
 
 ### Gateway Configuration
 
@@ -319,33 +361,49 @@ See `INFRA_IMPL/39_API_GATEWAY.md` for the full specification.
 
 ```
 .
-├── Cargo.toml                 # Workspace root
-├── config/                    # Example configurations
+├── Cargo.toml                 # Workspace root (Rust 1.100.1 via rust-toolchain.toml)
+├── apps/                      # Example WASI P2/P3 apps (hello-axum, http-p3-probe, postgres-app, gRPC)
+├── config/                    # Example configurations & Prometheus/Alertmanager rules
 │   ├── dev.toml
 │   ├── staging.toml
-│   └── production.toml
+│   ├── production.toml
+│   └── deploy-ingress.env.example
 ├── crates/                    # Rust workspace crates
-│   ├── common/               # Shared types and constants
-│   ├── ctl/                  # CLI tool (wasm-ctl)
-│   ├── ebpf-monitor/         # eBPF kernel monitoring
-│   ├── internal_gateway/     # East-West service mesh proxy
-│   ├── messaging/            # NATS integration
-│   ├── metrics/              # Prometheus metrics and OpenTelemetry
-│   ├── node/                 # Node entrypoint (wasm-node)
-│   ├── proxy/                # Pingora HTTP proxy + API Gateway
-│   ├── runtime/              # Wasmtime integration, virtual DNS
-│   ├── storage/              # redb persistence layer
-│   └── supervisor/           # Instance lifecycle management
-├── docs/                      # Platform documentation
+│   ├── billing/              # Usage accounting and tamper-evident billing ledger
+│   ├── common/               # Shared types, auth/policy models, and PQC TLS helpers
+│   ├── config/               # Layered TOML/env config loader and production validator
+│   ├── ctl/                  # Operator CLI tool (wasm-ctl)
+│   ├── deploy-ingress/       # Control-plane remote artifact ingress (wasm-deploy-ingress)
+│   ├── e2e/                  # End-to-end integration and chaos test suite
+│   ├── ebpf-monitor/         # eBPF kernel monitoring loader + 7 BPF programs (bpf/)
+│   ├── internal_gateway/     # Node-local East-West service mesh proxy
+│   ├── messaging/            # NATS / JetStream control-plane integration
+│   ├── metrics/              # Prometheus metrics and OpenTelemetry export
+│   ├── node/                 # Node daemon entrypoint (wasm-node)
+│   ├── proxy/                # Pingora HTTP/PQC-TLS proxy + API Gateway
+│   ├── runtime/              # Wasmtime 51 WASI P2/P3 host, policy enforcement, virtual DNS
+│   ├── secrets/              # Envelope encryption, bootstrap crypto, KMS/Vault providers
+│   ├── storage/              # redb persistence layer and artifact server
+│   ├── supervisor/           # Instance lifecycle management and policy gate
+│   └── vm-testbed/           # Firecracker microVM rehearsal harness
+├── docs/                      # Primary operator and user manual
+│   ├── README.md             # Full documentation index
+│   ├── deployment-levels.md  # Graduated Linux deployment guides (Levels 0–4)
 │   ├── getting-started.md
 │   ├── deploying-applications.md
+│   ├── deploy-ingress-operations.md
 │   ├── internal-mesh.md
+│   ├── local-memory-isolation.md
 │   ├── nats-setup.md
 │   ├── full-stack-example.md
 │   ├── observability.md
 │   ├── ebpf.md
-│   └── gateway/
-├── INFRA_IMPL/                # Design documents (reference)
+│   ├── scoped-application-control.md
+│   ├── performance-benchmarks.md
+│   ├── gateway/
+│   └── vm-testbed/
+├── scripts/                   # Release staging/verification, eBPF build, and VM rehearsal scripts
+├── INFRA_IMPL/                # Design specifications and production-validation procedures
 └── README.md                  # This file
 ```
 

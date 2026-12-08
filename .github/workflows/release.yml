@@ -6,11 +6,7 @@ on:
       - "v*"
   workflow_dispatch:
 
-permissions:
-  contents: read
-  id-token: write
-  attestations: write
-  artifact-metadata: write
+permissions: {}
 
 concurrency:
   group: release-${{ github.workflow }}-${{ github.ref }}
@@ -26,6 +22,15 @@ jobs:
   release-artifacts:
     name: Build, attest, and verify release artifacts
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+      artifact-metadata: write
+    outputs:
+      build_git_sha: ${{ steps.identity.outputs.build_git_sha }}
+      release_ref: ${{ steps.identity.outputs.release_ref }}
+      promotion_mode: ${{ steps.identity.outputs.promotion_mode }}
     steps:
       - name: Checkout exact source ref
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
@@ -34,6 +39,7 @@ jobs:
           fetch-depth: 0
 
       - name: Resolve immutable release identity
+        id: identity
         shell: bash
         run: |
           set -euo pipefail
@@ -57,12 +63,17 @@ jobs:
             echo "PROMOTION_MODE=$promotion_mode"
             echo "SOURCE_DATE_EPOCH=$source_epoch"
           } >> "$GITHUB_ENV"
+          {
+            echo "build_git_sha=$build_sha"
+            echo "release_ref=$release_ref"
+            echo "promotion_mode=$promotion_mode"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Install pinned Rust toolchain
         uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9
         with:
-          toolchain: 1.98.1
-          targets: wasm32-wasip2
+          toolchain: 1.100.1
+          targets: wasm32-wasip2, wasm32-wasip3
 
       - name: Cache dependencies
         uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
@@ -179,7 +190,7 @@ jobs:
               --predicate-type https://spdx.dev/Document/v2.3
           done < <(awk '{print $2}' release-artifacts/SHA256SUMS)
 
-      - name: Upload immutable candidate evidence
+      - name: Upload immutable release evidence
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: wasm-cloud-platform-${{ env.PROMOTION_MODE }}-${{ env.BUILD_GIT_SHA }}
@@ -189,3 +200,69 @@ jobs:
             wasm-cloud-platform-release.tar.gz
             release-artifacts/
             release-attestations/
+
+  publish-release:
+    name: Publish verified GitHub Release
+    needs: release-artifacts
+    if: >-
+      github.event_name == 'push'
+      && startsWith(github.ref, 'refs/tags/v')
+      && needs.release-artifacts.outputs.promotion_mode == 'promotion'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - name: Checkout exact source ref
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          ref: ${{ needs.release-artifacts.outputs.build_git_sha }}
+
+      - name: Download and re-verify promotion bundle
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUILD_GIT_SHA: ${{ needs.release-artifacts.outputs.build_git_sha }}
+          RELEASE_REF: ${{ needs.release-artifacts.outputs.release_ref }}
+        run: |
+          set -euo pipefail
+          rm -rf downloaded-release
+          gh run download "$GITHUB_RUN_ID" \
+            --repo "$GITHUB_REPOSITORY" \
+            --name "wasm-cloud-platform-promotion-${BUILD_GIT_SHA}" \
+            --dir downloaded-release
+          bash scripts/verify-release-bundle.sh \
+            downloaded-release/wasm-cloud-platform-release.tar.gz \
+            "$BUILD_GIT_SHA" "$RELEASE_REF" promotion
+          (
+            cd downloaded-release
+            sha256sum wasm-cloud-platform-release.tar.gz > wasm-cloud-platform-release.tar.gz.sha256
+          )
+
+      - name: Publish GitHub Release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_REF: ${{ needs.release-artifacts.outputs.release_ref }}
+        run: |
+          set -euo pipefail
+          assets=(
+            downloaded-release/wasm-cloud-platform-release.tar.gz
+            downloaded-release/wasm-cloud-platform-release.tar.gz.sha256
+            downloaded-release/release-artifacts/SHA256SUMS
+            downloaded-release/release-artifacts/RELEASE-MANIFEST.json
+            downloaded-release/release-artifacts/sbom.spdx.json
+            downloaded-release/release-artifacts/security-audit.json
+            downloaded-release/release-attestations/artifacts-provenance.jsonl
+            downloaded-release/release-attestations/artifacts-sbom.jsonl
+            downloaded-release/release-attestations/release-bundle-provenance.jsonl
+          )
+          if gh release view "$RELEASE_REF" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_REF" "${assets[@]}" \
+              --repo "$GITHUB_REPOSITORY" \
+              --clobber
+          else
+            gh release create "$RELEASE_REF" "${assets[@]}" \
+              --repo "$GITHUB_REPOSITORY" \
+              --verify-tag \
+              --title "Wasm Cloud Platform $RELEASE_REF" \
+              --generate-notes
+          fi

@@ -4,19 +4,31 @@
 //! which are enforced at the WASI host layer.
 
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::path::{Component, Path};
+mod network_profiles;
+pub use network_profiles::{
+    canonical_http_host, is_mesh_address, is_mesh_http_host, is_reserved_or_metadata_ip,
+    NetworkAdmissionConfig, NetworkProfile,
+};
 
 /// Network policy for a single Wasm app instance.
 /// Enforced at the WASI host layer before any network operation.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct NetworkPolicy {
+    #[serde(default)]
+    pub profile: Option<NetworkProfile>,
+    #[serde(default)]
+    pub allowed_http_hosts: Vec<String>,
+    #[serde(default)]
+    pub allowed_tcp_endpoints: Vec<std::net::SocketAddr>,
     /// Allow outbound TCP connections.
     pub allow_outbound_tcp: bool,
 
     /// Allow outbound UDP.
     pub allow_outbound_udp: bool,
 
-    /// Allow DNS resolution (IP name lookup).
+    /// Allow raw WASI DNS resolution. Restrictive profiles disable this;
+    /// egress-allowlist separately resolves only approved HTTP hostnames.
     pub allow_dns: bool,
 
     /// Allowed destination CIDRs for outbound connections.
@@ -46,6 +58,9 @@ pub struct NetworkPolicy {
 impl Default for NetworkPolicy {
     fn default() -> Self {
         NetworkPolicy {
+            profile: None,
+            allowed_http_hosts: Vec::new(),
+            allowed_tcp_endpoints: Vec::new(),
             allow_outbound_tcp: true,
             allow_outbound_udp: false,
             allow_dns: true,
@@ -118,6 +133,10 @@ pub struct PolicyConfig {
 /// All fields are optional — None means "use the platform default".
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub struct NetworkPolicyConfig {
+    #[serde(default)]
+    pub profile: Option<NetworkProfile>,
+    pub allowed_http_hosts: Option<Vec<String>>,
+    pub allowed_tcp_endpoints: Option<Vec<String>>,
     pub allow_outbound_tcp: Option<bool>,
     pub allow_outbound_udp: Option<bool>,
     pub allow_dns: Option<bool>,
@@ -146,10 +165,19 @@ impl PolicyConfig {
     /// Validates CIDR strings and policy constraints. Returns an error if
     /// any CIDR is malformed or if required limits are zero.
     pub fn resolve(&self, assigned_port: u16) -> Result<InstancePolicy, String> {
-        let net_default = NetworkPolicy::default();
+        let mut net_default = NetworkPolicy::default();
+        if let Some(profile) = self.network.as_ref().and_then(|net| net.profile) {
+            net_default.profile = Some(profile);
+            net_default.allow_dns = false;
+            net_default.allow_outbound_tcp = profile != NetworkProfile::Isolated;
+            net_default.max_egress_bytes = 16 * 1024 * 1024;
+            if profile == NetworkProfile::MeshOnly {
+                net_default.allowed_cidrs = vec!["127.0.0.1/32".into()];
+            }
+        }
         let fs_default = FilesystemPolicy::default();
 
-        let network = match &self.network {
+        let mut network = match &self.network {
             Some(cfg) => {
                 // Validate CIDR strings before using them
                 if let Some(ref cidrs) = cfg.allowed_cidrs {
@@ -165,6 +193,26 @@ impl PolicyConfig {
                     }
                 }
                 NetworkPolicy {
+                    profile: cfg.profile,
+                    allowed_http_hosts: cfg.allowed_http_hosts.clone().unwrap_or_default(),
+                    allowed_tcp_endpoints: cfg
+                        .allowed_tcp_endpoints
+                        .as_deref()
+                        .unwrap_or_default()
+                        .iter()
+                        .map(|endpoint| {
+                            let address: std::net::SocketAddr = endpoint.parse().map_err(|_| {
+                                format!("invalid TCP endpoint literal: {endpoint:?}")
+                            })?;
+                            if address.port() == 0 {
+                                return Err("TCP endpoint port must be nonzero".into());
+                            }
+                            Ok(std::net::SocketAddr::new(
+                                address.ip().to_canonical(),
+                                address.port(),
+                            ))
+                        })
+                        .collect::<Result<_, String>>()?,
                     allow_outbound_tcp: cfg
                         .allow_outbound_tcp
                         .unwrap_or(net_default.allow_outbound_tcp),
@@ -190,6 +238,7 @@ impl PolicyConfig {
                 ..net_default
             },
         };
+        network.validate_profile()?;
 
         let filesystem = match &self.filesystem {
             Some(cfg) => {
@@ -234,18 +283,111 @@ impl PolicyConfig {
     }
 }
 
-fn validate_filesystem_policy(filesystem: &FilesystemPolicy) -> Result<(), String> {
-    for path in &filesystem.allowed_paths {
-        let trimmed = path.trim();
-        if trimmed.is_empty() {
-            return Err("allowed_paths cannot contain empty entries".to_string());
-        }
-        if !Path::new(trimmed).is_absolute() {
+const SENSITIVE_HOST_ROOTS: &[&str] = &[
+    "/proc", "/sys", "/etc", "/dev", "/boot", "/root", "/run", "/var/run",
+];
+
+fn is_sensitive_host_path(path: &Path) -> bool {
+    if path == Path::new("/") {
+        return true;
+    }
+    SENSITIVE_HOST_ROOTS.iter().any(|root| {
+        let root_path = Path::new(root);
+        path == root_path || path.starts_with(root_path)
+    })
+}
+
+/// Validate a single host directory intended for WASI preopen.
+///
+/// Rejects empty paths, relative paths, `..` traversal components, null bytes,
+/// sensitive system roots (`/`, `/proc`, `/sys`, `/etc`, `/dev`, `/boot`, `/root`,
+/// `/run`, `/var/run`), and symlinks (when the path exists on disk).
+pub fn validate_preopen_path(raw_path: &str) -> Result<(), String> {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() {
+        return Err("allowed_paths cannot contain empty entries".to_string());
+    }
+    if trimmed.contains('\0') {
+        return Err("allowed_paths cannot contain NUL bytes".to_string());
+    }
+    let path = Path::new(trimmed);
+    if !path.is_absolute() {
+        return Err(format!(
+            "allowed_paths must use absolute host paths: {:?}",
+            raw_path
+        ));
+    }
+    for component in path.components() {
+        if matches!(component, Component::ParentDir) {
             return Err(format!(
-                "allowed_paths must use absolute host paths: {:?}",
-                path
+                "allowed_paths must not contain '..' traversal components: {:?}",
+                raw_path
             ));
         }
+    }
+    if is_sensitive_host_path(path) {
+        return Err(format!(
+            "allowed_paths prohibits sensitive host root path: {:?}",
+            raw_path
+        ));
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "allowed_paths must not target a symlink: {:?}",
+                raw_path
+            ));
+        }
+        if let Ok(canonical) = std::fs::canonicalize(path) {
+            if is_sensitive_host_path(&canonical) {
+                return Err(format!(
+                    "allowed_paths canonicalizes to a sensitive host root: {:?}",
+                    raw_path
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Validate a host directory intended for WASI preopen and, when the node
+/// defines `allowed_roots`, require that both the requested path and its
+/// canonicalized target (if present on disk) reside under one of those roots.
+pub fn validate_preopen_path_under_roots(
+    raw_path: &str,
+    allowed_roots: &[String],
+) -> Result<(), String> {
+    validate_preopen_path(raw_path)?;
+    if allowed_roots.is_empty() {
+        return Ok(());
+    }
+    let path = Path::new(raw_path.trim());
+    let under_any = |candidate: &Path| {
+        allowed_roots.iter().any(|root| {
+            let root_path = Path::new(root.trim());
+            candidate == root_path || candidate.starts_with(root_path)
+        })
+    };
+    if !under_any(path) {
+        return Err(format!(
+            "allowed_paths entry {:?} is outside node allowed_preopen_roots",
+            raw_path
+        ));
+    }
+    if let Ok(canonical) = std::fs::canonicalize(path) {
+        if !under_any(&canonical) {
+            return Err(format!(
+                "allowed_paths entry {:?} canonicalizes outside node allowed_preopen_roots",
+                raw_path
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_filesystem_policy(filesystem: &FilesystemPolicy) -> Result<(), String> {
+    for path in &filesystem.allowed_paths {
+        validate_preopen_path(path)?;
     }
 
     let has_writable_preopen = !filesystem.allowed_paths.is_empty()
@@ -282,7 +424,7 @@ pub enum PolicyProfile {
     StaticSite,
     /// Database proxy: inbound allowed, outbound TCP to database CIDRs only.
     DatabaseProxy,
-    /// Unrestricted: everything allowed (for trusted internal apps).
+    /// Unrestricted: broad network allowed for trusted internal apps; filesystem preopens remain explicit.
     Unrestricted,
 }
 
@@ -292,6 +434,9 @@ impl PolicyProfile {
         match self {
             PolicyProfile::HttpApi => PolicyConfig {
                 network: Some(NetworkPolicyConfig {
+                    profile: None,
+                    allowed_http_hosts: None,
+                    allowed_tcp_endpoints: None,
                     allow_outbound_tcp: Some(true),
                     allow_outbound_udp: Some(false),
                     allow_dns: Some(true),
@@ -312,6 +457,9 @@ impl PolicyProfile {
             },
             PolicyProfile::BackgroundWorker => PolicyConfig {
                 network: Some(NetworkPolicyConfig {
+                    profile: None,
+                    allowed_http_hosts: None,
+                    allowed_tcp_endpoints: None,
                     allow_outbound_tcp: Some(true),
                     allow_outbound_udp: Some(false),
                     allow_dns: Some(true),
@@ -332,6 +480,9 @@ impl PolicyProfile {
             },
             PolicyProfile::StaticSite => PolicyConfig {
                 network: Some(NetworkPolicyConfig {
+                    profile: None,
+                    allowed_http_hosts: None,
+                    allowed_tcp_endpoints: None,
                     allow_outbound_tcp: Some(false),
                     allow_outbound_udp: Some(false),
                     allow_dns: Some(false),
@@ -352,6 +503,9 @@ impl PolicyProfile {
             },
             PolicyProfile::DatabaseProxy => PolicyConfig {
                 network: Some(NetworkPolicyConfig {
+                    profile: None,
+                    allowed_http_hosts: None,
+                    allowed_tcp_endpoints: None,
                     allow_outbound_tcp: Some(true),
                     allow_outbound_udp: Some(false),
                     allow_dns: Some(true),
@@ -376,6 +530,9 @@ impl PolicyProfile {
             },
             PolicyProfile::Unrestricted => PolicyConfig {
                 network: Some(NetworkPolicyConfig {
+                    profile: None,
+                    allowed_http_hosts: None,
+                    allowed_tcp_endpoints: None,
                     allow_outbound_tcp: Some(true),
                     allow_outbound_udp: Some(true),
                     allow_dns: Some(true),
@@ -391,7 +548,8 @@ impl PolicyProfile {
                     max_fs_read_bytes: Some(0),
                     allow_file_create: Some(true),
                     allow_file_delete: Some(true),
-                    allowed_paths: Some(vec!["/".to_string()]),
+                    // Never preopen host root "/" by default; operators must supply explicit paths.
+                    allowed_paths: Some(Vec::new()),
                 }),
             },
         }
@@ -434,6 +592,9 @@ mod tests {
     fn test_resolve_rejects_zero_max_connections() {
         let config = PolicyConfig {
             network: Some(NetworkPolicyConfig {
+                profile: None,
+                allowed_http_hosts: None,
+                allowed_tcp_endpoints: None,
                 allow_outbound_tcp: Some(true),
                 allow_outbound_udp: None,
                 allow_dns: None,
@@ -474,6 +635,9 @@ mod tests {
     fn test_resolve_rejects_invalid_cidr() {
         let config = PolicyConfig {
             network: Some(NetworkPolicyConfig {
+                profile: None,
+                allowed_http_hosts: None,
+                allowed_tcp_endpoints: None,
                 allow_outbound_tcp: Some(true),
                 allow_outbound_udp: None,
                 allow_dns: None,
@@ -531,6 +695,9 @@ mod tests {
     fn test_policy_config_resolve_with_overrides() {
         let config = PolicyConfig {
             network: Some(NetworkPolicyConfig {
+                profile: None,
+                allowed_http_hosts: None,
+                allowed_tcp_endpoints: None,
                 allow_outbound_tcp: Some(false),
                 allow_outbound_udp: Some(true),
                 allow_dns: Some(false),
@@ -654,6 +821,27 @@ mod tests {
     }
 
     #[test]
+    fn test_resolve_rejects_sensitive_and_traversal_paths() {
+        for forbidden in ["/", "/etc", "/etc/passwd", "/proc", "/sys", "/tmp/../etc"] {
+            let config = PolicyConfig {
+                network: None,
+                filesystem: Some(FilesystemPolicyConfig {
+                    max_open_fds: None,
+                    max_fs_write_bytes: Some(0),
+                    max_fs_read_bytes: Some(0),
+                    allow_file_create: Some(false),
+                    allow_file_delete: Some(false),
+                    allowed_paths: Some(vec![forbidden.to_string()]),
+                }),
+            };
+            assert!(
+                config.resolve(8080).is_err(),
+                "{forbidden} should be rejected"
+            );
+        }
+    }
+
+    #[test]
     fn test_resolve_accepts_explicit_writable_absolute_path() {
         let config = PolicyConfig {
             network: None,
@@ -726,6 +914,6 @@ mod tests {
         assert_eq!(filesystem.max_fs_read_bytes, Some(0));
         assert_eq!(filesystem.allow_file_create, Some(true));
         assert_eq!(filesystem.allow_file_delete, Some(true));
-        assert_eq!(filesystem.allowed_paths, Some(vec!["/".to_string()]));
+        assert_eq!(filesystem.allowed_paths, Some(Vec::new()));
     }
 }

@@ -2,6 +2,70 @@ use super::*;
 use crate::rate_limiter::RateLimiter;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+fn admission_proxy(called: Arc<AtomicBool>, fence_during_start: bool) -> WasmProxy {
+    let signal = crate::backpressure::BackpressureSignal::new();
+    let cold_signal = signal.clone();
+    WasmProxy {
+        router: Arc::new(HostRouter::default()),
+        upstream: Arc::new(UpstreamRegistry::default()),
+        rate_limiter: Arc::new(RateLimiter::new(Default::default())),
+        backpressure: signal,
+        node_table: Arc::new(NodeLoadTable::default()),
+        local_node_id: "admission-test".into(),
+        metrics: None,
+        gateway: Arc::new(Gateway::new(None)),
+        cold_start: Arc::new(move |_| {
+            let called = called.clone();
+            let signal = cold_signal.clone();
+            Box::pin(async move {
+                called.store(true, Ordering::SeqCst);
+                if fence_during_start {
+                    signal.set_operator_cordoned(true);
+                }
+                None
+            })
+        }),
+        max_body_size_bytes: DEFAULT_MAX_BODY_SIZE_BYTES,
+    }
+}
+
+#[tokio::test]
+async fn cordon_preserves_warm_upstream_but_blocks_cold_admission() {
+    let called = Arc::new(AtomicBool::new(false));
+    let proxy = admission_proxy(called.clone(), false);
+    proxy.backpressure.set_operator_cordoned(true);
+    let app = AppId("agents/probe:v1".into());
+    assert_eq!(
+        proxy.select_upstream(&app).await.unwrap_err(),
+        upstream_selection::SelectionError::AdmissionFenced
+    );
+    assert!(!called.load(Ordering::SeqCst));
+    let endpoint = crate::upstream::UpstreamEndpoint {
+        addr: "127.0.0.1:18001".parse().unwrap(),
+        h2c: false,
+    };
+    proxy.upstream.add(&app, endpoint).await;
+    assert_eq!(proxy.select_upstream(&app).await.unwrap(), endpoint);
+    assert!(!called.load(Ordering::SeqCst));
+}
+
+#[tokio::test]
+async fn unknown_cold_failure_and_concurrent_cordon_remain_distinct() {
+    let app = AppId("agents/probe:v1".into());
+    let called = Arc::new(AtomicBool::new(false));
+    let proxy = admission_proxy(called.clone(), false);
+    assert_eq!(
+        proxy.select_upstream(&app).await.unwrap_err(),
+        upstream_selection::SelectionError::NoUpstream
+    );
+    assert!(called.load(Ordering::SeqCst));
+    let proxy = admission_proxy(Arc::new(AtomicBool::new(false)), true);
+    assert_eq!(
+        proxy.select_upstream(&app).await.unwrap_err(),
+        upstream_selection::SelectionError::AdmissionFenced
+    );
+}
+
 #[test]
 fn strip_uri_prefix_handles_path_and_query_independently() {
     let cases = [
@@ -65,6 +129,12 @@ fn untrusted_platform_identity_and_trace_headers_are_removed() {
     let mut request = RequestHeader::build("GET", b"/", None).unwrap();
     for (name, value) in [
         ("x-app-id", "attacker-app"),
+        ("x-source-app", "attacker-source"),
+        ("x-source-namespace", "attacker-namespace"),
+        ("x-user-id", "attacker-user"),
+        ("x-user-email", "attacker@example.com"),
+        ("x-user-roles", "admin"),
+        ("x-user-custom", "attacker-extension"),
         ("x-trace-id", "attacker-trace"),
         (
             "traceparent",
@@ -79,7 +149,18 @@ fn untrusted_platform_identity_and_trace_headers_are_removed() {
 
     super::forwarding::remove_untrusted_platform_headers(&mut request);
 
-    for name in ["x-app-id", "x-trace-id", "traceparent", "tracestate"] {
+    for name in [
+        "x-app-id",
+        "x-trace-id",
+        "traceparent",
+        "tracestate",
+        "x-source-app",
+        "x-source-namespace",
+        "x-user-id",
+        "x-user-email",
+        "x-user-roles",
+        "x-user-custom",
+    ] {
         assert!(
             request.headers.get(name).is_none(),
             "{name} must be removed"
@@ -207,4 +288,48 @@ async fn test_select_upstream_prefers_remote_proxy_when_local_node_is_overloaded
         !cold_start_triggered.load(Ordering::SeqCst),
         "local cold start should not run when an eligible remote node exists"
     );
+}
+
+#[test]
+fn edge_forwards_verified_identity_without_a_route_transform() {
+    use pingora::http::RequestHeader;
+    for authenticated in [false, true] {
+        let mut ctx = RequestCtx {
+            app_id: Some(AppId("target:v1".into())),
+            upstream_addr: None,
+            start: std::time::Instant::now(),
+            strip_prefix: false,
+            matched_prefix: None,
+            normalized_path: None,
+            body_bytes_received: 0,
+            trace_id: None,
+            request_span: tracing::Span::none(),
+            route_config: Some(crate::gateway::config::GatewayRouteConfig::default()),
+            circuit_admission: None,
+            circuit_response_status: None,
+            user_identity: authenticated.then(|| crate::gateway::oidc::UserIdentity {
+                sub: "verified-user".into(),
+                email: None,
+                roles: vec![],
+                raw_claims: serde_json::json!({}),
+            }),
+        };
+        let mut request = RequestHeader::build("GET", b"/", None).unwrap();
+        for name in ["X-User-Id", "X-User-Email", "X-User-Roles", "X-Source-App"] {
+            request.append_header(name, "forged").unwrap();
+            request.append_header(name, "duplicate").unwrap();
+        }
+        super::forwarding::upstream_request_filter(&mut request, &mut ctx).unwrap();
+        assert_eq!(request.headers["x-app-id"], "target:v1");
+        assert_eq!(
+            request.headers.get_all("x-user-id").iter().count(),
+            usize::from(authenticated)
+        );
+        if authenticated {
+            assert_eq!(request.headers["x-user-id"], "verified-user");
+        }
+        for name in ["x-user-email", "x-user-roles", "x-source-app"] {
+            assert!(!request.headers.contains_key(name));
+        }
+    }
 }

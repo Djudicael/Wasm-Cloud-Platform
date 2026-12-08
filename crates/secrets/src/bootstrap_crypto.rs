@@ -3,15 +3,37 @@
 //!
 //! When a new node joins, it generates an ephemeral X25519 keypair and sends
 //! the public key in the NodeJoined event. The existing node encrypts secrets
-//! using this public key (via ECDH + ChaCha20Poly1305) so that only the new
-//! node can decrypt them.
+//! using this public key (via ECDH + HKDF-SHA256 + ChaCha20Poly1305) so that
+//! only the new node can decrypt them.
 
 use chacha20poly1305::{
     aead::{Aead, Generate, KeyInit},
     ChaCha20Poly1305, Nonce,
 };
 use common::error::PlatformError;
+use hkdf::Hkdf;
+use sha2::Sha256;
 use x25519_dalek::{EphemeralSecret, PublicKey, StaticSecret};
+use zeroize::Zeroizing;
+
+const BOOTSTRAP_KDF_INFO: &[u8] = b"wcp-bootstrap-x25519-chacha20poly1305-v2";
+
+/// Derive a 32-byte ChaCha20-Poly1305 key via HKDF-SHA256 bound to both public keys.
+fn derive_transport_key(
+    shared_secret: &[u8; 32],
+    ephemeral_public: &[u8; 32],
+    recipient_public: &[u8; 32],
+) -> Result<Zeroizing<[u8; 32]>, PlatformError> {
+    let mut salt = [0u8; 64];
+    salt[..32].copy_from_slice(ephemeral_public);
+    salt[32..].copy_from_slice(recipient_public);
+
+    let hk = Hkdf::<Sha256>::new(Some(&salt), shared_secret);
+    let mut okm = Zeroizing::new([0u8; 32]);
+    hk.expand(BOOTSTRAP_KDF_INFO, okm.as_mut())
+        .map_err(|_| PlatformError::encryption("HKDF expansion failed"))?;
+    Ok(okm)
+}
 
 /// X25519 keypair for bootstrap secret transfer.
 /// Uses StaticSecret (not Ephemeral) so we can decrypt multiple times.
@@ -37,8 +59,8 @@ impl BootstrapKeyPair {
     /// Decrypt ciphertext that was encrypted FOR our public key.
     /// The ciphertext format is: [ephemeral_pubkey(32) | nonce(12) | ciphertext]
     ///
-    /// Returns an error if the ciphertext is malformed or decryption fails,
-    /// rather than silently returning an empty vector.
+    /// Returns an error if the ciphertext is malformed, uses a low-order peer
+    /// key, or decryption fails.
     pub fn decrypt(&self, ciphertext: &[u8]) -> Result<Vec<u8>, PlatformError> {
         if ciphertext.len() < 32 + 12 {
             return Err(PlatformError::encryption(format!(
@@ -54,7 +76,19 @@ impl BootstrapKeyPair {
 
         // Derive shared secret using our private key and their ephemeral public key
         let shared = self.secret.diffie_hellman(&ephemeral_public);
-        let cipher = ChaCha20Poly1305::new(shared.as_bytes().into());
+        if !shared.was_contributory() {
+            return Err(PlatformError::encryption(
+                "Rejected non-contributory / low-order X25519 peer public key",
+            ));
+        }
+
+        let key = derive_transport_key(
+            shared.as_bytes(),
+            ephemeral_public.as_bytes(),
+            self.public.as_bytes(),
+        )?;
+        let cipher = ChaCha20Poly1305::new_from_slice(&key[..])
+            .map_err(|_| PlatformError::encryption("Invalid derived transport key length"))?;
 
         // Extract nonce and ciphertext
         let nonce = Nonce::try_from(&ciphertext[32..44])
@@ -75,11 +109,11 @@ impl BootstrapKeyPair {
 }
 
 /// Encrypt plaintext for a peer's public key.
-/// Uses ephemeral ECDH + ChaCha20Poly1305.
+/// Uses ephemeral ECDH + HKDF-SHA256 + ChaCha20Poly1305.
 /// Output format: [ephemeral_pubkey(32) | nonce(12) | ciphertext]
 ///
-/// Returns an error if the peer public key is invalid or encryption fails,
-/// rather than silently returning an empty vector.
+/// Returns an error if the peer public key is invalid, non-contributory, or
+/// encryption fails.
 pub fn encrypt_for_peer(
     peer_public_bytes: &[u8],
     plaintext: &[u8],
@@ -94,7 +128,19 @@ pub fn encrypt_for_peer(
         })?);
 
     let shared = ephemeral.diffie_hellman(&peer_public);
-    let cipher = ChaCha20Poly1305::new(shared.as_bytes().into());
+    if !shared.was_contributory() {
+        return Err(PlatformError::encryption(
+            "Rejected non-contributory / low-order X25519 peer public key",
+        ));
+    }
+
+    let key = derive_transport_key(
+        shared.as_bytes(),
+        ephemeral_public.as_bytes(),
+        peer_public.as_bytes(),
+    )?;
+    let cipher = ChaCha20Poly1305::new_from_slice(&key[..])
+        .map_err(|_| PlatformError::encryption("Invalid derived transport key length"))?;
     let nonce = Nonce::generate();
 
     // Prepend ephemeral public key so receiver can derive the shared secret
@@ -142,6 +188,18 @@ mod tests {
 
         assert_eq!(&plain1, msg1);
         assert_eq!(&plain2, msg2);
+    }
+
+    #[test]
+    fn test_rejects_low_order_all_zero_peer_key() {
+        let zero_key = [0u8; 32];
+        let err = encrypt_for_peer(&zero_key, b"secret").unwrap_err();
+        assert!(err.to_string().contains("non-contributory"));
+
+        let receiver = BootstrapKeyPair::generate();
+        let forged = vec![0u8; 64]; // ephemeral pubkey is all-zero
+        let err = receiver.decrypt(&forged).unwrap_err();
+        assert!(err.to_string().contains("non-contributory"));
     }
 
     #[test]

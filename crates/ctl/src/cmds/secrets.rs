@@ -105,6 +105,22 @@ async fn load_cluster_node_registry(
     http: &reqwest::Client,
     node_api: &str,
 ) -> Result<ClusterNodeRegistryResponse> {
+    if let Ok(parsed) = reqwest::Url::parse(node_api) {
+        let is_loopback = parsed.host_str().is_some_and(|host| {
+            let trimmed = host.trim_start_matches('[').trim_end_matches(']');
+            trimmed.eq_ignore_ascii_case("localhost")
+                || trimmed
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback())
+        });
+        if parsed.scheme() != "https" && !is_loopback {
+            eprintln!(
+                "warning: fetching node secret-transport public keys over plaintext {} ({}); use https:// with --ca-cert outside loopback",
+                parsed.scheme(),
+                node_api
+            );
+        }
+    }
     let registry_url = format!("{}/admin/cluster/nodes", node_api.trim_end_matches('/'));
     let response = http.get(&registry_url).send().await?;
     if !response.status().is_success() {

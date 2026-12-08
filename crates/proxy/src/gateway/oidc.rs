@@ -1,10 +1,54 @@
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::net::IpAddr;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tokio::sync::RwLock;
 
 use super::GatewayError;
 
 pub use common::types::OidcConfig;
+
+/// Minimum interval between on-demand JWKS refreshes triggered by an unknown `kid`.
+const UNKNOWN_KID_REFRESH_COOLDOWN: Duration = Duration::from_secs(10);
+
+/// Validate an OIDC discovery or JWKS URL.
+///
+/// Requires `https://` for all non-loopback hosts so JWKS material cannot be
+/// tampered with on the wire; permits `http://` only for loopback hosts
+/// (`localhost`, `127.0.0.1`, `::1`) for local development and tests.
+fn validate_oidc_url(raw: &str, label: &str) -> Result<reqwest::Url, GatewayError> {
+    let url = reqwest::Url::parse(raw)
+        .map_err(|e| GatewayError::Oidc(format!("invalid {label} URL: {e}")))?;
+
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(GatewayError::Oidc(format!(
+            "{label} URL must not contain embedded credentials"
+        )));
+    }
+
+    let host = url
+        .host_str()
+        .ok_or_else(|| GatewayError::Oidc(format!("{label} URL missing host")))?;
+
+    match url.scheme() {
+        "https" => Ok(url),
+        "http" => {
+            let trimmed = host.trim_start_matches('[').trim_end_matches(']');
+            let is_loopback = trimmed.eq_ignore_ascii_case("localhost")
+                || trimmed.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback());
+            if is_loopback {
+                Ok(url)
+            } else {
+                Err(GatewayError::Oidc(format!(
+                    "{label} URL must use https:// for non-loopback host '{host}'"
+                )))
+            }
+        }
+        scheme => Err(GatewayError::Oidc(format!(
+            "{label} URL uses unsupported scheme '{scheme}'"
+        ))),
+    }
+}
 
 /// Cached JWKS with the last fetch time.
 struct JwksCache {
@@ -12,7 +56,7 @@ struct JwksCache {
     keys: HashMap<String, jsonwebtoken::DecodingKey>,
 
     /// When the JWKS was last fetched.
-    fetched_at: std::time::Instant,
+    fetched_at: Instant,
 }
 
 #[derive(serde::Deserialize)]
@@ -39,23 +83,38 @@ pub struct OidcProvider {
     config: OidcConfig,
 
     /// The JWKS (JSON Web Key Set) used to verify JWT signatures.
-    /// Fetched from <issuer_url>/protocol/openid-connect/certs
-    /// and refreshed periodically.
+    /// Fetched from the configured `jwks_url` or discovered via
+    /// `<issuer_url>/.well-known/openid-configuration` and refreshed periodically.
     jwks: Arc<RwLock<JwksCache>>,
 
-    /// HTTP client for fetching JWKS and OIDC discovery.
+    /// Serializes concurrent JWKS refresh attempts (single-flight).
+    refresh_lock: Arc<tokio::sync::Mutex<()>>,
+
+    /// Timestamp of the last on-demand refresh triggered by an unknown `kid`.
+    last_unknown_kid_refresh: Arc<Mutex<Option<Instant>>>,
+
+    /// Bounded HTTP client for fetching JWKS and OIDC discovery.
     http_client: reqwest::Client,
 }
 
 impl OidcProvider {
     pub fn new(config: OidcConfig) -> Self {
+        let http_client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(15))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .expect("valid OIDC HTTP client");
+
         OidcProvider {
             config,
             jwks: Arc::new(RwLock::new(JwksCache {
                 keys: HashMap::new(),
-                fetched_at: std::time::Instant::now() - std::time::Duration::from_secs(3601), // force initial fetch
+                fetched_at: Instant::now() - Duration::from_secs(3601), // force initial fetch
             })),
-            http_client: reqwest::Client::new(),
+            refresh_lock: Arc::new(tokio::sync::Mutex::new(())),
+            last_unknown_kid_refresh: Arc::new(Mutex::new(None)),
+            http_client,
         }
     }
 
@@ -63,9 +122,8 @@ impl OidcProvider {
     pub fn start_refresh_loop(self: Arc<Self>) {
         let provider = self.clone();
         tokio::spawn(async move {
-            let mut interval = tokio::time::interval(std::time::Duration::from_secs(
-                provider.config.jwks_refresh_secs,
-            ));
+            let mut interval =
+                tokio::time::interval(Duration::from_secs(provider.config.jwks_refresh_secs));
             loop {
                 interval.tick().await;
                 if let Err(e) = provider.refresh_jwks().await {
@@ -77,9 +135,11 @@ impl OidcProvider {
 
     async fn discover_jwks_uri(&self) -> Result<String, GatewayError> {
         if let Some(jwks_url) = self.config.jwks_url.as_deref() {
-            return Ok(jwks_url.to_string());
+            let validated = validate_oidc_url(jwks_url, "OIDC jwks_url")?;
+            return Ok(validated.to_string());
         }
 
+        validate_oidc_url(&self.config.issuer_url, "OIDC issuer_url")?;
         let discovery_url = format!(
             "{}/.well-known/openid-configuration",
             self.config.issuer_url.trim_end_matches('/')
@@ -97,11 +157,11 @@ impl OidcProvider {
             .json()
             .await
             .map_err(|e| GatewayError::Oidc(format!("OIDC discovery parse failed: {e}")))?;
-        Ok(discovery.jwks_uri)
+        let validated_jwks = validate_oidc_url(&discovery.jwks_uri, "discovered jwks_uri")?;
+        Ok(validated_jwks.to_string())
     }
 
-    /// Fetch the JWKS from the OIDC provider.
-    pub async fn refresh_jwks(&self) -> Result<(), GatewayError> {
+    async fn refresh_jwks_locked(&self) -> Result<(), GatewayError> {
         let jwks_url = self.discover_jwks_uri().await?;
 
         let resp = self
@@ -138,10 +198,71 @@ impl OidcProvider {
         let mut cache = self.jwks.write().await;
         let key_count = keys.len();
         cache.keys = keys;
-        cache.fetched_at = std::time::Instant::now();
+        cache.fetched_at = Instant::now();
         tracing::info!(key_count, "JWKS refreshed from OIDC provider");
 
         Ok(())
+    }
+
+    /// Fetch the JWKS from the OIDC provider (serialized single-flight).
+    pub async fn refresh_jwks(&self) -> Result<(), GatewayError> {
+        let _guard = self.refresh_lock.lock().await;
+        self.refresh_jwks_locked().await
+    }
+
+    fn is_cache_stale(&self, cache: &JwksCache) -> bool {
+        cache.fetched_at.elapsed().as_secs() > self.config.jwks_refresh_secs * 2
+    }
+
+    /// Refresh stale JWKS single-flight, falling back to existing cached keys on
+    /// transient upstream errors so valid tokens keep working during brief IdP blips.
+    async fn refresh_if_stale(&self) -> Result<(), GatewayError> {
+        let _guard = self.refresh_lock.lock().await;
+        let (stale, has_keys) = {
+            let cache = self.jwks.read().await;
+            (self.is_cache_stale(&cache), !cache.keys.is_empty())
+        };
+        if !stale {
+            return Ok(());
+        }
+        if let Err(err) = self.refresh_jwks_locked().await {
+            if has_keys {
+                tracing::warn!(error = %err, "JWKS refresh failed; continuing with stale cached keys");
+                return Ok(());
+            }
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    /// Trigger a rate-limited single-flight refresh when an unknown `kid` is seen
+    /// (supports immediate key rotation without opening a DoS amplification vector).
+    async fn maybe_refresh_for_unknown_kid(&self, kid: &str) {
+        let _guard = self.refresh_lock.lock().await;
+        {
+            let cache = self.jwks.read().await;
+            if cache.keys.contains_key(kid) {
+                return;
+            }
+        }
+        let allow_refresh = {
+            let mut last = self.last_unknown_kid_refresh.lock().unwrap();
+            let now = Instant::now();
+            if last
+                .as_ref()
+                .is_some_and(|t| now.duration_since(*t) < UNKNOWN_KID_REFRESH_COOLDOWN)
+            {
+                false
+            } else {
+                *last = Some(now);
+                true
+            }
+        };
+        if allow_refresh {
+            if let Err(err) = self.refresh_jwks_locked().await {
+                tracing::warn!(kid, error = %err, "on-demand JWKS refresh for unknown kid failed");
+            }
+        }
     }
 
     /// Validate a JWT token and extract the user identity.
@@ -152,15 +273,18 @@ impl OidcProvider {
             .kid
             .ok_or_else(|| GatewayError::Auth("JWT missing kid header".to_string()))?;
 
-        let cache = self.jwks.read().await;
-
-        if cache.fetched_at.elapsed().as_secs() > self.config.jwks_refresh_secs * 2 {
-            drop(cache);
-            self.refresh_jwks().await?;
+        let (stale, has_kid) = {
             let cache = self.jwks.read().await;
-            return self.validate_with_cache(token, kid, &cache).await;
+            (self.is_cache_stale(&cache), cache.keys.contains_key(&kid))
+        };
+
+        if stale {
+            self.refresh_if_stale().await?;
+        } else if !has_kid {
+            self.maybe_refresh_for_unknown_kid(&kid).await;
         }
 
+        let cache = self.jwks.read().await;
         self.validate_with_cache(token, kid, &cache).await
     }
 
@@ -179,6 +303,7 @@ impl OidcProvider {
         validation.set_audience(&[&self.config.audience]);
         validation.set_issuer(&[&self.config.issuer_url]);
         validation.leeway = self.config.clock_skew_secs;
+        validation.validate_nbf = true;
 
         let token_data =
             jsonwebtoken::decode::<serde_json::Value>(token, decoding_key, &validation)
@@ -188,7 +313,9 @@ impl OidcProvider {
         let sub = claims
             .get("sub")
             .and_then(|v| v.as_str())
-            .unwrap_or("unknown")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| GatewayError::Auth("JWT missing non-empty sub claim".to_string()))?
             .to_string();
 
         let email = claims
@@ -245,11 +372,11 @@ impl OidcProvider {
     pub async fn inject_jwks_key(&self, kid: String, key: jsonwebtoken::DecodingKey) {
         let mut cache = self.jwks.write().await;
         cache.keys.insert(kid, key);
-        cache.fetched_at = std::time::Instant::now();
+        cache.fetched_at = Instant::now();
     }
 
     /// Set the cache fetch time (test helper).
-    pub async fn set_cache_fetched_at(&self, instant: std::time::Instant) {
+    pub async fn set_cache_fetched_at(&self, instant: Instant) {
         let mut cache = self.jwks.write().await;
         cache.fetched_at = instant;
     }
@@ -340,6 +467,16 @@ mod tests {
         assert_eq!(decoded.jwks_url, None);
         assert_eq!(decoded.jwks_refresh_secs, 3600);
         assert_eq!(decoded.clock_skew_secs, 30);
+    }
+
+    #[test]
+    fn validate_oidc_url_rejects_plaintext_non_loopback_and_credentials() {
+        assert!(validate_oidc_url("https://idp.example.com/jwks", "jwks").is_ok());
+        assert!(validate_oidc_url("http://127.0.0.1:8080/jwks", "jwks").is_ok());
+        assert!(validate_oidc_url("http://localhost:8080/jwks", "jwks").is_ok());
+        assert!(validate_oidc_url("http://idp.example.com/jwks", "jwks").is_err());
+        assert!(validate_oidc_url("https://user:pass@idp.example.com/jwks", "jwks").is_err());
+        assert!(validate_oidc_url("file:///etc/passwd", "jwks").is_err());
     }
 
     #[tokio::test]

@@ -28,7 +28,11 @@ Minimal split:
 - deploy API: exposed to CI/CD
 - artifact port: reachable by nodes
 
-Do not expose node admin APIs when deploy ingress is the intended CI/CD entrypoint.
+Do not expose node admin APIs when deploy ingress is the intended CI/CD entrypoint. When `wasm-node` runs with `environment = "production"`, direct node `deploy_intent` requests are rejected by the node (`direct node deploy intents are disabled in production`) and deployments must be submitted through `wasm-deploy-ingress`.
+
+When `WASM_DEPLOY_INGRESS_ENVIRONMENT=production` is set, startup validation enforces authentication, distinct strong read/write tokens, `key_source=file`, NATS credentials over `tls://`, loopback bind behind a TLS front door, `https://` advertised artifact URL, HA enabled, required artifact signatures, digest-pinned OCI refs, and an explicit trust anchor (`WASM_DEPLOY_INGRESS_TRUSTED_PUBLIC_KEYS` or both `allowed_issuers` and `allowed_identities`).
+
+Deploy-ingress validates signature policy (presence, algorithm, trusted keys, issuer/identity/repository/namespace, and digest-pinned OCI ref requirements) before initiating any remote artifact fetch. Native `ed25519` artifact claims are verified over deterministic canonical JSON (`identity`, `issuer`, `namespace`, `repository`, `sha256`). If post-fetch verification fails, newly ingested unverified Wasm bytes are removed from the local artifact store.
 
 ## Auth Model
 

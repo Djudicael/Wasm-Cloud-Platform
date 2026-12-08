@@ -1,8 +1,10 @@
 use crate::config::Args;
 use anyhow::Context;
+use argon2::{Algorithm, Argon2, Params, Version};
 use common::error::PlatformError;
 use secrets::crypto::{decrypt, encrypt, EncryptedBlob, SymmetricKey};
-use sha2::Digest;
+
+const PASSPHRASE_KEK_SALT: &[u8] = b"wcp-deploy-ingress-kek-argon2id-v1";
 
 pub fn encrypt_credential_value(kek_bytes: [u8; 32], value: &str) -> Result<String, PlatformError> {
     let key = SymmetricKey::from_bytes(kek_bytes);
@@ -25,7 +27,14 @@ pub fn decrypt_credential_value(
 
 pub fn load_kek(args: &Args) -> anyhow::Result<SymmetricKey> {
     match args.key_source.as_str() {
-        "generate" => Ok(SymmetricKey::generate()),
+        "generate" => {
+            if args.environment == "production" {
+                anyhow::bail!(
+                    "key_source=generate is forbidden in production; configure key_source=file"
+                );
+            }
+            Ok(SymmetricKey::generate())
+        }
         "file" => {
             let key_file = args
                 .key_file
@@ -48,14 +57,25 @@ pub fn load_kek(args: &Args) -> anyhow::Result<SymmetricKey> {
         spec if spec.starts_with("env:") => load_kek_from_env_spec(spec),
         spec if spec.starts_with("passphrase-env:") => {
             let passphrase = load_passphrase_from_env_spec(spec)?;
-            let digest = sha2::Sha256::digest(passphrase.as_bytes());
-            symm_key_from_exact_32(&digest[..32], "passphrase-env digest")
+            let derived = derive_passphrase_kek(passphrase.as_bytes())?;
+            Ok(SymmetricKey::from_bytes(derived))
         }
         other => Err(anyhow::anyhow!(
             "unsupported key_source '{}'; supported values are generate, file, env:VAR, passphrase-env:VAR",
             other
         )),
     }
+}
+
+fn derive_passphrase_kek(passphrase: &[u8]) -> anyhow::Result<[u8; 32]> {
+    let params = Params::new(19_456, 2, 1, Some(32))
+        .map_err(|e| anyhow::anyhow!("invalid Argon2id KDF parameters: {e}"))?;
+    let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
+    let mut out = [0u8; 32];
+    argon2
+        .hash_password_into(passphrase, PASSPHRASE_KEK_SALT, &mut out)
+        .map_err(|e| anyhow::anyhow!("Argon2id KEK derivation failed: {e}"))?;
+    Ok(out)
 }
 
 fn symm_key_from_exact_32(bytes: &[u8], source: &str) -> anyhow::Result<SymmetricKey> {
@@ -95,4 +115,18 @@ fn load_passphrase_from_env_spec(spec: &str) -> anyhow::Result<String> {
         anyhow::bail!("environment variable {var_name} must not be empty");
     }
     Ok(raw)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn passphrase_kek_uses_argon2id_and_is_deterministic() {
+        let k1 = derive_passphrase_kek(b"correct-horse-battery-staple").unwrap();
+        let k2 = derive_passphrase_kek(b"correct-horse-battery-staple").unwrap();
+        let k3 = derive_passphrase_kek(b"different-passphrase").unwrap();
+        assert_eq!(k1, k2);
+        assert_ne!(k1, k3);
+    }
 }

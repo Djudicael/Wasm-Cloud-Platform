@@ -6,23 +6,37 @@ license.workspace = true
 edition = "2021"
 
 [dependencies]
-wasmtime = { workspace = true, features = ["component-model", "cache", "pooling-allocator"] }
-wasmtime-wasi = { workspace = true }
-wasmtime-wasi-http = { workspace = true, features = ["p2"] }
+wasmtime = { workspace = true, features = [
+    "component-model",
+    "cache",
+    "pooling-allocator",
+] }
+wasmtime-wasi = { workspace = true, features = ["p3"] }
+wasmtime-wasi-http = { workspace = true, features = ["p2", "p3"] }
 tokio = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
-axum = { workspace = true }
 common = { version = "0.1.0", path = "../common" }
-storage = { version = "0.1.0", path = "../storage" }
 anyhow.workspace = true
 bytes = "1.12.1"
 async-trait = "0.1.92"
 ipnet = "2.12.1"
-hyper = { version = "1.11.0", features = ["server", "http1", "http2"] }
-hyper-util = { version = "0.1.20", features = ["server-auto", "http1", "http2", "tokio"] }
+hyper = { version = "1.13.1", features = ["server", "http1", "http2"] }
+hyper-util = { version = "0.1.20", features = [
+    "server-auto",
+    "http1",
+    "http2",
+    "tokio",
+] }
+rustls = { workspace = true }
+tokio-rustls = "0.26.6"
+webpki-roots = "1.0.12"
 http-body-util = "0.1.5"
 futures = "0.3.34"
+hmac = { workspace = true }
+sha2 = { workspace = true }
+hex = { workspace = true }
+uuid = { workspace = true }
 
 [dev-dependencies]
 wat = "1.256.0"

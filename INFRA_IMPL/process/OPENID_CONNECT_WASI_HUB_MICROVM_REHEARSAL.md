@@ -44,7 +44,7 @@ Node addresses are allocated dynamically and may differ on a fresh run. The allo
 - Firecracker and HAProxy installed
 - `sudo`, `curl`, Python 3, OpenSSL, debootstrap, Rust, and Node.js
 - Platform checkout available in WSL as `/mnt/d/dev/Wasm-Cloud-Platform`
-- Application checkout available as `/mnt/d/dev/openid_connect_wasi`
+- Default artifact source: published `OpenID-Connect-WASI-Hub` release (`--oidc-source release --oidc-version v0.1.0`, verified with `SHA256SUMS.txt`) or GHCR OCI packages (`--oidc-source ghcr`). A local checkout (`--oidc-source local --app-dir /mnt/d/dev/openid_connect_wasi`) is only needed for unreleased local edits.
 - Sufficient free space on the Linux filesystem for Cargo targets and sparse VM images
 
 Keep Cargo build output off `/mnt/d`:
@@ -121,16 +121,19 @@ The service is ready only after `172.20.0.20:5432` accepts TCP connections. It i
 ```bash
 export WASM_CTL_AUTH_TOKEN=local-test-write-token-change-me
 
+# Default: uses published GitHub Release v0.1.0 WASI Preview 3 components + SHA256SUMS verification
+# (Pass --oidc-source ghcr for GHCR OCI packages, or --oidc-source local --app-dir PATH for a local checkout.)
 bash scripts/vm/deploy-oidc-hub-test.sh \
-  --app-dir /mnt/d/dev/openid_connect_wasi \
+  --oidc-source release \
+  --oidc-version v0.1.0 \
   --state-file .oidc-vm-testbed-state.json \
   --public-url http://localhost:8088
 ```
 
 The script performs the complete workflow:
 
-1. Runs locked frontend installation and production build with npm.
-2. Builds `oidc-admin-wasi` and `openid-connect-wasi` for `wasm32-wasip2`.
+1. Resolves prebuilt `oidc_admin_wasi.wasm` and `openid_connect_wasi.wasm` (WASI Preview 3) via `scripts/vm/lib-oidc-hub.sh` from the GitHub Release (with `SHA256SUMS.txt` verification) or GHCR OCI packages, or builds locally when `--oidc-source local --app-dir PATH` is specified.
+2. Fetches or locates the matching tag migrations and seed/migrate helpers.
 3. Runs the application's migration system against the PostgreSQL microVM.
 4. Idempotently seeds the `master` realm, admin account, test clients, and API key.
 5. Uploads and deploys both Wasm components with separate internal Host routes.

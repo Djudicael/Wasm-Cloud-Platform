@@ -9,6 +9,9 @@ impl DeployManifest {
             .map_err(|e| anyhow::anyhow!("Cannot read manifest {}: {}", path, e))?;
         let manifest: DeployManifest = toml::from_str(&content)
             .map_err(|e| anyhow::anyhow!("Invalid manifest TOML: {}", e))?;
+        common::triggers::validate(&manifest.triggers).map_err(anyhow::Error::msg)?;
+        common::types::request_timeout_duration(manifest.fuel.request_timeout_ms)
+            .map_err(anyhow::Error::msg)?;
         Ok(manifest)
     }
 
@@ -23,13 +26,14 @@ impl DeployManifest {
         common::types::AppConfig {
             id: app_id,
             fuel_quota: common::types::FuelQuota(self.fuel.quota),
+            request_timeout_ms: self.fuel.request_timeout_ms,
             memory_limit: common::types::MemoryPages(self.fuel.memory_pages),
             max_instances: self.fuel.max_instances,
             idle_timeout_secs: self.fuel.idle_timeout_secs,
             wasm_bind_port: self.app.wasm_bind_port,
             env_vars: self.env.clone(),
             secret_keys: self.secrets.keys().cloned().collect(),
-            extended_limits: None,
+            extended_limits: self.limits.clone(),
             health_check_path: None,
             db_max_connections: None,
             rate_limit: None,
@@ -38,6 +42,7 @@ impl DeployManifest {
             namespace: self.app.namespace.clone(),
             placement: self.placement.policy,
             local_dependencies: self.placement.local_dependencies.clone(),
+            triggers: self.triggers.clone(),
         }
     }
 
@@ -45,6 +50,7 @@ impl DeployManifest {
     pub fn to_gateway_config(&self) -> Option<common::types::GatewayRouteConfig> {
         let gw = self.gateway.as_ref()?;
         Some(common::types::GatewayRouteConfig {
+            allowed_callers: gw.allowed_callers.clone(),
             auth: gw
                 .auth
                 .as_ref()
@@ -168,6 +174,7 @@ pub fn manifest_from_config(
     };
 
     let gateway = gateway_config.map(|cfg| GatewayManifestSection {
+        allowed_callers: cfg.allowed_callers.clone(),
         host: None,
         routes: Vec::new(),
         auth: match &cfg.auth {
@@ -220,6 +227,8 @@ pub fn manifest_from_config(
     });
 
     DeployManifest {
+        triggers: app_config.triggers.clone(),
+        limits: app_config.extended_limits.clone(),
         app: AppManifestSection {
             name,
             version,
@@ -229,6 +238,7 @@ pub fn manifest_from_config(
             wasm_bind_port: app_config.wasm_bind_port,
         },
         fuel: FuelManifestSection {
+            request_timeout_ms: app_config.request_timeout_ms,
             quota: app_config.fuel_quota.0,
             memory_pages: app_config.memory_limit.0,
             max_instances: app_config.max_instances,

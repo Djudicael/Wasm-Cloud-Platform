@@ -33,8 +33,10 @@ Recommended choices:
 - `auth.trusted_proxies` only when you actually have one
 - artifact server loopback bind with authenticated peer transfer
 - loopback instance bind address
-- NATS authentication enabled
-- persistent seal-key source, in this order:
+- NATS authentication enabled and `nats.auth_hmac_key_env` configured (HMAC-SHA256 control-plane event authentication, required in production)
+- Post-Quantum hybrid TLS (`X25519MLKEM768`) enabled by default via `rustls` + `aws-lc-rs` (`prefer-post-quantum`)
+- upgrade signature verification public key configured (`runtime.upgrade_signing_public_key`; upgrades fail closed when unconfigured)
+- persistent seal-key source (file key sources must be owner-only `0600`/`0400`), in this order:
   - `vault-transit`
   - `aws-kms-hmac`
   - `vault-kv`

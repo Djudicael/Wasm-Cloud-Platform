@@ -14,7 +14,7 @@
 /// ```
 /// # Build prerequisites
 /// cargo build --bin wasm-node
-/// RUSTFLAGS='--cfg tokio_unstable' cargo build --manifest-path apps/postgres-app/Cargo.toml --target wasm32-wasip2 --release
+/// RUSTFLAGS='--cfg tokio_unstable' cargo build --manifest-path apps/postgres-app/Cargo.toml --target wasm32-wasip3 --release
 ///
 /// # Run test
 /// cargo test -p e2e test_postgres_connection -- --ignored --nocapture

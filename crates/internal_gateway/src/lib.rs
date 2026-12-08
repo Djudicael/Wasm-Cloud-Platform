@@ -1,6 +1,6 @@
 use axum::{
     extract::{ConnectInfo, State},
-    http::{HeaderMap, Request, StatusCode, Uri},
+    http::{HeaderMap, HeaderName, Request, StatusCode, Uri},
     response::Response,
     routing::any,
     Router,
@@ -9,10 +9,13 @@ use futures::future::BoxFuture;
 use hyper::body::Incoming;
 use hyper::client::conn::{http1, http2};
 use hyper_util::rt::{TokioExecutor, TokioIo};
+use proxy::gateway::path::{
+    find_most_specific_endpoint_rule, normalize_request_path, path_with_query,
+};
 use proxy::service::DEFAULT_MAX_BODY_SIZE_BYTES;
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use std::time::Instant;
 use supervisor::audit::{write_audit_event, AuditEvent, AuditEventType};
@@ -21,16 +24,107 @@ use tower::ServiceBuilder;
 use tower_http::trace::TraceLayer;
 
 #[cfg(test)]
+mod budget_tests;
+#[cfg(test)]
 mod tests;
 
 /// Default request timeout for forwarded requests (30 seconds).
 const FORWARDING_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// The kernel emits the TCP identity event before the request is accepted, but
-/// the userspace ring-buffer consumer runs asynchronously. Give it a small,
-/// bounded window to publish the source-port binding before failing closed.
-const CALLER_IDENTITY_WAIT_TIMEOUT: Duration = Duration::from_millis(50);
-const CALLER_IDENTITY_POLL_INTERVAL: Duration = Duration::from_millis(1);
+fn cached_audit_log_path() -> &'static str {
+    static PATH: OnceLock<String> = OnceLock::new();
+    PATH.get_or_init(|| {
+        std::env::var("WASM_NODE_AUDIT_LOG")
+            .unwrap_or_else(|_| "/var/log/wasm-node/audit.jsonl".to_string())
+    })
+}
+
+fn cached_node_id() -> &'static str {
+    static NODE_ID: OnceLock<String> = OnceLock::new();
+    NODE_ID.get_or_init(|| std::env::var("NODE_ID").unwrap_or_else(|_| "unknown".to_string()))
+}
+
+/// Remove RFC 9110 §7.6.1 hop-by-hop headers (plus any headers listed in the
+/// `Connection` header) before forwarding upstream, including over h2c where
+/// hop-by-hop headers are protocol errors.
+fn strip_hop_by_hop_headers(headers: &mut HeaderMap) {
+    let mut connection_tokens: Vec<HeaderName> = Vec::new();
+    for val in headers.get_all(http::header::CONNECTION) {
+        if let Ok(s) = val.to_str() {
+            for token in s.split(',') {
+                let trimmed = token.trim();
+                if let Ok(name) = HeaderName::from_bytes(trimmed.as_bytes()) {
+                    connection_tokens.push(name);
+                }
+            }
+        }
+    }
+    for name in connection_tokens {
+        headers.remove(&name);
+    }
+    for header in [
+        "connection",
+        "keep-alive",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "te",
+        "trailer",
+        "transfer-encoding",
+        "upgrade",
+    ] {
+        headers.remove(header);
+    }
+}
+
+#[derive(Clone)]
+struct GatewayConnectInfo {
+    peer: SocketAddr,
+    snapshot: Option<ebpf_monitor::namespace_map::ConnectionSnapshot>,
+}
+
+impl std::fmt::Debug for GatewayConnectInfo {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("GatewayConnectInfo")
+            .field("peer", &self.peer)
+            .field("identified", &self.snapshot.is_some())
+            .finish()
+    }
+}
+
+struct IdentityListener {
+    listener: TcpListener,
+    namespace_map: Option<Arc<ebpf_monitor::NamespaceMap>>,
+}
+
+impl axum::serve::Listener for IdentityListener {
+    type Io = tokio::net::TcpStream;
+    type Addr = GatewayConnectInfo;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        let (stream, peer) = axum::serve::Listener::accept(&mut self.listener).await;
+        let snapshot = self
+            .namespace_map
+            .as_ref()
+            .and_then(|map| map.snapshot_connection(peer));
+        (stream, GatewayConnectInfo { peer, snapshot })
+    }
+
+    fn local_addr(&self) -> std::io::Result<Self::Addr> {
+        Ok(GatewayConnectInfo {
+            peer: self.listener.local_addr()?,
+            snapshot: None,
+        })
+    }
+}
+
+impl axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, IdentityListener>>
+    for GatewayConnectInfo
+{
+    fn connect_info(stream: axum::serve::IncomingStream<'_, IdentityListener>) -> Self {
+        stream.remote_addr().clone()
+    }
+}
 
 type ColdStartFn =
     dyn Fn(common::types::AppId) -> BoxFuture<'static, Option<SocketAddr>> + Send + Sync;
@@ -83,19 +177,10 @@ struct CallerIdentity {
 /// apps on the same node. Applies policies (rate limiting, circuit breaker,
 /// auth) and forwards requests to the target app.
 ///
-/// Namespace enforcement: The gateway resolves caller identity via
-/// `namespace_map.resolve_identity(source_port)` - a synchronous in-process
-/// lookup. Cross-namespace calls are denied by default. Identity headers
-/// are stripped to prevent forgery.
-///
-/// Flow:
-/// 1. Supervisor spawns an app in namespace "staging"
-/// 2. Supervisor sets service URL to `http://target.staging.internal:9080`
-/// 3. App makes a plain HTTP request - no identity headers
-/// 4. eBPF detects connection, consumer binds source_port to TID
-/// 5. Gateway parses Host header - target is "staging/target"
-/// 6. Gateway calls resolve_identity(source_port) - {ns, app_id, tid}
-/// 7. Gateway enforces namespace policy, then forwards.
+/// Namespace enforcement snapshots the kernel socket owner at TCP accept and
+/// revalidates its live connection and registered TID generation per request.
+/// Ring-buffer telemetry is not an authorization source. Cross-namespace calls
+/// are denied by default, and caller identity headers are stripped.
 pub struct InternalGateway {
     /// Registry for namespace-scoped app resolution.
     pub registry: Arc<supervisor::network::NamespaceRegistry>,
@@ -105,7 +190,7 @@ pub struct InternalGateway {
     pub circuit_breaker: Arc<proxy::gateway::circuit_breaker::CircuitBreakerManager>,
     pub gateway_config: Arc<proxy::gateway::Gateway>,
 
-    /// Namespace identity map - gateway calls resolve_identity(source_port).
+    /// Trusted connection ownership and registered TID generations.
     pub namespace_map: Option<Arc<ebpf_monitor::NamespaceMap>>,
 
     /// Whether eBPF namespace enforcement is active.
@@ -114,7 +199,8 @@ pub struct InternalGateway {
     /// Loopback TCP port to bind for east-west traffic.
     pub bind_port: u16,
 
-    /// Maximum accepted request body size, enforced via Content-Length when present.
+    /// Maximum accepted request body size, enforced via both `Content-Length`
+    /// and bounded streaming reads.
     pub max_body_size_bytes: usize,
 
     /// Callback to trigger a cold-start when the target app has no running instances.
@@ -191,14 +277,14 @@ impl InternalGateway {
             .with_state(state.clone());
 
         let listener = TcpListener::bind(bind_addr).await?;
-        tracing::info!(
-            %bind_addr,
-            "internal gateway listening"
-        );
+        tracing::info!(%bind_addr, "internal gateway listening");
 
         axum::serve(
-            listener,
-            app.into_make_service_with_connect_info::<SocketAddr>(),
+            IdentityListener {
+                listener,
+                namespace_map: state.namespace_map.clone(),
+            },
+            app.into_make_service_with_connect_info::<GatewayConnectInfo>(),
         )
         .await?;
 
@@ -223,16 +309,23 @@ fn check_route_rate_limit(
     bucket.try_acquire()
 }
 
-/// Parse a hostname in the format `<app>.<namespace>.internal[:port]`.
-/// Returns (app_name, namespace) if the format matches.
-///
-/// Handles app names that contain dots (e.g., "my.api-service.production.internal")
-/// by taking the last segment before ".internal" as the namespace and everything
-/// before it as the app name.
+/// Remove caller-supplied identity before workload attribution or authentication.
 fn strip_internal_identity_headers(headers: &mut HeaderMap) {
-    headers.remove("x-namespace");
-    headers.remove("x-source-app");
-    headers.remove("x-source-tid");
+    proxy::gateway::identity::strip_identity_headers(headers);
+}
+
+/// Invalid workload metadata must fail closed, rather than omit caller identity.
+fn write_caller_identity(
+    headers: &mut HeaderMap,
+    caller: &CallerIdentity,
+) -> Result<(), StatusCode> {
+    let app = http::HeaderValue::from_str(&caller.app_id)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let namespace = http::HeaderValue::from_str(&caller.namespace)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    headers.insert("x-source-app", app);
+    headers.insert("x-source-namespace", namespace);
+    Ok(())
 }
 
 fn endpoint_auth_policy(
@@ -256,6 +349,45 @@ fn endpoint_auth_policy(
     }
 }
 
+async fn registered_after_cold_start(
+    registry: &supervisor::network::NamespaceRegistry,
+    namespace: &str,
+    name: &str,
+    returned_addr: SocketAddr,
+) -> Result<supervisor::network::RegisteredEndpoint, StatusCode> {
+    // The successful spawn registers trusted metadata before returning. Never
+    // synthesize a default budget when the registration is absent or changed.
+    registry
+        .resolve_endpoint(namespace, name)
+        .await
+        .filter(|endpoint| endpoint.addr == returned_addr)
+        .ok_or(StatusCode::SERVICE_UNAVAILABLE)
+}
+
+fn forwarding_budget(
+    endpoint: &supervisor::network::RegisteredEndpoint,
+) -> Result<Duration, StatusCode> {
+    common::types::request_timeout_duration(endpoint.request_timeout_ms)
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
+}
+
+/// Abort a connection driver if forwarding fails before response headers. Once
+/// headers are accepted the existing response body owns its transport lifetime.
+struct PendingForwardConnection(Option<tokio::task::JoinHandle<()>>);
+impl Drop for PendingForwardConnection {
+    fn drop(&mut self) {
+        if let Some(task) = self.0.take() {
+            task.abort();
+        }
+    }
+}
+impl PendingForwardConnection {
+    fn keep_for_response_body(&mut self) {
+        // Dropping a JoinHandle detaches it, preserving the streaming body path.
+        let _ = self.0.take();
+    }
+}
+
 async fn forward_request(
     endpoint: supervisor::network::RegisteredEndpoint,
     method: http::Method,
@@ -264,66 +396,74 @@ async fn forward_request(
     body: axum::body::Body,
     target_app_name: &str,
 ) -> Result<Response<axum::body::Body>, StatusCode> {
-    let stream = tokio::time::timeout(
-        FORWARDING_TIMEOUT,
-        tokio::net::TcpStream::connect(endpoint.addr),
+    // Only supervisor-registered target metadata can select a larger budget.
+    let budget = forwarding_budget(&endpoint)?;
+    forward_with_budget(
+        endpoint,
+        method,
+        path_and_query,
+        headers,
+        body,
+        target_app_name,
+        budget,
     )
     .await
-    .map_err(|_| StatusCode::GATEWAY_TIMEOUT)?
-    .map_err(|_| StatusCode::BAD_GATEWAY)?;
-    let io = TokioIo::new(stream);
+}
 
-    let mut req_builder = Request::builder().method(method).uri(
-        path_and_query
-            .parse::<Uri>()
-            .map_err(|_| StatusCode::BAD_REQUEST)?,
-    );
-
-    for (k, v) in &headers {
-        let name = k.as_str();
-        if name != "x-source-app" && name != "host" {
-            req_builder = req_builder.header(k, v);
+#[allow(clippy::too_many_arguments)]
+async fn forward_with_budget(
+    endpoint: supervisor::network::RegisteredEndpoint,
+    method: http::Method,
+    path_and_query: String,
+    mut headers: HeaderMap,
+    body: axum::body::Body,
+    target_app_name: &str,
+    budget: Duration,
+) -> Result<Response<axum::body::Body>, StatusCode> {
+    strip_hop_by_hop_headers(&mut headers);
+    // One absolute deadline spans connect, handshake, request and first response
+    // headers. It is never reset between phases. The caller can cancel earlier.
+    let deadline = tokio::time::Instant::now() + budget;
+    tokio::time::timeout_at(deadline, async {
+        let connect_deadline = deadline.min(tokio::time::Instant::now() + FORWARDING_TIMEOUT);
+        let stream = tokio::time::timeout_at(connect_deadline, tokio::net::TcpStream::connect(endpoint.addr))
+            .await.map_err(|_| StatusCode::GATEWAY_TIMEOUT)?
+            .map_err(|_| StatusCode::BAD_GATEWAY)?;
+        let io = TokioIo::new(stream);
+        let mut req_builder = Request::builder().method(method).uri(
+            path_and_query.parse::<Uri>().map_err(|_| StatusCode::BAD_REQUEST)?,
+        );
+        for (k, v) in &headers {
+            if k.as_str() != "host" { req_builder = req_builder.header(k, v); }
         }
-    }
-
-    let real_host = format!("{}:{}", target_app_name, endpoint.addr.port());
-    req_builder = req_builder.header("host", &real_host);
-
-    let forward_req = req_builder
-        .body(body)
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-
-    let response = if endpoint.h2c {
-        let (mut sender, conn) = http2::Builder::new(TokioExecutor::new())
-            .handshake(io)
-            .await
-            .map_err(|_| StatusCode::BAD_GATEWAY)?;
-        tokio::spawn(async move {
-            if let Err(error) = conn.await {
-                tracing::warn!(error = %error, "[INTERNAL-GW] h2 upstream connection ended with error");
-            }
-        });
-        tokio::time::timeout(FORWARDING_TIMEOUT, sender.send_request(forward_req))
-            .await
-            .map_err(|_| StatusCode::GATEWAY_TIMEOUT)?
-            .map_err(|_| StatusCode::BAD_GATEWAY)?
-    } else {
-        let (mut sender, conn) = http1::Builder::new()
-            .handshake(io)
-            .await
-            .map_err(|_| StatusCode::BAD_GATEWAY)?;
-        tokio::spawn(async move {
-            if let Err(error) = conn.await {
-                tracing::warn!(error = %error, "[INTERNAL-GW] h1 upstream connection ended with error");
-            }
-        });
-        tokio::time::timeout(FORWARDING_TIMEOUT, sender.send_request(forward_req))
-            .await
-            .map_err(|_| StatusCode::GATEWAY_TIMEOUT)?
-            .map_err(|_| StatusCode::BAD_GATEWAY)?
-    };
-
-    Ok(map_hyper_response(response))
+        let real_host = format!("{}:{}", target_app_name, endpoint.addr.port());
+        let forward_req = req_builder.header("host", &real_host).body(body)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let response = if endpoint.h2c {
+            let (mut sender, conn) = http2::Builder::new(TokioExecutor::new()).handshake(io).await
+                .map_err(|_| StatusCode::BAD_GATEWAY)?;
+            let mut connection = PendingForwardConnection(Some(tokio::spawn(async move {
+                if let Err(error) = conn.await {
+                    tracing::warn!(error = %error, "[INTERNAL-GW] h2 upstream connection ended with error");
+                }
+            })));
+            let response = sender.send_request(forward_req).await.map_err(|_| StatusCode::BAD_GATEWAY)?;
+            connection.keep_for_response_body();
+            response
+        } else {
+            let (mut sender, conn) = http1::Builder::new().handshake(io).await
+                .map_err(|_| StatusCode::BAD_GATEWAY)?;
+            let mut connection = PendingForwardConnection(Some(tokio::spawn(async move {
+                if let Err(error) = conn.await {
+                    tracing::warn!(error = %error, "[INTERNAL-GW] h1 upstream connection ended with error");
+                }
+            })));
+            let response = sender.send_request(forward_req).await.map_err(|_| StatusCode::BAD_GATEWAY)?;
+            connection.keep_for_response_body();
+            response
+        };
+        Ok(map_hyper_response(response))
+    }).await.map_err(|_| StatusCode::GATEWAY_TIMEOUT)?
 }
 
 fn map_hyper_response(response: http::Response<Incoming>) -> Response<axum::body::Body> {
@@ -331,6 +471,12 @@ fn map_hyper_response(response: http::Response<Incoming>) -> Response<axum::body
     Response::from_parts(parts, axum::body::Body::new(body))
 }
 
+/// Parse a hostname in the format `<app>.<namespace>.internal[:port]`.
+/// Returns (app_name, namespace) if the format matches.
+///
+/// Handles app names that contain dots (e.g., "my.api-service.production.internal")
+/// by taking the last segment before ".internal" as the namespace and everything
+/// before it as the app name.
 fn parse_internal_host(host: &str) -> Option<(&str, &str)> {
     // Strip port number if present (e.g., "echo-service.default.internal:9080")
     let hostname = if host.starts_with('[') {
@@ -364,30 +510,23 @@ fn parse_internal_host(host: &str) -> Option<(&str, &str)> {
     }
 }
 
-async fn resolve_caller_identity(
-    namespace_map: &ebpf_monitor::NamespaceMap,
-    source_port: u16,
-) -> Option<ebpf_monitor::CallerIdentity> {
-    let deadline = tokio::time::Instant::now() + CALLER_IDENTITY_WAIT_TIMEOUT;
-    loop {
-        if let Some(identity) = namespace_map.resolve_identity(source_port) {
-            return Some(identity);
-        }
-        if tokio::time::Instant::now() >= deadline {
-            return None;
-        }
-        tokio::time::sleep(CALLER_IDENTITY_POLL_INTERVAL).await;
-    }
-}
-
 async fn proxy_handler(
     State(gw): State<Arc<InternalGateway>>,
-    ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
+    ConnectInfo(connection): ConnectInfo<GatewayConnectInfo>,
     req: Request<axum::body::Body>,
 ) -> Result<Response<axum::body::Body>, StatusCode> {
     let start_time = std::time::Instant::now();
+    let peer_addr = connection.peer;
     let method = req.method().clone();
-    let path = req.uri().path().to_string();
+    let raw_path = req.uri().path();
+    let path = normalize_request_path(raw_path).map_err(|reason| {
+        tracing::warn!(
+            raw_path,
+            reason,
+            "[INTERNAL-GW] rejecting malformed request path"
+        );
+        StatusCode::BAD_REQUEST
+    })?;
     let req_method_str = method.as_str().to_string();
 
     if let Some(content_length) = req
@@ -426,7 +565,11 @@ async fn proxy_handler(
             return Err(StatusCode::UNAUTHORIZED);
         };
 
-        match resolve_caller_identity(ns_map, peer_addr.port()).await {
+        match connection
+            .snapshot
+            .as_ref()
+            .and_then(|snapshot| ns_map.resolve_connection(snapshot))
+        {
             Some(identity) => {
                 tracing::info!(
                     source_port = peer_addr.port(),
@@ -512,14 +655,46 @@ async fn proxy_handler(
         return Err(StatusCode::TOO_MANY_REQUESTS);
     }
 
-    let target_app_id =
-        common::types::AppId::new_namespaced(target_namespace, target_app_name, "v1");
-
-    let target_endpoint = match gw
+    let existing_endpoint = gw
         .registry
         .resolve_endpoint(target_namespace, target_app_name)
-        .await
+        .await;
+    let target_app_id = if let Some(endpoint) = existing_endpoint {
+        gw.registry
+            .resolve_app_by_port(endpoint.addr.port())
+            .await
+            .ok_or(StatusCode::SERVICE_UNAVAILABLE)?
+    } else {
+        let configs = gw.gateway_config.route_configs.read().await;
+        let mut candidates = configs
+            .keys()
+            .map(|id| common::types::AppId(id.clone()))
+            .filter(|id| {
+                id.namespace() == target_namespace && id.bare_app_name() == target_app_name
+            });
+        let candidate = candidates.next();
+        if candidates.next().is_some() {
+            return Err(StatusCode::CONFLICT);
+        }
+        candidate.unwrap_or_else(|| {
+            common::types::AppId::new_namespaced(target_namespace, target_app_name, "v1")
+        })
+    };
+
+    if target_app_id.namespace() != target_namespace
+        || target_app_id.bare_app_name() != target_app_name
     {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    let route_config = gw.gateway_config.get_route_config(&target_app_id).await;
+    if route_config
+        .as_ref()
+        .is_some_and(|cfg| !cfg.caller_allowed(Some(&caller_identity.app_id)))
+    {
+        return Err(StatusCode::FORBIDDEN);
+    }
+
+    let target_endpoint = match existing_endpoint {
         Some(endpoint) => endpoint,
         None => {
             if let Some(ref cold_start) = gw.cold_start {
@@ -531,10 +706,13 @@ async fn proxy_handler(
                 match cold_start(target_app_id.clone()).await {
                     Some(addr) => {
                         tracing::info!(%addr, "[INTERNAL-GW] cold start succeeded");
-                        gw.registry
-                            .resolve_endpoint(target_namespace, target_app_name)
-                            .await
-                            .unwrap_or(supervisor::network::RegisteredEndpoint { addr, h2c: false })
+                        registered_after_cold_start(
+                            &gw.registry,
+                            target_namespace,
+                            target_app_name,
+                            addr,
+                        )
+                        .await?
                     }
                     None => {
                         tracing::warn!(
@@ -557,21 +735,13 @@ async fn proxy_handler(
         "[INTERNAL-GW] resolved target address"
     );
 
-    let route_config = gw.gateway_config.get_route_config(&target_app_id).await;
     let route_auth = route_config
         .as_ref()
         .map(|cfg| cfg.auth.clone())
         .unwrap_or(proxy::gateway::config::AuthPolicy::None);
 
-    let req_path = req.uri().path();
     let endpoint_rule = route_config.as_ref().and_then(|cfg| {
-        cfg.endpoints.iter().find(|e| {
-            req_path.starts_with(&e.path)
-                && (e.methods.is_empty()
-                    || e.methods
-                        .iter()
-                        .any(|m| m.eq_ignore_ascii_case(req_method_str.as_str())))
-        })
+        find_most_specific_endpoint_rule(&cfg.endpoints, &path, req_method_str.as_str())
     });
 
     let mut user_identity: Option<proxy::gateway::oidc::UserIdentity> = None;
@@ -579,13 +749,20 @@ async fn proxy_handler(
     if let Some(rule) = endpoint_rule {
         match &rule.auth {
             common::types::EndpointAuth::ApiKey => {
+                if !rule.required_scopes.is_empty() {
+                    tracing::warn!(
+                        path = %path,
+                        "[INTERNAL-GW] endpoint requires JWT scopes but uses ApiKey auth - failing closed"
+                    );
+                    return Err(StatusCode::FORBIDDEN);
+                }
                 let api_key = sanitized_headers
                     .get("x-api-key")
                     .and_then(|v| v.to_str().ok());
                 if let Some(key) = api_key {
                     if !gw
                         .gateway_config
-                        .validate_api_key(&target_app_id.0, key, req_path)
+                        .validate_api_key(&target_app_id.0, key, &path)
                         .await
                     {
                         return Err(StatusCode::UNAUTHORIZED);
@@ -612,6 +789,12 @@ async fn proxy_handler(
                             return Err(StatusCode::FORBIDDEN);
                         }
                         user_identity = Some(identity);
+                    } else if !rule.required_scopes.is_empty() {
+                        tracing::warn!(
+                            path = %path,
+                            "[INTERNAL-GW] endpoint requires JWT scopes with AuthPolicy::None - failing closed"
+                        );
+                        return Err(StatusCode::FORBIDDEN);
                     }
                 }
             }
@@ -673,40 +856,49 @@ async fn proxy_handler(
         }
     }
 
-    if gw.circuit_breaker.is_circuit_open(&target_app_id.0) {
+    let (parts, body) = req.into_parts();
+    // Enforce max_body_size_bytes even for chunked / HTTP/2 streaming requests
+    // that omit or understate Content-Length.
+    let bounded_body_bytes = axum::body::to_bytes(body, gw.max_body_size_bytes)
+        .await
+        .map_err(|err| {
+            tracing::warn!(
+                error = %err,
+                max = gw.max_body_size_bytes,
+                "[INTERNAL-GW] request body exceeded limit or failed to read"
+            );
+            StatusCode::PAYLOAD_TOO_LARGE
+        })?;
+    let bounded_body = axum::body::Body::from(bounded_body_bytes);
+
+    let path_and_query = path_with_query(&path, parts.uri.query());
+
+    let mut forwarded_headers = sanitized_headers.clone();
+    proxy::gateway::identity::write_user_identity(&mut forwarded_headers, user_identity.as_ref());
+    write_caller_identity(&mut forwarded_headers, &caller_identity)?;
+
+    // Authentication/rate checks can await I/O. Revalidate after those waits
+    // so a stale selected endpoint cannot use another revision's admission.
+    if gw
+        .registry
+        .resolve_app_by_port(target_endpoint.addr.port())
+        .await
+        .as_ref()
+        != Some(&target_app_id)
+    {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
 
-    let (parts, body) = req.into_parts();
-    let path_and_query = parts
-        .uri
-        .path_and_query()
-        .map(|p| p.as_str().to_string())
-        .unwrap_or_else(|| "/".to_string());
-
-    let mut forwarded_headers = sanitized_headers.clone();
-    if let Some(identity) = user_identity.as_ref() {
-        if let Ok(value) = http::HeaderValue::from_str(&identity.sub) {
-            forwarded_headers.insert("X-User-Id", value);
-        }
-        if let Some(email) = identity.email.as_ref() {
-            if let Ok(value) = http::HeaderValue::from_str(email) {
-                forwarded_headers.insert("X-User-Email", value);
-            }
-        }
-        if !identity.roles.is_empty() {
-            if let Ok(value) = http::HeaderValue::from_str(&identity.roles.join(",")) {
-                forwarded_headers.insert("X-User-Roles", value);
-            }
-        }
-    }
-
+    let admission = gw
+        .circuit_breaker
+        .admit(&target_app_id.0)
+        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
     let result: Result<Response<axum::body::Body>, StatusCode> = match forward_request(
         target_endpoint,
         method.clone(),
         path_and_query,
         forwarded_headers,
-        body,
+        bounded_body,
         target_app_name,
     )
     .await
@@ -714,19 +906,18 @@ async fn proxy_handler(
         Ok(resp) => {
             gw.rate_limiter
                 .record_success(&caller_identity.app_id, peer_addr.ip());
-            gw.circuit_breaker.record_success(&target_app_id.0);
+            admission.complete(true);
             Ok(resp)
         }
         Err(e) => {
             tracing::warn!(status = %e, "[INTERNAL-GW] upstream error");
-            gw.circuit_breaker.record_failure(&target_app_id.0);
+            admission.complete(false);
             Err(e)
         }
     };
 
     let latency_ms = start_time.elapsed().as_millis() as u64;
-    let audit_path = std::env::var("WASM_NODE_AUDIT_LOG")
-        .unwrap_or_else(|_| "/var/log/wasm-node/audit.jsonl".to_string());
+    let audit_path = cached_audit_log_path();
 
     let event_type = if result.is_err() {
         if caller_identity.namespace != target_namespace {
@@ -739,8 +930,8 @@ async fn proxy_handler(
     };
 
     let event = AuditEvent {
-        timestamp: chrono::Utc::now().timestamp_millis() as u64,
-        node_id: std::env::var("NODE_ID").unwrap_or_else(|_| "unknown".to_string()),
+        timestamp: jiff::Timestamp::now().as_millisecond() as u64,
+        node_id: cached_node_id().to_string(),
         event_type,
         actor: caller_identity.app_id.clone(),
         app_id: format!("{}/{}", target_namespace, target_app_name),
@@ -758,7 +949,9 @@ async fn proxy_handler(
             "status_code": result.as_ref().map(|r| r.status().as_u16()).unwrap_or(0),
         }),
     };
-    write_audit_event(&audit_path, &event);
+    drop(tokio::task::spawn_blocking(move || {
+        write_audit_event(audit_path, &event);
+    }));
 
     result
 }

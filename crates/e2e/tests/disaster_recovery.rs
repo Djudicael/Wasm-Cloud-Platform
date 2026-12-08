@@ -89,7 +89,7 @@ async fn test_corrupted_routes_rebuild_from_jetstream() {
 
     // Restart node - it should restore routes from JetStream
     let node2 =
-        NodeProcess::start_with_db("test-dr-routes", &nats.url, 8190, 9010, db_path, temp_dir)
+        NodeProcess::start_with_db("test-dr-routes", &nats.url, 18290, 19110, db_path, temp_dir)
             .await
             .expect("Failed to restart node");
 

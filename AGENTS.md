@@ -13,6 +13,21 @@
 - Build WASI applications explicitly for `wasm32-wasip2` because native workspace checks do not exercise their WASI-only dependency paths.
 - This repository currently has no JavaScript/TypeScript frontend manifest. Do not invent frontend dependency updates; only run frontend package-manager commands if a real manifest and lockfile are present.
 
+## Agentic development validation
+
+- For the agentic/harness development loop, run the native wasm-node platform
+  binary on Linux/WSL and deploy the real WASI components into it. Use Podman
+  for NATS, PostgreSQL and RustFS when needed. This is the preferred end-to-end
+  topology; running native application binaries alone does not exercise WASI
+  admission, routing, identity or egress enforcement.
+- Reserve Firecracker provisioning for an explicitly requested advanced
+  integration rehearsal, after features are sufficiently mature. Existing
+  microVM evidence remains historical evidence, not a requirement to recreate
+  those environments for every feature change.
+- The harness repository owns its Rust development CLI and agentic automation;
+  extend that controller when native-platform orchestration is implemented.
+  Do not invent an already-supported CLI mode or a second launcher.
+
 ## Local microVM test environment
 
 Repository-scoped Open Agent Skills live in `.agents/skills` and are intended for Codex, Claude Code, OpenCode, and other agents that implement or can read the Agent Skills format.
@@ -57,3 +72,26 @@ Repository-scoped Open Agent Skills live in `.agents/skills` and are intended fo
 - Run skill scripts in WSL2. Keep the same `--state-file` value across all three skills.
 - Never point these local-testing skills at production infrastructure.
 - For production planning, use `INFRA_IMPL/process/PLATFORM_PRODUCTION_DEPLOYMENT_CHECKLIST.md`; it is an operator gate, not authorization for agents to mutate production systems.
+
+Application object-storage validation can use `scripts/vm/build-rustfs-rootfs.sh`
+and `scripts/vm/provision-rustfs-service.sh` with an immutable OCI image and the
+existing testbed state. RustFS is a separate service microVM, not a platform
+node. Keep its credential-bearing rootfs and data on the private Linux
+filesystem; never overwrite a recorded live image. Follow
+`docs/vm-testbed/service-microvms.md` for IAM and teardown/retention boundaries.
+
+Native-platform agentic development must place the node in its dedicated cgroup
+before eBPF initialization. Use the harness controller's --grant-node-cgroup
+lifecycle and platform test-memory-isolation for explicitly requested bounded
+validation; see docs/local-memory-isolation.md. Preserve critical/OOM protection,
+correlate reclaim with measured availability/PSI, require healthy recovery
+samples and never apply pressure to unrelated groups or the whole host.
+
+## Local storage lifecycle
+
+Before substantial builds, container-backed tests, model downloads, or local
+lifecycle changes, follow [.agents/references/local-resource-hygiene.md](.agents/references/local-resource-hygiene.md).
+Track disposable test containers AND volumes, prove cleanup after failures and
+interruptions, preserve persistent stack data, and budget the actual Cargo
+target filesystem plus the Windows volume backing WSL. These instructions do
+not imply that missing controller guards or cleanup mechanisms are implemented.

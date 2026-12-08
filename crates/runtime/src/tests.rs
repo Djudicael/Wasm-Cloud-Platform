@@ -38,6 +38,40 @@ fn base_instance_policy() -> InstancePolicy {
     }
 }
 
+#[test]
+fn execution_model_detection_does_not_allocate_tables_or_relax_instance_limits() {
+    let runtime = WasmRuntime::new().unwrap();
+    let wasm = wat::parse_str(
+        r#"(component
+            (core module $m
+                (table 10475 funcref)
+                (func (export "run")))
+            (core instance $i (instantiate $m))
+            (func (export "run") (canon lift (core func $i "run"))))"#,
+    )
+    .unwrap();
+    let artifact = runtime.compile(&wasm).unwrap();
+    let prepared = runtime.prepare(&artifact, base_config()).unwrap();
+    assert_eq!(prepared.execution_model(), ComponentExecutionModel::WasiCli);
+    let error = match prepared.spawn_instance(vec![], 8080, None) {
+        Ok(_) => panic!("default table limit must still reject execution"),
+        Err(error) => error,
+    };
+    assert!(error.to_string().contains("table"), "{error}");
+
+    let mut config = base_config();
+    config.extended_limits = Some(common::types::ExtendedLimitsConfig {
+        max_table_elements: Some(11_000),
+        max_open_fds: None,
+        max_fs_write_bytes: None,
+        max_net_egress_bytes: None,
+        max_outbound_connections: None,
+    });
+    let prepared = runtime.prepare(&artifact, config).unwrap();
+    let mut instance = prepared.spawn_instance(vec![], 8080, None).unwrap();
+    assert!(instance.run().trap.is_none());
+}
+
 fn compile_and_run_component(component_wat: &str) -> crate::executor::ExecutionStats {
     let runtime = WasmRuntime::new().expect("Failed to create WasmRuntime");
     let wasm_bytes = wat::parse_str(component_wat).expect("failed to parse component WAT");
@@ -228,6 +262,11 @@ fn test_policy_boundary_declares_runtime_socket_gate_as_authoritative_for_tcp() 
 #[test]
 fn test_policy_boundary_declares_remaining_non_authoritative_gaps_explicitly() {
     let boundary = current_policy_boundary();
+    let deadlines = boundary
+        .iter()
+        .find(|cap| cap.capability == "network_host_io_deadlines")
+        .unwrap();
+    assert!(deadlines.authoritative_enforcement && deadlines.authoritative_counters);
 
     let dns = boundary
         .iter()
@@ -248,6 +287,16 @@ fn test_policy_boundary_declares_remaining_non_authoritative_gaps_explicitly() {
     assert!(!fs_write.authoritative_enforcement);
     assert!(!fs_write.authoritative_counters);
 
+    let payload_egress = boundary
+        .iter()
+        .find(|cap| cap.capability == "socket_payload_egress_bytes")
+        .expect("socket payload accounting should be declared");
+    assert_eq!(
+        payload_egress.primary_layer,
+        PolicyEnforcementLayer::WasiSocketEgress
+    );
+    assert!(payload_egress.authoritative_enforcement);
+    assert!(payload_egress.authoritative_counters);
     let net_egress = boundary
         .iter()
         .find(|cap| cap.capability == "network_egress_bytes")
@@ -333,6 +382,52 @@ fn test_run_supports_top_level_run_fallback() {
 }
 
 #[test]
+fn execution_model_detection_preserves_interface_semver_resolution() {
+    let runtime = WasmRuntime::new().unwrap();
+    for (template, original, replacement, expected) in [
+        (
+            no_op_component_with_wasi_http_incoming_handler_interface(),
+            "wasi:http/incoming-handler@0.2.3",
+            "wasi:http/incoming-handler@0.2.6",
+            Some(ComponentExecutionModel::WasiHttpIncomingHandler),
+        ),
+        (
+            no_op_component_with_wasi_http_incoming_handler_interface(),
+            "wasi:http/incoming-handler@0.2.3",
+            "wasi:http/incoming-handler@0.2.12",
+            Some(ComponentExecutionModel::WasiHttpIncomingHandler),
+        ),
+        (
+            no_op_component_with_wasi_cli_run_interface(),
+            "wasi:cli/run@0.2.6",
+            "wasi:cli/run@0.2.99",
+            Some(ComponentExecutionModel::WasiCli),
+        ),
+        (
+            no_op_component_with_wasi_http_incoming_handler_interface(),
+            "wasi:http/incoming-handler@0.2.3",
+            "wasi:http/incoming-handler@0.4.0",
+            None,
+        ),
+    ] {
+        assert!(template.contains(original));
+        let wasm = wat::parse_str(template.replace(original, replacement)).unwrap();
+        let artifact = runtime.compile(&wasm).unwrap();
+        let result = runtime.prepare(&artifact, base_config());
+        match expected {
+            Some(model) => assert_eq!(result.unwrap().execution_model(), model),
+            None => {
+                let error = match result {
+                    Ok(_) => panic!("unsupported interface version must be rejected"),
+                    Err(error) => error,
+                };
+                assert!(error.to_string().contains("component export not supported"));
+            }
+        }
+    }
+}
+
+#[test]
 fn test_prepare_detects_wasi_http_incoming_handler_components() {
     let runtime = WasmRuntime::new().expect("Failed to create WasmRuntime");
     let wasm_bytes = wat::parse_str(no_op_component_with_wasi_http_incoming_handler_interface())
@@ -343,6 +438,36 @@ fn test_prepare_detects_wasi_http_incoming_handler_components() {
         .expect("Failed to prepare module");
     assert_eq!(
         prepared.execution_model(),
+        ComponentExecutionModel::WasiHttpIncomingHandler
+    );
+}
+
+#[test]
+fn p2_artifact_from_engine_without_component_async_still_prepares() {
+    let mut config = wasmtime::Config::new();
+    config.consume_fuel(true);
+    config.epoch_interruption(true);
+    config.cranelift_opt_level(wasmtime::OptLevel::Speed);
+    config.wasm_component_model(true);
+    let previous = wasmtime::Engine::new(&config).unwrap();
+    let component = wasmtime::component::Component::new(
+        &previous,
+        wat::parse_str(no_op_component_with_wasi_http_incoming_handler_interface()).unwrap(),
+    )
+    .unwrap();
+    let raw_artifact = component.serialize().unwrap();
+    let hmac_key = [0x42u8; 32];
+    let runtime = WasmRuntime::new().unwrap().with_artifact_hmac_key(hmac_key);
+    assert!(
+        runtime.prepare(&raw_artifact, base_config()).is_err(),
+        "unauthenticated raw serialized component must be rejected"
+    );
+    let artifact = super::compiler::wrap_authenticated_artifact(&raw_artifact, &hmac_key);
+    assert_eq!(
+        runtime
+            .prepare(&artifact, base_config())
+            .unwrap()
+            .execution_model(),
         ComponentExecutionModel::WasiHttpIncomingHandler
     );
 }
@@ -418,7 +543,10 @@ fn test_spawn_instance_fails_for_missing_allowed_filesystem_path() {
     let runtime = WasmRuntime::new().expect("Failed to create WasmRuntime");
     let wasm_bytes = wat::parse_str(no_op_component_with_wasi_cli_run_interface()).unwrap();
     let artifact = runtime.compile(&wasm_bytes).unwrap();
-    let err = match runtime.prepare(&artifact, config) {
+    // Model detection is metadata-only; filesystem capabilities are opened when
+    // an instance is created, where the missing-path refusal must still apply.
+    let prepared = runtime.prepare(&artifact, config).unwrap();
+    let err = match prepared.spawn_instance(vec![], 8080, None) {
         Ok(_) => panic!("missing preopen path should fail"),
         Err(err) => err,
     };
@@ -444,6 +572,56 @@ fn test_socket_policy_check_separates_bind_from_outbound_tcp() {
         ),
         Err("outbound tcp disabled")
     );
+}
+
+#[tokio::test]
+async fn test_outbound_tcp_ephemeral_bind_keeps_listen_and_destination_restrictions() {
+    let mut policy = base_instance_policy();
+    policy.network.allow_inbound = false;
+    policy.network.allow_outbound_tcp = true;
+    policy.network.allowed_cidrs = vec!["127.0.0.0/8".into()];
+    let enforcer = PolicyEnforcer::new(policy.clone());
+    let check = SocketPolicyCheck::from_instance_policy(&policy);
+    assert!(check
+        .check("0.0.0.0:0".parse().unwrap(), SocketAddrUse::TcpBind)
+        .is_ok());
+    let composed = compose_socket_addr_check(check, enforcer.clone(), None);
+    assert!((composed)("0.0.0.0:0".parse().unwrap(), SocketAddrUse::TcpBind).await);
+    assert!((composed)("[::]:0".parse().unwrap(), SocketAddrUse::TcpBind).await);
+    assert!(!(composed)("0.0.0.0:0".parse().unwrap(), SocketAddrUse::TcpListen).await);
+    assert!(!(composed)("0.0.0.0:49152".parse().unwrap(), SocketAddrUse::TcpListen).await);
+    assert!(!(composed)("0.0.0.0:49152".parse().unwrap(), SocketAddrUse::TcpBind).await);
+    assert!(!(composed)("192.0.2.1:5432".parse().unwrap(), SocketAddrUse::TcpConnect).await);
+    assert_eq!(
+        enforcer
+            .counters
+            .outbound_connections_total
+            .load(Ordering::Relaxed),
+        0
+    );
+    assert!((composed)("127.0.0.1:5432".parse().unwrap(), SocketAddrUse::TcpConnect).await);
+    assert_eq!(
+        enforcer
+            .counters
+            .outbound_connections_total
+            .load(Ordering::Relaxed),
+        1
+    );
+
+    policy.network.allow_outbound_tcp = false;
+    let denied = compose_socket_addr_check(
+        SocketPolicyCheck::from_instance_policy(&policy),
+        PolicyEnforcer::new(policy.clone()),
+        None,
+    );
+    assert!(!(denied)("0.0.0.0:0".parse().unwrap(), SocketAddrUse::TcpBind).await);
+    policy.network.allow_outbound_tcp = true;
+    let denied = compose_socket_addr_check(
+        SocketPolicyCheck::from_instance_policy(&policy),
+        PolicyEnforcer::new(policy),
+        Some(Arc::new(|_, _| Box::pin(async { false }))),
+    );
+    assert!(!(denied)("0.0.0.0:0".parse().unwrap(), SocketAddrUse::TcpBind).await);
 }
 
 #[test]

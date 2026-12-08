@@ -1,7 +1,7 @@
 // crates/storage/src/secrets.rs
 use crate::{tables::KEK, tables::SECRETS, Store};
 use common::{error::PlatformError, types::AppId};
-use redb::ReadableDatabase;
+use redb::{ReadableDatabase, ReadableTable};
 
 impl Store {
     pub fn save_secrets(&self, id: &AppId, encrypted_blob: &[u8]) -> Result<(), PlatformError> {
@@ -18,6 +18,36 @@ impl Store {
                 .map_err(PlatformError::storage_source)?;
         }
         tx.commit().map_err(PlatformError::storage_source)
+    }
+
+    /// Atomically read-modify-write an app's secrets blob inside a single write transaction.
+    ///
+    /// The closure receives the current stored blob (if any) and returns the new blob to write.
+    /// If the closure returns an error, the write transaction is rolled back without modifying state.
+    pub fn update_secrets_atomic<F, T>(&self, id: &AppId, f: F) -> Result<T, PlatformError>
+    where
+        F: FnOnce(Option<Vec<u8>>) -> Result<(Vec<u8>, T), PlatformError>,
+    {
+        let tx = self
+            .db
+            .begin_write()
+            .map_err(PlatformError::storage_source)?;
+        let out = {
+            let mut table = tx
+                .open_table(SECRETS)
+                .map_err(PlatformError::storage_source)?;
+            let current = table
+                .get(id.0.as_str())
+                .map_err(PlatformError::storage_source)?
+                .map(|v| v.value().to_vec());
+            let (updated_blob, out) = f(current)?;
+            table
+                .insert(id.0.as_str(), updated_blob.as_slice())
+                .map_err(PlatformError::storage_source)?;
+            out
+        };
+        tx.commit().map_err(PlatformError::storage_source)?;
+        Ok(out)
     }
 
     pub fn load_secrets(&self, id: &AppId) -> Result<Option<Vec<u8>>, PlatformError> {

@@ -1,4 +1,17 @@
 use super::*;
+
+fn test_connect_info(
+    gateway: &InternalGateway,
+    peer: SocketAddr,
+) -> ConnectInfo<GatewayConnectInfo> {
+    ConnectInfo(GatewayConnectInfo {
+        peer,
+        snapshot: gateway
+            .namespace_map
+            .as_ref()
+            .and_then(|map| map.snapshot_connection(peer)),
+    })
+}
 use axum::body::Body;
 use http::HeaderValue;
 use hyper::service::service_fn;
@@ -6,6 +19,69 @@ use jsonwebtoken::{DecodingKey, EncodingKey};
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 use tokio::net::TcpListener;
+
+#[tokio::test]
+async fn accept_captures_connection_proof_once() {
+    let map = Arc::new(ebpf_monitor::NamespaceMap::new_fallback());
+    map.register_tid(
+        42,
+        ebpf_monitor::common::TidIdentity::new("default", "caller:v1"),
+    )
+    .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target = listener.local_addr().unwrap();
+    let mut listener = IdentityListener {
+        listener,
+        namespace_map: Some(map.clone()),
+    };
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let peer = socket.local_addr().unwrap();
+    map.bind_port(peer.port(), 42);
+    let _client = socket.connect(target).await.unwrap();
+    let (_server, captured) = axum::serve::Listener::accept(&mut listener).await;
+    assert_eq!(captured.peer, peer);
+    let proof = captured.snapshot.as_ref().unwrap();
+    assert!(map.resolve_connection(proof).is_some());
+    map.bind_port(peer.port(), 42);
+    assert!(map.resolve_connection(proof).is_none());
+
+    let client = tokio::net::TcpStream::connect(target).await.unwrap();
+    let (_server, absent) = axum::serve::Listener::accept(&mut listener).await;
+    assert!(absent.snapshot.is_none());
+    map.bind_port(client.local_addr().unwrap().port(), 42);
+    assert!(
+        absent.snapshot.is_none(),
+        "late binding must not change accepted proof"
+    );
+}
+
+#[tokio::test]
+async fn handler_rejects_retired_connection_even_if_port_is_rebound() {
+    let (gw, _) = setup_gateway_with(
+        Arc::new(proxy::gateway::Gateway::new(None)),
+        supervisor::network::RegisteredEndpoint {
+            addr: "127.0.0.1:9".parse().unwrap(),
+            h2c: false,
+            request_timeout_ms: None,
+        },
+    )
+    .await;
+    let connection = test_connect_info(&gw, "127.0.0.1:54321".parse().unwrap());
+    assert!(connection.0.snapshot.is_some());
+    gw.namespace_map.as_ref().unwrap().bind_port(54321, 42);
+    let request = Request::builder()
+        .uri("/")
+        .header("host", "target.default.internal")
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(
+        proxy_handler(State(gw), connection, request)
+            .await
+            .unwrap_err(),
+        StatusCode::UNAUTHORIZED
+    );
+}
 
 #[path = "../../proxy/testdata/jwt_test_key.rs"]
 mod jwt_test_key;
@@ -33,38 +109,6 @@ async fn setup_gateway() -> (Arc<InternalGateway>, common::types::AppId) {
     (gw, app_id)
 }
 
-#[tokio::test]
-async fn test_caller_identity_waits_for_asynchronous_ebpf_binding() {
-    let namespace_map = Arc::new(ebpf_monitor::NamespaceMap::new_fallback());
-    namespace_map
-        .register_tid(
-            4242,
-            ebpf_monitor::common::TidIdentity::new("default", "caller:v1"),
-        )
-        .unwrap();
-
-    let delayed_map = namespace_map.clone();
-    tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(5)).await;
-        delayed_map.bind_port(54321, 4242);
-    });
-
-    let identity = resolve_caller_identity(&namespace_map, 54321)
-        .await
-        .expect("identity should resolve after the asynchronous binding arrives");
-    assert_eq!(identity.namespace, "default");
-    assert_eq!(identity.app_id, "caller:v1");
-    assert_eq!(identity.tid, 4242);
-}
-
-#[tokio::test]
-async fn test_caller_identity_wait_remains_fail_closed() {
-    let namespace_map = ebpf_monitor::NamespaceMap::new_fallback();
-    assert!(resolve_caller_identity(&namespace_map, 54321)
-        .await
-        .is_none());
-}
-
 async fn setup_gateway_with(
     gateway_config: Arc<proxy::gateway::Gateway>,
     endpoint: supervisor::network::RegisteredEndpoint,
@@ -77,7 +121,7 @@ async fn setup_gateway_with(
     namespace_map
         .register_tid(
             4242,
-            ebpf_monitor::common::TidIdentity::new("default", "caller:v1"),
+            ebpf_monitor::common::TidIdentity::new("default", "default/caller:v1"),
         )
         .unwrap();
     namespace_map.bind_port(54321, 4242);
@@ -129,8 +173,8 @@ async fn test_gateway_with_provider() -> (Arc<proxy::gateway::Gateway>, String, 
             "sub": "user-123",
             "iss": "https://test-issuer.example.com",
             "aud": "test-audience",
-            "exp": (chrono::Utc::now() + chrono::Duration::hours(1)).timestamp(),
-            "iat": chrono::Utc::now().timestamp(),
+            "exp": (jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1)).as_second(),
+            "iat": jiff::Timestamp::now().as_second(),
             "realm_access": { "roles": ["admin"] },
             "scope": "admin:users read:users",
         }),
@@ -143,8 +187,8 @@ async fn test_gateway_with_provider() -> (Arc<proxy::gateway::Gateway>, String, 
             "sub": "user-123",
             "iss": "https://test-issuer.example.com",
             "aud": "test-audience",
-            "exp": (chrono::Utc::now() + chrono::Duration::hours(1)).timestamp(),
-            "iat": chrono::Utc::now().timestamp(),
+            "exp": (jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1)).as_second(),
+            "iat": jiff::Timestamp::now().as_second(),
             "realm_access": { "roles": ["admin"] },
             "scope": "read:users",
         }),
@@ -175,6 +219,12 @@ async fn spawn_h2c_test_server() -> SocketAddr {
                     .and_then(|value| value.to_str().ok()),
                 Some("user-123")
             );
+            assert_eq!(req.headers()["x-source-app"], "default/caller:v1");
+            assert_eq!(req.headers()["x-source-namespace"], "default");
+            assert_eq!(req.headers()["x-user-roles"], "admin");
+            assert_eq!(req.headers().get_all("x-user-id").iter().count(), 1);
+            assert!(!req.headers().contains_key("x-user-email"));
+            assert!(!req.headers().contains_key("x-user-custom"));
             Ok::<_, std::convert::Infallible>(
                 Response::builder()
                     .status(StatusCode::OK)
@@ -317,8 +367,8 @@ async fn test_proxy_handler_rejects_forged_internal_identity_headers() {
         .unwrap();
 
     let result = proxy_handler(
-        State(gw),
-        ConnectInfo(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 54321)),
+        State(gw.clone()),
+        test_connect_info(&gw, SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 54321)),
         req,
     )
     .await;
@@ -355,6 +405,7 @@ async fn test_internal_gateway_rejects_missing_bearer_token_for_route_auth() {
         supervisor::network::RegisteredEndpoint {
             addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 10101),
             h2c: false,
+            request_timeout_ms: None,
         },
     )
     .await;
@@ -367,8 +418,8 @@ async fn test_internal_gateway_rejects_missing_bearer_token_for_route_auth() {
         .unwrap();
 
     let result = proxy_handler(
-        State(gw),
-        ConnectInfo(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 54321)),
+        State(gw.clone()),
+        test_connect_info(&gw, SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 54321)),
         req,
     )
     .await;
@@ -403,6 +454,7 @@ async fn test_internal_gateway_enforces_endpoint_scopes() {
         supervisor::network::RegisteredEndpoint {
             addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 10101),
             h2c: false,
+            request_timeout_ms: None,
         },
     )
     .await;
@@ -416,8 +468,8 @@ async fn test_internal_gateway_enforces_endpoint_scopes() {
         .unwrap();
 
     let result = proxy_handler(
-        State(gw),
-        ConnectInfo(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 54321)),
+        State(gw.clone()),
+        test_connect_info(&gw, SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 54321)),
         req,
     )
     .await;
@@ -433,6 +485,7 @@ async fn test_internal_gateway_forwards_h2c_with_identity_headers() {
         .set_route_config(
             "default/target:v1",
             common::types::GatewayRouteConfig {
+                allowed_callers: Some(vec!["default/caller:v1".into()]),
                 auth: common::types::AuthPolicy::Authenticated,
                 ..Default::default()
             },
@@ -444,6 +497,7 @@ async fn test_internal_gateway_forwards_h2c_with_identity_headers() {
         supervisor::network::RegisteredEndpoint {
             addr: upstream_addr,
             h2c: true,
+            request_timeout_ms: None,
         },
     )
     .await;
@@ -460,13 +514,19 @@ async fn test_internal_gateway_forwards_h2c_with_identity_headers() {
         .method("GET")
         .uri("/grpc")
         .header("host", "target.default.internal")
+        .header("X-User-Id", "forged")
+        .header("x-user-id", "duplicate")
+        .header("X-User-Email", "forged@example.com")
+        .header("X-User-Custom", "forged")
+        .header("X-Source-App", "forged")
+        .header("X-Source-Namespace", "forged")
         .header("authorization", format!("Bearer {good_token}"))
         .body(Body::empty())
         .unwrap();
 
     let resp = proxy_handler(
-        State(gw),
-        ConnectInfo(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 54321)),
+        State(gw.clone()),
+        test_connect_info(&gw, SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 54321)),
         req,
     )
     .await
@@ -477,6 +537,129 @@ async fn test_internal_gateway_forwards_h2c_with_identity_headers() {
         .await
         .unwrap();
     assert_eq!(&body[..], b"ok");
+}
+
+#[tokio::test]
+async fn mesh_caller_allowlist_cannot_be_forged_or_bypassed_by_target_version() {
+    for version in ["v1", "v2"] {
+        for callers in [vec![], vec!["default/trusted:v1".to_string()]] {
+            let gateway = Arc::new(proxy::gateway::Gateway::new(None));
+            let endpoint = supervisor::network::RegisteredEndpoint {
+                addr: "127.0.0.1:9".parse().unwrap(),
+                h2c: false,
+                request_timeout_ms: None,
+            };
+            let (gw, original) = setup_gateway_with(gateway.clone(), endpoint).await;
+            if version != "v1" {
+                gw.registry.deregister(&original, &endpoint.addr).await;
+                gw.registry
+                    .register_endpoint(
+                        &common::types::AppId::new_namespaced("default", "target", version),
+                        endpoint,
+                    )
+                    .await;
+            }
+            gateway
+                .set_route_config(
+                    &format!("default/target:{version}"),
+                    common::types::GatewayRouteConfig {
+                        allowed_callers: Some(callers),
+                        ..Default::default()
+                    },
+                )
+                .await;
+            let request = Request::builder()
+                .uri("/")
+                .header("host", "target.default.internal")
+                .header("x-source-app", "default/trusted:v1")
+                .header("X-Source-App", "default/trusted:v1")
+                .body(Body::empty())
+                .unwrap();
+            let result = proxy_handler(
+                State(gw.clone()),
+                test_connect_info(&gw, "127.0.0.1:54321".parse().unwrap()),
+                request,
+            )
+            .await;
+            assert_eq!(
+                result.unwrap_err(),
+                StatusCode::FORBIDDEN,
+                "target revision {version}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn denied_caller_does_not_trigger_cold_start() {
+    let (base, _) = setup_gateway().await;
+    base.gateway_config
+        .set_route_config(
+            "default/cold:v3",
+            common::types::GatewayRouteConfig {
+                allowed_callers: Some(vec!["default/trusted:v1".into()]),
+                ..Default::default()
+            },
+        )
+        .await;
+    let map = Arc::new(ebpf_monitor::NamespaceMap::new_fallback());
+    map.register_tid(
+        42,
+        ebpf_monitor::common::TidIdentity::new("default", "default/untrusted:v1"),
+    )
+    .unwrap();
+    map.bind_port(54321, 42);
+    let gateway = InternalGateway::new(
+        base.registry.clone(),
+        base.rate_limiter.clone(),
+        base.circuit_breaker.clone(),
+        base.gateway_config.clone(),
+    )
+    .with_namespace_map(map)
+    .with_ebpf_active(true)
+    .with_cold_start(Arc::new(|_| {
+        Box::pin(async { panic!("denied caller must not cold start the target") })
+    }));
+    let request = Request::builder()
+        .uri("/")
+        .header("host", "cold.default.internal")
+        .body(Body::empty())
+        .unwrap();
+    let connection = test_connect_info(&gateway, "127.0.0.1:54321".parse().unwrap());
+    let result = proxy_handler(State(Arc::new(gateway)), connection, request).await;
+    assert_eq!(result.unwrap_err(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn stale_endpoint_owner_in_another_namespace_fails_closed() {
+    let endpoint = supervisor::network::RegisteredEndpoint {
+        addr: "127.0.0.1:9".parse().unwrap(),
+        h2c: false,
+        request_timeout_ms: None,
+    };
+    let (gateway, _) =
+        setup_gateway_with(Arc::new(proxy::gateway::Gateway::new(None)), endpoint).await;
+    // The selected address remains under the old name, while ownership has
+    // changed. Do not authorize against the replacement's unrelated policy.
+    gateway
+        .registry
+        .register_endpoint(
+            &common::types::AppId::new_namespaced("other", "replacement", "v2"),
+            endpoint,
+        )
+        .await;
+    let request = Request::builder()
+        .uri("/")
+        .header("host", "target.default.internal")
+        .body(Body::empty())
+        .unwrap();
+    let result = proxy_handler(
+        State(gateway.clone()),
+        test_connect_info(&gateway, "127.0.0.1:54321".parse().unwrap()),
+        request,
+    )
+    .await;
+    assert_eq!(result.unwrap_err(), StatusCode::SERVICE_UNAVAILABLE);
 }
 
 #[tokio::test]
@@ -511,8 +694,8 @@ async fn test_internal_gateway_rejects_oversized_request_body_from_content_lengt
         .unwrap();
 
     let result = proxy_handler(
-        State(gw),
-        ConnectInfo(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 54321)),
+        State(gw.clone()),
+        test_connect_info(&gw, SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 54321)),
         req,
     )
     .await;
@@ -549,6 +732,7 @@ async fn test_internal_gateway_enforces_endpoint_rate_limit() {
         supervisor::network::RegisteredEndpoint {
             addr: upstream_addr,
             h2c: false,
+            request_timeout_ms: None,
         },
     )
     .await;
@@ -561,7 +745,7 @@ async fn test_internal_gateway_enforces_endpoint_rate_limit() {
         .unwrap();
     let resp1 = proxy_handler(
         State(gw.clone()),
-        ConnectInfo(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 54321)),
+        test_connect_info(&gw, SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 54321)),
         req1,
     )
     .await
@@ -575,11 +759,82 @@ async fn test_internal_gateway_enforces_endpoint_rate_limit() {
         .body(Body::empty())
         .unwrap();
     let resp2 = proxy_handler(
-        State(gw),
-        ConnectInfo(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 54321)),
+        State(gw.clone()),
+        test_connect_info(&gw, SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 54321)),
         req2,
     )
     .await;
 
     assert_eq!(resp2.unwrap_err(), StatusCode::TOO_MANY_REQUESTS);
+}
+
+#[tokio::test]
+async fn anonymous_mesh_request_has_only_kernel_derived_caller_identity() {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        hyper::server::conn::http1::Builder::new()
+            .serve_connection(
+                TokioIo::new(stream),
+                service_fn(|req: Request<Incoming>| async move {
+                    assert_eq!(req.headers()["x-source-app"], "default/caller:v1");
+                    assert_eq!(req.headers()["x-source-namespace"], "default");
+                    assert_eq!(req.headers().get_all("x-source-app").iter().count(), 1);
+                    for name in [
+                        "x-user-id",
+                        "x-user-email",
+                        "x-user-roles",
+                        "x-user-custom",
+                        "x-namespace",
+                        "x-source-tid",
+                    ] {
+                        assert!(!req.headers().contains_key(name), "{name}");
+                    }
+                    Ok::<_, std::convert::Infallible>(Response::new(Body::from("verified")))
+                }),
+            )
+            .await
+            .unwrap();
+    });
+    let (gw, _) = setup_gateway_with(
+        Arc::new(proxy::gateway::Gateway::new(None)),
+        supervisor::network::RegisteredEndpoint {
+            addr,
+            h2c: false,
+            request_timeout_ms: None,
+        },
+    )
+    .await;
+    let mut req = Request::builder()
+        .uri("/")
+        .header("host", "target.default.internal")
+        .body(Body::empty())
+        .unwrap();
+    for name in [
+        "X-User-Id",
+        "X-User-Email",
+        "X-User-Roles",
+        "X-User-Custom",
+        "X-Source-App",
+        "X-Source-Namespace",
+        "X-Namespace",
+        "X-Source-Tid",
+    ] {
+        let name = http::HeaderName::from_bytes(name.as_bytes()).unwrap();
+        req.headers_mut()
+            .append(name.clone(), HeaderValue::from_static("forged"));
+        req.headers_mut()
+            .append(name, HeaderValue::from_static("duplicate"));
+    }
+    let resp = proxy_handler(
+        State(gw.clone()),
+        test_connect_info(&gw, SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 54321)),
+        req,
+    )
+    .await
+    .unwrap();
+    let body = axum::body::to_bytes(resp.into_body(), 1024).await.unwrap();
+    assert_eq!(&body[..], b"verified");
+    server.abort();
 }

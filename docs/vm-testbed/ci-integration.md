@@ -56,7 +56,7 @@ sudo apt-get install -y build-essential bc bison flex libssl-dev libelf-dev
 # 4. Install Rust (as github-runner)
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 source $HOME/.cargo/env
-rustup target add wasm32-wasip2
+rustup target add wasm32-wasip2 wasm32-wasip3
 
 # 5. Install the checksum-pinned Firecracker version from kernel-testbed.env
 sudo ./scripts/vm/install-firecracker.sh
@@ -201,13 +201,13 @@ cache:
 
 unit-tests:
   stage: test
-  image: rust:1.98.1
+  image: rust:1.100.1
   script:
     - cargo check --workspace --all-targets --exclude http-hello-component --exclude wasi-grpc-echo
 
 vm-testbed:
   stage: vm-testbed
-  image: rust:1.98.1
+  image: rust:1.100.1
   tags:
     - kvm  # Requires GitLab runner with KVM
   script:

@@ -50,6 +50,10 @@ struct Cli {
     #[arg(long, env = "WASM_CTL_NATS_CLIENT_KEY")]
     nats_client_key: Option<String>,
 
+    /// Custom PEM CA certificate file to trust for HTTPS node/deploy API endpoints.
+    #[arg(long, env = "WASM_CTL_CA_CERT")]
+    ca_cert: Option<String>,
+
     /// Bearer token for admin API authentication.
     /// Can also be set via WASM_CTL_AUTH_TOKEN environment variable,
     /// or in ~/.wasm-ctl/config.toml under [auth] token = "...".
@@ -548,7 +552,16 @@ impl NodeAction {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let cli = Cli::parse();
+
+    let auth_token = resolve_auth_token(cli.auth_token.as_deref());
+    let http = build_http_client(auth_token.as_deref(), cli.ca_cert.as_deref())?;
+    // Policy inspection is HTTP-only (or local for preset listing). It must
+    // remain usable without control-plane NATS connectivity or credentials.
+    if let Commands::Policy { action } = cli.command {
+        return cmds::policy::run(action, &cli.node_api, &http).await;
+    }
 
     let nats_has_explicit_security = cli.nats_creds.is_some()
         || cli.nats_ca_cert.is_some()
@@ -566,9 +579,6 @@ async fn main() -> anyhow::Result<()> {
     } else {
         messaging::NatsBus::connect(&cli.nats_url).await?
     };
-    let auth_token = resolve_auth_token(cli.auth_token.as_deref());
-    let http = build_http_client(auth_token.as_deref())?;
-
     match cli.command {
         Commands::Deploy(args) => {
             cmds::deploy::run(*args, &bus, &cli.node_api, cli.deploy_api.as_deref(), &http).await?
@@ -655,8 +665,11 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Build an HTTP client with an optional Bearer token in the default headers.
-fn build_http_client(token: Option<&str>) -> anyhow::Result<reqwest::Client> {
+/// Build an HTTP client with an optional Bearer token and custom HTTPS CA root.
+fn build_http_client(
+    token: Option<&str>,
+    ca_cert_path: Option<&str>,
+) -> anyhow::Result<reqwest::Client> {
     let mut headers = reqwest::header::HeaderMap::new();
 
     if let Some(t) = token {
@@ -669,8 +682,20 @@ fn build_http_client(token: Option<&str>) -> anyhow::Result<reqwest::Client> {
         }
     }
 
-    reqwest::Client::builder()
+    let mut builder = reqwest::Client::builder()
         .default_headers(headers)
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .timeout(std::time::Duration::from_secs(60));
+
+    if let Some(path) = ca_cert_path.map(str::trim).filter(|p| !p.is_empty()) {
+        let pem = std::fs::read(path)
+            .map_err(|e| anyhow::anyhow!("failed to read CA certificate {path}: {e}"))?;
+        let cert = reqwest::Certificate::from_pem(&pem)
+            .map_err(|e| anyhow::anyhow!("failed to parse PEM CA certificate {path}: {e}"))?;
+        builder = builder.add_root_certificate(cert);
+    }
+
+    builder
         .build()
         .map_err(|e| anyhow::anyhow!("failed to build HTTP client: {}", e))
 }
@@ -767,6 +792,13 @@ mod tests {
             }
             _ => panic!("expected scoped node drain command"),
         }
+    }
+
+    #[test]
+    fn parses_custom_ca_cert_flag() {
+        let cli = Cli::try_parse_from(["wasm-ctl", "--ca-cert", "/etc/wasm-node/ca.crt", "status"])
+            .expect("status command with --ca-cert should parse");
+        assert_eq!(cli.ca_cert.as_deref(), Some("/etc/wasm-node/ca.crt"));
     }
 
     #[test]

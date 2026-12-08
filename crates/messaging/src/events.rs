@@ -262,7 +262,46 @@ pub enum Event {
     },
 }
 
+/// Sanitize an identifier embedded as a single NATS subject token so dots,
+/// wildcards, or whitespace can never change subject token boundaries or bypass
+/// per-node NATS ACL patterns.
+pub(crate) fn sanitize_event_subject_token(value: &str) -> String {
+    if value.is_empty() {
+        return "_".to_string();
+    }
+    value
+        .chars()
+        .map(|ch| {
+            if ch == '.' || ch == '*' || ch == '>' || ch.is_whitespace() || ch.is_control() {
+                '_'
+            } else {
+                ch
+            }
+        })
+        .collect()
+}
+
 impl Event {
+    /// Returns the node ID claimed by node-originated events so authenticated
+    /// control-plane receivers can verify that `MessageEnvelope.sender` matches.
+    pub fn declared_sender_node_id(&self) -> Option<&str> {
+        match self {
+            Event::InstanceReady { node_id, .. }
+            | Event::InstanceDead { node_id, .. }
+            | Event::NodeLoad { node_id, .. }
+            | Event::NodeJoined { node_id, .. }
+            | Event::NodeUpgradeComplete { node_id, .. }
+            | Event::NodeDraining { node_id, .. }
+            | Event::NodeUnderPressure { node_id, .. }
+            | Event::NodePressureRecovered { node_id, .. }
+            | Event::SecurityIncident { node_id, .. }
+            | Event::ConfigHotReload { node_id, .. }
+            | Event::NodeHealthChanged { node_id, .. }
+            | Event::NodeHealthSnapshot { node_id, .. } => Some(node_id.as_str()),
+            _ => None,
+        }
+    }
+
     /// Convert to NATS subject string.
     pub fn subject(&self) -> String {
         match self {
@@ -273,12 +312,20 @@ impl Event {
             Event::InstanceReady {
                 app_id, node_id, ..
             } => {
-                format!("instance.ready.{}.{}", app_id.0, node_id)
+                format!(
+                    "instance.ready.{}.{}",
+                    sanitize_event_subject_token(&app_id.0),
+                    sanitize_event_subject_token(node_id)
+                )
             }
             Event::InstanceDead {
                 app_id, node_id, ..
             } => {
-                format!("instance.dead.{}.{}", app_id.0, node_id)
+                format!(
+                    "instance.dead.{}.{}",
+                    sanitize_event_subject_token(&app_id.0),
+                    sanitize_event_subject_token(node_id)
+                )
             }
             Event::SecretUpdate {
                 app_id,
@@ -286,72 +333,119 @@ impl Event {
                 ..
             } => match target_node_id {
                 Some(target_node_id) => {
-                    format!("secrets.update.{}.{}", app_id.0, target_node_id)
+                    format!(
+                        "secrets.update.{}.{}",
+                        sanitize_event_subject_token(&app_id.0),
+                        sanitize_event_subject_token(target_node_id)
+                    )
                 }
-                None => format!("secrets.update.{}", app_id.0),
+                None => format!("secrets.update.{}", sanitize_event_subject_token(&app_id.0)),
             },
             Event::SecretDelete {
                 app_id,
                 target_node_id,
                 ..
-            } => format!("secrets.delete.{}.{}", app_id.0, target_node_id),
+            } => format!(
+                "secrets.delete.{}.{}",
+                sanitize_event_subject_token(&app_id.0),
+                sanitize_event_subject_token(target_node_id)
+            ),
             Event::ConfigUpdate { app_id, .. } => {
-                format!("config.update.{}", app_id.0)
+                format!("config.update.{}", sanitize_event_subject_token(&app_id.0))
             }
             Event::GatewayConfigUpdate { app_id, .. } => {
-                format!("gateway.config.update.{}", app_id.0)
+                format!(
+                    "gateway.config.update.{}",
+                    sanitize_event_subject_token(&app_id.0)
+                )
             }
             Event::GatewayConfigRemove { app_id, .. } => {
-                format!("gateway.config.remove.{}", app_id.0)
+                format!(
+                    "gateway.config.remove.{}",
+                    sanitize_event_subject_token(&app_id.0)
+                )
             }
             Event::DeployIngressArtifactReplicated { expected_hash, .. } => {
-                format!("platform.deploy_ingress.artifact.{}", expected_hash)
+                format!(
+                    "platform.deploy_ingress.artifact.{}",
+                    sanitize_event_subject_token(expected_hash)
+                )
             }
             Event::NodeLoad { node_id, .. } => {
-                format!("node.load.{}", node_id)
+                format!("node.load.{}", sanitize_event_subject_token(node_id))
             }
             Event::NodeJoined { node_id, .. } => {
-                format!("cluster.node_joined.{}", node_id)
+                format!(
+                    "cluster.node_joined.{}",
+                    sanitize_event_subject_token(node_id)
+                )
             }
             Event::StateSnapshot { for_node_id, .. } => {
-                format!("cluster.snapshot.{}", for_node_id)
+                format!(
+                    "cluster.snapshot.{}",
+                    sanitize_event_subject_token(for_node_id)
+                )
             }
             Event::NodeUpgrade { target_node, .. } => {
                 if target_node == "*" {
                     "platform.upgrade.rolling".to_string()
                 } else {
-                    format!("platform.upgrade.{}", target_node)
+                    format!(
+                        "platform.upgrade.{}",
+                        sanitize_event_subject_token(target_node)
+                    )
                 }
             }
             Event::NodeUpgradeComplete { node_id, .. } => {
-                format!("platform.upgrade_complete.{}", node_id)
+                format!(
+                    "platform.upgrade_complete.{}",
+                    sanitize_event_subject_token(node_id)
+                )
             }
             Event::NodeDraining { node_id, .. } => {
-                format!("platform.draining.{}", node_id)
+                format!(
+                    "platform.draining.{}",
+                    sanitize_event_subject_token(node_id)
+                )
             }
 
             // ── eBPF Monitor Events ──────────────────────────────────
             Event::NodeUnderPressure { node_id, .. } => {
-                format!("ebpf.pressure.{}", node_id)
+                format!("ebpf.pressure.{}", sanitize_event_subject_token(node_id))
             }
             Event::NodePressureRecovered { node_id, .. } => {
-                format!("ebpf.pressure.recovered.{}", node_id)
+                format!(
+                    "ebpf.pressure.recovered.{}",
+                    sanitize_event_subject_token(node_id)
+                )
             }
             Event::SecurityIncident { node_id, .. } => {
-                format!("ebpf.security.incident.{}", node_id)
+                format!(
+                    "ebpf.security.incident.{}",
+                    sanitize_event_subject_token(node_id)
+                )
             }
 
             // ── Configuration Hot-Reload ──────────────────────────────────────
             Event::ConfigHotReload { node_id, .. } => {
-                format!("config.hot_reload.{}", node_id)
+                format!(
+                    "config.hot_reload.{}",
+                    sanitize_event_subject_token(node_id)
+                )
             }
 
             // ── Health Events ──────────────────────────────────────────────
             Event::NodeHealthChanged { node_id, .. } => {
-                format!("cluster.health.changed.{}", node_id)
+                format!(
+                    "cluster.health.changed.{}",
+                    sanitize_event_subject_token(node_id)
+                )
             }
             Event::NodeHealthSnapshot { node_id, .. } => {
-                format!("cluster.health.snapshot.{}", node_id)
+                format!(
+                    "cluster.health.snapshot.{}",
+                    sanitize_event_subject_token(node_id)
+                )
             }
         }
     }

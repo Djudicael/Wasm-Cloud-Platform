@@ -1,10 +1,16 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+# shellcheck source=scripts/vm/lib-oidc-hub.sh
+source "$script_dir/lib-oidc-hub.sh"
+
 state_file=.vm-testbed-state.json
 database=oidc
 database_user=oidc
-application_dir=../openid_connect_wasi
+oidc_source=$OIDC_HUB_DEFAULT_SOURCE
+oidc_version=$OIDC_HUB_DEFAULT_VERSION
+application_dir=
 migrator=
 backend_host=oidc-backend.internal
 frontend_host=oidc.local
@@ -14,7 +20,9 @@ while (($#)); do
     --state-file) state_file=${2:?missing state path}; shift 2 ;;
     --database) database=${2:?missing database}; shift 2 ;;
     --user) database_user=${2:?missing user}; shift 2 ;;
-    --application-dir) application_dir=${2:?missing application directory}; shift 2 ;;
+    --oidc-source) oidc_source=${2:?missing OIDC source (release|ghcr|local)}; shift 2 ;;
+    --oidc-version) oidc_version=${2:?missing OIDC version/tag}; shift 2 ;;
+    --application-dir) application_dir=${2:?missing application directory}; oidc_source=local; shift 2 ;;
     --migrator) migrator=${2:?missing migrator path}; shift 2 ;;
     --backend-host) backend_host=${2:?missing backend host}; shift 2 ;;
     --frontend-host) frontend_host=${2:?missing frontend host}; shift 2 ;;
@@ -204,11 +212,13 @@ podman wait "$table_lock_container" >/dev/null
 cleanup_container "$table_lock_container"
 
 echo "[4/5] Migration lock serializes writers and recovers"
+oidc_hub_ensure_source_dir "$oidc_source" "$oidc_version" "$application_dir"
+application_dir=$(realpath "$OIDC_SOURCE_DIR")
 if [[ -z $migrator ]]; then
-  application_dir=$(realpath "$application_dir")
-  migrator=${CARGO_TARGET_DIR:-/tmp/openid-connect-wasi-target}/release/oidc-migrate
+  oidc_target_dir=${OIDC_CARGO_TARGET_DIR:-/tmp/openid-connect-wasi-target}
+  migrator=$oidc_target_dir/release/oidc-migrate
   if [[ ! -x $migrator ]]; then
-    (cd "$application_dir" && cargo build --release -p oidc-migrate)
+    (cd "$application_dir" && CARGO_TARGET_DIR="$oidc_target_dir" cargo build --release -p oidc-migrate)
   fi
 fi
 migrator=$(realpath "$migrator")

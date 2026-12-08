@@ -1,8 +1,18 @@
 // crates/runtime/src/executor.rs
 use crate::limits::{
-    configure_service_store, configure_store, read_fuel_remaining, IoStats, MemoryLimiter,
+    configure_async_request_store, configure_service_store, read_fuel_remaining, IoStats,
+    MemoryLimiter,
 };
 use crate::policy_tracker::{PolicyCounters, PolicyEnforcer};
+mod http_policy;
+mod http_resources;
+mod observations;
+mod p3;
+mod triggers;
+pub use observations::{HttpExecution, HttpExecutionObserver};
+pub use triggers::TriggerHandle;
+mod socket_deadlines;
+mod socket_egress;
 mod socket_policy;
 use common::{
     error::PlatformError,
@@ -13,8 +23,11 @@ use hyper::body::{Body as HyperBodyTrait, Frame, SizeHint};
 use hyper::server::conn::http2;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo};
-pub(crate) use socket_policy::{compose_socket_addr_check, SocketPolicyCheck};
+#[cfg(test)]
+pub(crate) use socket_policy::compose_socket_addr_check;
+pub(crate) use socket_policy::SocketPolicyCheck;
 pub use socket_policy::{SocketAddrCheckFn, SocketAddrUse};
+use std::collections::HashSet;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::path::Path;
@@ -94,11 +107,9 @@ fn configure_filesystem_preopens(
 }
 
 fn resolve_instance_policy(config: &AppConfig, port: u16) -> Result<InstancePolicy, PlatformError> {
-    match config.policy.as_ref() {
-        Some(p) => p.resolve(port),
-        None => common::policy::PolicyConfig::default().resolve(port),
-    }
-    .map_err(|e| PlatformError::runtime(format!("invalid policy config: {e}")))
+    config
+        .resolve_instance_policy(port)
+        .map_err(|e| PlatformError::runtime(format!("invalid policy config: {e}")))
 }
 
 fn build_store_state(
@@ -123,12 +134,20 @@ fn build_store_state(
         Some(counters) => PolicyEnforcer::with_counters(policy.clone(), counters),
         None => PolicyEnforcer::new(policy.clone()),
     };
+    policy_enforcer.counters.enable_host_socket_lifecycle();
     let policy_socket_check = SocketPolicyCheck::from_instance_policy(&policy);
-    let combined_socket_check = compose_socket_addr_check(
+    // HTTP owns its reservations until transport close, independently of store
+    // teardown; share aggregate counters with sockets but not reservation ownership.
+    let http_enforcer =
+        PolicyEnforcer::with_counters(policy.clone(), policy_enforcer.counters.clone());
+    let http_hooks = http_policy::PolicyHttpHooks::new(http_enforcer, socket_addr_check.clone())
+        .with_request_timeout(config.request_timeout_ms)?;
+    let combined_socket_check = socket_policy::compose_resource_socket_addr_check(
         policy_socket_check,
         policy_enforcer.clone(),
         socket_addr_check,
     );
+    let p3_socket_check = combined_socket_check.clone();
     builder.socket_addr_check(move |addr, use_type| {
         let use_enum = match use_type {
             wasmtime_wasi::sockets::SocketAddrUse::TcpBind => SocketAddrUse::TcpBind,
@@ -164,8 +183,12 @@ fn build_store_state(
     table.set_max_capacity(policy.filesystem.max_open_fds as usize);
 
     Ok(StoreState {
+        p3_socket_check,
+        raw_connections: HashSet::new(),
+        io_deadlines: socket_deadlines::SocketDeadlines::new(policy_enforcer.counters.clone()),
         ctx: builder.build(),
         http: WasiHttpCtx::new(),
+        http_hooks,
         table,
         limiter: MemoryLimiter::new(
             config.memory_limit,
@@ -182,6 +205,12 @@ fn build_runtime_linker(engine: &Engine) -> Result<Linker<StoreState>, PlatformE
         .map_err(|e| PlatformError::runtime(format!("wasi linker error: {e}")))?;
     add_only_http_to_linker_sync(&mut linker)
         .map_err(|e| PlatformError::runtime(format!("wasi:http linker error: {e}")))?;
+    http_resources::add_to_linker(&mut linker)
+        .map_err(|e| PlatformError::runtime(format!("HTTP resource linker error: {e}")))?;
+    socket_egress::add_to_linker(&mut linker)
+        .map_err(|e| PlatformError::runtime(format!("socket egress linker error: {e}")))?;
+    socket_deadlines::add_to_linker(&mut linker, false)
+        .map_err(|e| PlatformError::runtime(format!("socket deadline linker error: {e}")))?;
     Ok(linker)
 }
 
@@ -191,13 +220,23 @@ fn build_async_http_linker(engine: &Engine) -> Result<Linker<StoreState>, Platfo
         .map_err(|e| PlatformError::runtime(format!("wasi linker error: {e}")))?;
     add_only_http_to_linker_async(&mut linker)
         .map_err(|e| PlatformError::runtime(format!("wasi:http linker error: {e}")))?;
+    http_resources::add_to_linker(&mut linker)
+        .map_err(|e| PlatformError::runtime(format!("HTTP resource linker error: {e}")))?;
+    socket_egress::add_to_linker(&mut linker)
+        .map_err(|e| PlatformError::runtime(format!("socket egress linker error: {e}")))?;
+    socket_deadlines::add_to_linker(&mut linker, true)
+        .map_err(|e| PlatformError::runtime(format!("socket deadline linker error: {e}")))?;
     Ok(linker)
 }
 
 /// Store state for WASI Preview 2
 pub struct StoreState {
+    p3_socket_check: SocketAddrCheckFn,
+    raw_connections: HashSet<u32>,
+    io_deadlines: socket_deadlines::SocketDeadlines,
     pub ctx: WasiCtx,
     pub http: WasiHttpCtx,
+    http_hooks: http_policy::PolicyHttpHooks,
     pub table: ResourceTable,
     pub limiter: MemoryLimiter,
     pub policy_enforcer: PolicyEnforcer,
@@ -232,7 +271,7 @@ impl WasiHttpView for StoreState {
         WasiHttpCtxView {
             ctx: &mut self.http,
             table: &mut self.table,
-            hooks: Default::default(),
+            hooks: &mut self.http_hooks,
         }
     }
 }
@@ -260,6 +299,7 @@ pub struct PreparedModule {
 struct ManagedOutgoingBody {
     inner: Pin<Box<HyperOutgoingBody>>,
     completion_tx: Option<tokio::sync::oneshot::Sender<()>>,
+    activity: Option<crate::request_activity::RequestGuard>,
 }
 
 impl ManagedOutgoingBody {
@@ -267,13 +307,20 @@ impl ManagedOutgoingBody {
         Self {
             inner: Box::pin(inner),
             completion_tx: Some(completion_tx),
+            activity: None,
         }
     }
 
     fn signal_complete(&mut self) {
+        self.activity.take();
         if let Some(tx) = self.completion_tx.take() {
             let _ = tx.send(());
         }
+    }
+
+    fn with_activity(mut self, activity: crate::request_activity::RequestGuard) -> Self {
+        self.activity = Some(activity);
+        self
     }
 }
 
@@ -296,6 +343,10 @@ impl HyperBodyTrait for ManagedOutgoingBody {
                 self.signal_complete();
                 Poll::Ready(None)
             }
+            Poll::Ready(Some(Err(error))) => {
+                self.signal_complete();
+                Poll::Ready(Some(Err(error)))
+            }
             other => other,
         }
     }
@@ -309,6 +360,46 @@ impl HyperBodyTrait for ManagedOutgoingBody {
     }
 }
 
+#[cfg(test)]
+mod http_activity_tests {
+    use super::*;
+    use http_body_util::{BodyExt, Full};
+
+    #[tokio::test]
+    async fn p2_body_and_guest_keep_lease_until_both_complete() {
+        let activity = Arc::new(crate::request_activity::RequestActivity::default());
+        let handler = activity.begin().unwrap();
+        let (complete, completed) = tokio::sync::oneshot::channel();
+        let body = Full::new(bytes::Bytes::from_static(b"result"))
+            .map_err(|never| match never {})
+            .boxed_unsync();
+        let body = ManagedOutgoingBody::new(body, complete).with_activity(handler.clone());
+        assert!(!activity.try_retire_if_idle(std::time::Duration::ZERO));
+        drop(body);
+        completed.await.unwrap();
+        assert!(
+            !activity.try_retire_if_idle(std::time::Duration::ZERO),
+            "guest may still execute after response drop"
+        );
+        drop(handler);
+        assert!(activity.try_retire_if_idle(std::time::Duration::ZERO));
+    }
+
+    #[tokio::test]
+    async fn p2_body_eof_releases_activity_and_completion_signal() {
+        let activity = Arc::new(crate::request_activity::RequestActivity::default());
+        let (complete, completed) = tokio::sync::oneshot::channel();
+        let body = Full::new(bytes::Bytes::from_static(b"result"))
+            .map_err(|never| match never {})
+            .boxed_unsync();
+        let body =
+            ManagedOutgoingBody::new(body, complete).with_activity(activity.begin().unwrap());
+        assert_eq!(body.collect().await.unwrap().to_bytes(), "result");
+        completed.await.unwrap();
+        assert!(activity.try_retire_if_idle(std::time::Duration::ZERO));
+    }
+}
+
 impl std::fmt::Debug for PreparedModule {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PreparedModule")
@@ -318,15 +409,43 @@ impl std::fmt::Debug for PreparedModule {
 }
 
 impl PreparedModule {
+    /// Build from an HMAC-authenticated artifact + app config using an explicit key.
+    pub fn from_authenticated_artifact(
+        engine: Arc<Engine>,
+        artifact_bytes: &[u8],
+        hmac_key: &[u8; 32],
+        config: AppConfig,
+    ) -> Result<Self, PlatformError> {
+        let module = unsafe {
+            crate::compiler::deserialize_authenticated(&engine, artifact_bytes, hmac_key)
+        }?;
+        Self::from_component(engine, module, config)
+    }
+
     /// Build from a deserialized artifact + app config.
     pub fn from_artifact(
         engine: Arc<Engine>,
         artifact_bytes: &[u8],
         config: AppConfig,
     ) -> Result<Self, PlatformError> {
-        // SAFETY: artifact was produced by our own compiler::compile()
         let module = unsafe { crate::compiler::deserialize(&engine, artifact_bytes) }?;
+        Self::from_component(engine, module, config)
+    }
+
+    fn from_component(
+        engine: Arc<Engine>,
+        module: Component,
+        config: AppConfig,
+    ) -> Result<Self, PlatformError> {
+        common::triggers::validate(&config.triggers).map_err(PlatformError::ConfigValidation)?;
         let execution_model = detect_component_execution_model(&engine, &module, &config)?;
+        if !config.triggers.is_empty()
+            && execution_model != ComponentExecutionModel::WasiHttpIncomingHandler
+        {
+            return Err(PlatformError::ConfigValidation(
+                "schedule triggers require wasi:http".into(),
+            ));
+        }
         Ok(PreparedModule {
             engine,
             module,
@@ -399,6 +518,30 @@ impl PreparedModule {
         socket_addr_check: Option<SocketAddrCheckFn>,
         thread_start_hook: Option<HttpServerThreadStartHook>,
     ) -> Result<HttpServerInstance, PlatformError> {
+        self.spawn_http_server_observed(env_vars, addr, socket_addr_check, thread_start_hook, None)
+    }
+
+    /// Observe actual guest executions; admission rejections do not emit samples.
+    pub fn spawn_http_server_observed(
+        &self,
+        env_vars: Vec<(String, String)>,
+        addr: SocketAddr,
+        socket_addr_check: Option<SocketAddrCheckFn>,
+        thread_start_hook: Option<HttpServerThreadStartHook>,
+        observer: Option<HttpExecutionObserver>,
+    ) -> Result<HttpServerInstance, PlatformError> {
+        if p3::is_service(&self.engine, &self.module) {
+            return p3::spawn(
+                self,
+                env_vars,
+                addr,
+                socket_addr_check,
+                thread_start_hook,
+                observer,
+            );
+        }
+        common::triggers::validate(&self.config.triggers)
+            .map_err(PlatformError::ConfigValidation)?;
         if self.execution_model != ComponentExecutionModel::WasiHttpIncomingHandler {
             return Err(PlatformError::runtime(
                 "spawn_http_server called for non-wasi:http component",
@@ -413,8 +556,11 @@ impl PreparedModule {
         let socket_addr_check = socket_addr_check.clone();
         let policy = resolve_instance_policy(&self.config, addr.port())?;
         let policy_counters = Arc::new(PolicyCounters::new());
+        policy_counters.http_activity.enable_http_serving();
+        let observer = Some(observations::accounting(observer, policy_counters.clone()));
         let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel::<()>();
         let task_policy_counters = policy_counters.clone();
+        let (trigger_tx, mut trigger_rx) = tokio::sync::mpsc::channel::<triggers::Invocation>(32);
 
         let runtime_error_config = config.clone();
         let task = spawn_dedicated_current_thread(
@@ -504,6 +650,28 @@ impl PreparedModule {
                     }
                 };
                 let pre = Arc::new(pre);
+                let trigger_context = Arc::new(triggers::Context {
+                    observer: observer.clone(),
+                    config: config.clone(),
+                    engine: engine.clone(),
+                    pre: pre.clone(),
+                    env: env_vars.clone(),
+                    socket_check: socket_addr_check.clone(),
+                    counters: task_policy_counters.clone(),
+                    port: addr.port(),
+                    limits: config
+                        .triggers
+                        .iter()
+                        .map(|t| {
+                            Arc::new(tokio::sync::Semaphore::new(
+                                t.schedule().max_concurrency as usize,
+                            ))
+                        })
+                        .collect(),
+                });
+                let mut trigger_tasks = tokio::task::JoinSet::new();
+                let request_tasks: observations::RequestTasks =
+                    Arc::new(std::sync::Mutex::new(Some(tokio::task::JoinSet::new())));
                 let mut trap: Option<String> = None;
 
                 loop {
@@ -511,6 +679,10 @@ impl PreparedModule {
                         _ = &mut shutdown_rx => {
                             break;
                         }
+                        Some(invocation) = trigger_rx.recv() => {
+                            trigger_tasks.spawn(triggers::invoke(trigger_context.clone(), invocation));
+                        }
+                        _ = trigger_tasks.join_next(), if !trigger_tasks.is_empty() => {}
                         accept = listener.accept() => {
                             match accept {
                                 Ok((client, _peer_addr)) => {
@@ -521,6 +693,8 @@ impl PreparedModule {
                                     let socket_addr_check = socket_addr_check.clone();
                                     let request_policy_counters = task_policy_counters.clone();
                                     let app_id = app_id.clone();
+                                    let observer = observer.clone();
+                                    let request_tasks = request_tasks.clone();
                                     tokio::spawn(async move {
                                         let app_id_for_service = app_id.clone();
                                         let service = service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
@@ -531,18 +705,35 @@ impl PreparedModule {
                                             let socket_addr_check = socket_addr_check.clone();
                                             let request_policy_counters = request_policy_counters.clone();
                                             let app_id_for_request = app_id.clone();
+                                            let observer = observer.clone();
+                                            let request_tasks = request_tasks.clone();
                                             async move {
+                                                let Some(activity) = request_policy_counters.http_activity.begin() else {
+                                                    let mut response = triggers::denied_response();
+                                                    *response.status_mut() = hyper::StatusCode::SERVICE_UNAVAILABLE;
+                                                    return Ok(response);
+                                                };
+                                                let mut req = req;
+                                                if common::triggers::reserved_network_path(req.uri().path()) {
+                                                    return Ok(triggers::denied_response().map(|body| body.with_activity(activity)));
+                                                }
+                                                let names: Vec<_> = req.headers().keys().filter(|n| n.as_str().starts_with("x-trigger-")).cloned().collect();
+                                                for name in names { req.headers_mut().remove(name); }
                                                 let (sender, receiver) = tokio::sync::oneshot::channel();
                                                 let (response_started_tx, response_started_rx) =
-                                                    tokio::sync::oneshot::channel::<bool>();
+                                                    tokio::sync::oneshot::channel::<Option<u16>>();
                                                 let (body_complete_tx, body_complete_rx) =
                                                     tokio::sync::oneshot::channel::<()>();
+                                                let response_status = Arc::new(std::sync::atomic::AtomicU16::new(0));
+                                                let handler_status = response_status.clone();
 
                                                 let app_id_for_handle = app_id_for_request.clone();
                                                 let request_error_counters =
                                                     request_policy_counters.clone();
-                                                let handle = tokio::spawn(async move {
-                                                    let result = async {
+                                                let handler_activity = activity.clone();
+                                                let handle = observations::spawn_request(&request_tasks, async move {
+                                                    let _handler_activity = handler_activity;
+                                                    let mut report = observations::DeferredReport::new(observer, handler_status);
                                                         let state = build_store_state(
                                                             &config,
                                                             env_vars.as_ref().clone(),
@@ -553,9 +744,14 @@ impl PreparedModule {
                                                         .map_err(|e| std::io::Error::other(e.to_string()))?;
                                                         let mut store = Store::new(&engine, state);
                                                         store.limiter(|s| &mut s.limiter);
-                                                        configure_store(&mut store, config.fuel_quota)
+                                                        configure_async_request_store(&mut store, config.fuel_quota, config.request_timeout_ms)
                                                             .map_err(|e| std::io::Error::other(e.to_string()))?;
+                                                    let mut store = observations::ObservedStore::new(store, Some(report.capture()), config.fuel_quota.0);
 
+                                                    let mut is_trap = false;
+                                                    let request_timeout = common::types::request_timeout_duration(config.request_timeout_ms)
+                                                        .map_err(std::io::Error::other)?;
+                                                    let result = tokio::time::timeout(request_timeout, async {
                                                         let req = req;
                                                         let req = store
                                                             .data_mut()
@@ -571,12 +767,13 @@ impl PreparedModule {
                                                         let proxy = pre
                                                             .instantiate_async(&mut store)
                                                             .await
-                                                            .map_err(|e| std::io::Error::other(e.to_string()))?;
+                                                            .map_err(|e| { is_trap = e.downcast_ref::<wasmtime::Trap>().is_some(); std::io::Error::other(e.to_string()) })?;
                                                         proxy
                                                             .wasi_http_incoming_handler()
                                                             .call_handle(&mut store, req, out)
                                                             .await
                                                             .map_err(|e| {
+                                                                is_trap = e.downcast_ref::<wasmtime::Trap>().is_some();
                                                                 let message = format!("{e:#}");
                                                                 record_resource_table_capacity_denial(
                                                                     &message,
@@ -586,12 +783,16 @@ impl PreparedModule {
                                                             })?;
 
                                                         Ok::<(), std::io::Error>(())
-                                                    }
-                                                    .await;
+                                                    })
+                                                    .await.unwrap_or_else(|_| Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "application request deadline exceeded")));
 
-                                                    if let Ok(true) = response_started_rx.await {
+                                                    store.finish(result.is_err(), is_trap);
+                                                    drop(store);
+                                                    let status = response_started_rx.await.ok().flatten();
+                                                    if status.is_some() {
                                                         let _ = body_complete_rx.await;
                                                     }
+                                                    report.finish();
 
                                                     if let Err(err) = &result {
                                                         tracing::warn!(
@@ -606,19 +807,20 @@ impl PreparedModule {
                                                 let response =
                                                     match receiver.await {
                                                         Ok(Ok(resp)) => {
-                                                            let _ = response_started_tx.send(true);
+                                                            response_status.store(resp.status().as_u16(), std::sync::atomic::Ordering::Relaxed);
+                                                            let _ = response_started_tx.send(Some(resp.status().as_u16()));
                                                             let (parts, body) = resp.into_parts();
                                                             Ok(hyper::Response::from_parts(
                                                                 parts,
-                                                                ManagedOutgoingBody::new(body, body_complete_tx),
+                                                                ManagedOutgoingBody::new(body, body_complete_tx).with_activity(activity),
                                                             ))
                                                         }
                                                         Ok(Err(err)) => {
-                                                            let _ = response_started_tx.send(false);
+                                                            let _ = response_started_tx.send(None);
                                                             Err(std::io::Error::other(err.to_string()))
                                                         }
                                                         Err(_) => {
-                                                            let _ = response_started_tx.send(false);
+                                                            let _ = response_started_tx.send(None);
                                                             match handle.await {
                                                                 Ok(Ok(())) => Err(std::io::Error::other(
                                                                     "guest never invoked response-outparam::set",
@@ -638,7 +840,11 @@ impl PreparedModule {
                                         });
 
                                         let io = TokioIo::new(client);
-                                        let result = http2::Builder::new(TokioExecutor::new())
+                                        let mut h2_builder = http2::Builder::new(TokioExecutor::new());
+                                        h2_builder
+                                            .max_concurrent_streams(256)
+                                            .max_header_list_size(64 * 1024);
+                                        let result = h2_builder
                                             .serve_connection(io, service)
                                             .await;
 
@@ -660,10 +866,15 @@ impl PreparedModule {
                     }
                 }
 
+                trigger_tasks.abort_all();
+                while trigger_tasks.join_next().await.is_some() {}
+                observations::stop_requests(&request_tasks).await;
                 ExecutionStats {
                     instance_id: InstanceId::new(),
                     fuel_limit: config.fuel_quota.0,
-                    fuel_consumed: 0,
+                    fuel_consumed: task_policy_counters
+                        .http_fuel_consumed
+                        .load(std::sync::atomic::Ordering::Relaxed),
                     ram_bytes: task_policy_counters
                         .current_memory_bytes
                         .load(std::sync::atomic::Ordering::Relaxed)
@@ -709,6 +920,7 @@ impl PreparedModule {
             task,
             shutdown_tx,
             policy_counters,
+            trigger_handle: TriggerHandle(trigger_tx),
             policy,
         })
     }
@@ -763,6 +975,7 @@ where
 }
 
 pub struct HttpServerInstance {
+    pub trigger_handle: TriggerHandle,
     pub task: tokio::task::JoinHandle<ExecutionStats>,
     pub shutdown_tx: tokio::sync::oneshot::Sender<()>,
     pub policy_counters: Arc<PolicyCounters>,
@@ -850,26 +1063,60 @@ fn detect_component_execution_model(
     module: &Component,
     config: &AppConfig,
 ) -> Result<ComponentExecutionModel, PlatformError> {
-    let state = build_store_state(config, Vec::new(), config.wasm_bind_port, None, None)?;
-    let mut store = Store::new(engine, state);
-    store.limiter(|s| &mut s.limiter);
-    configure_store(&mut store, config.fuel_quota)?;
-    let linker = build_runtime_linker(engine)?;
-    let instance = linker.instantiate(&mut store, module).map_err(|e| {
-        PlatformError::runtime(format!("instantiation error during model detection: {e}"))
-    })?;
-
-    match detect_execution_model_from_instance(&mut store, &instance) {
-        ResolvedExecutionModel::WasiCliRun(_) | ResolvedExecutionModel::TopLevelEntryPoint(_) => {
-            Ok(ComponentExecutionModel::WasiCli)
+    if p3::is_service(engine, module) {
+        if !config.triggers.is_empty() {
+            return Err(PlatformError::ConfigValidation(
+                "P3 native triggers are not supported".into(),
+            ));
         }
-        ResolvedExecutionModel::WasiHttpIncomingHandler { .. } => {
-            Ok(ComponentExecutionModel::WasiHttpIncomingHandler)
-        }
-        ResolvedExecutionModel::Unknown => Err(PlatformError::runtime(
-            "component export not supported: expected wasi:cli/run, run, _start, or wasi:http/incoming-handler",
-        )),
+        let linker = p3::linker(engine)?;
+        let pre = linker
+            .instantiate_pre(module)
+            .map_err(|e| PlatformError::runtime(format!("P3 pre-instantiation error: {e}")))?;
+        wasmtime_wasi_http::p3::bindings::ServicePre::new(pre)
+            .map_err(|e| PlatformError::runtime(format!("P3 service contract error: {e}")))?;
+        return Ok(ComponentExecutionModel::WasiHttpIncomingHandler);
     }
+    // Classification must not execute component start functions or allocate its
+    // memories/tables. Actual instance creation applies the application's limits.
+    let linker = build_runtime_linker(engine)?;
+    linker.instantiate_pre(module).map_err(|e| {
+        PlatformError::runtime(format!(
+            "pre-instantiation error during model detection: {e}"
+        ))
+    })?;
+    use wasmtime::component::types::ComponentItem;
+    // Component lookup preserves Wasmtime's semver-aware interface resolution,
+    // just like Instance::get_export_index; ComponentType lookup is exact only.
+    let has_interface_function = |interface: &str, function: &str| {
+        let Some((ComponentItem::ComponentInstance(_), index)) = module.get_export(None, interface)
+        else {
+            return false;
+        };
+        module
+            .get_export(Some(&index), function)
+            .is_some_and(|(item, _)| matches!(item, ComponentItem::ComponentFunc(_)))
+    };
+    if WASI_CLI_RUN_INTERFACES
+        .iter()
+        .any(|name| has_interface_function(name, "run"))
+        || top_level_entry_point_candidates().iter().any(|name| {
+            module
+                .get_export(None, *name)
+                .is_some_and(|(item, _)| matches!(item, ComponentItem::ComponentFunc(_)))
+        })
+    {
+        return Ok(ComponentExecutionModel::WasiCli);
+    }
+    if WASI_HTTP_INCOMING_HANDLER_INTERFACES
+        .iter()
+        .any(|name| has_interface_function(name, "handle"))
+    {
+        return Ok(ComponentExecutionModel::WasiHttpIncomingHandler);
+    }
+    Err(PlatformError::runtime(
+        "component export not supported: expected wasi:cli/run, run, _start, or wasi:http/incoming-handler",
+    ))
 }
 
 impl Drop for RunningInstance {
@@ -905,7 +1152,7 @@ impl RunningInstance {
                     }
                 },
                 Err(e) => {
-                    let err_msg = e.to_string();
+                    let err_msg = format!("{e:#}");
                     tracing::error!(instance_id = %self.id.0, entry_point = %entry_point.name, error = %err_msg, "WASM trap");
                     tracing::error!(instance = %self.id.0, entry_point = %entry_point.name, error = %err_msg, "WASM function call failed");
                     Some(err_msg)
@@ -922,7 +1169,7 @@ impl RunningInstance {
                     None
                 }
                 Err(e) => {
-                    let err_msg = e.to_string();
+                    let err_msg = format!("{e:#}");
                     tracing::error!(instance_id = %self.id.0, entry_point = %entry_point.name, error = %err_msg, "WASM trap");
                     tracing::error!(instance = %self.id.0, entry_point = %entry_point.name, error = %err_msg, "WASM function call failed");
                     Some(err_msg)
@@ -932,7 +1179,7 @@ impl RunningInstance {
 
         tracing::debug!(entry_point = %entry_point.name, "typed entry point invocation failed, trying untyped fallback");
         if let Err(e) = entry_point.func.call(&mut self.store, &[], &mut []) {
-            let err_msg = e.to_string();
+            let err_msg = format!("{e:#}");
             tracing::error!(instance_id = %self.id.0, entry_point = %entry_point.name, error = %err_msg, "WASM trap");
             tracing::error!(instance = %self.id.0, entry_point = %entry_point.name, error = %err_msg, "WASM function call failed");
             Some(err_msg)
@@ -976,6 +1223,18 @@ impl RunningInstance {
         let fuel_consumed = fuel_limit.saturating_sub(fuel_remaining);
         let ram_bytes = self.read_memory_usage();
         let wall_clock_ms = start.elapsed().as_millis() as u64;
+
+        if self.store.data().io_deadlines.tripped() {
+            // A host deadline terminates this invocation. Drop all socket
+            // resources now, including abort-on-drop native I/O tasks, even if
+            // a caller keeps the RunningInstance to inspect its statistics.
+            let state = self.store.data_mut();
+            let mut empty = ResourceTable::new();
+            empty.set_max_capacity(state.table.max_capacity());
+            state.table = empty;
+            state.policy_enforcer.release_tracked_outbound_connections();
+            state.raw_connections.clear();
+        }
 
         // Populate io_stats from policy counters
         let counters = &self.store.data().policy_enforcer.counters;

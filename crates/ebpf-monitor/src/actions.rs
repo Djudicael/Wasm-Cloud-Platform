@@ -40,6 +40,7 @@ pub struct ActionDispatcher {
     node_id: String,
     /// Whether backpressure is currently active.
     backpressure_active: Arc<std::sync::atomic::AtomicBool>,
+    fd_backpressure: std::sync::atomic::AtomicBool,
     /// Whether the node is in degraded mode.
     degraded_mode: Arc<std::sync::atomic::AtomicBool>,
     /// Whether critical memory pressure currently requires degraded mode.
@@ -48,12 +49,13 @@ pub struct ActionDispatcher {
     slow_io_recovery: Arc<std::sync::Mutex<SlowIoRecoveryState>>,
     /// Last memory pressure level, used to detect recovery.
     last_pressure_level: Arc<std::sync::atomic::AtomicU32>,
-    /// Monotonic pressure-event generation used to fence recovery timers.
-    pressure_generation: Arc<std::sync::atomic::AtomicU64>,
+    /// Serializes raw critical notifications and sampled recovery.
+    pub(crate) memory_state: std::sync::Mutex<crate::memory::State>,
     /// Current monitor configuration, updated through hot reload.
     config: std::sync::RwLock<MonitorConfig>,
     /// Namespace identity map for updating port-to-TID bindings from eBPF events.
     namespace_map: std::sync::RwLock<Option<Arc<NamespaceMap>>>,
+    observed_connections: std::sync::Mutex<std::collections::VecDeque<serde_json::Value>>,
 }
 
 impl ActionDispatcher {
@@ -68,13 +70,15 @@ impl ActionDispatcher {
             callbacks,
             node_id,
             backpressure_active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            fd_backpressure: std::sync::atomic::AtomicBool::new(false),
             degraded_mode: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             memory_pressure_degraded: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             slow_io_recovery: Arc::new(std::sync::Mutex::new(SlowIoRecoveryState::default())),
             last_pressure_level: Arc::new(std::sync::atomic::AtomicU32::new(0)),
-            pressure_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            memory_state: std::sync::Mutex::new(crate::memory::State::default()),
             config: std::sync::RwLock::new(MonitorConfig::default()),
             namespace_map: std::sync::RwLock::new(None),
+            observed_connections: std::sync::Mutex::new(std::collections::VecDeque::new()),
         }
     }
 
@@ -100,13 +104,15 @@ impl ActionDispatcher {
             callbacks,
             node_id,
             backpressure_active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            fd_backpressure: std::sync::atomic::AtomicBool::new(false),
             degraded_mode: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             memory_pressure_degraded: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             slow_io_recovery: Arc::new(std::sync::Mutex::new(SlowIoRecoveryState::default())),
             last_pressure_level: Arc::new(std::sync::atomic::AtomicU32::new(0)),
-            pressure_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            memory_state: std::sync::Mutex::new(crate::memory::State::default()),
             config: std::sync::RwLock::new(config),
             namespace_map: std::sync::RwLock::new(None),
+            observed_connections: std::sync::Mutex::new(std::collections::VecDeque::new()),
         }
     }
 
@@ -227,12 +233,40 @@ impl ActionDispatcher {
             MonitorEvent::TcpConnect {
                 pid,
                 tid,
+                src_addr,
+                dst_addr,
                 src_port,
                 dst_port,
                 old_state: _,
                 new_state: _,
             } => {
                 let (namespace, app_id) = self.identity_for_tid(tid);
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis() as u64;
+                let address = |bytes: [u8; 16]| -> Option<String> {
+                    if bytes == [0; 16] {
+                        None
+                    } else {
+                        let ip = std::net::Ipv6Addr::from(bytes);
+                        Some(
+                            ip.to_ipv4_mapped()
+                                .map(|a| a.to_string())
+                                .unwrap_or_else(|| ip.to_string()),
+                        )
+                    }
+                };
+                let row = serde_json::json!({"timestampMs":now,"app":app_id,"node":self.node_id,"namespace":namespace,"tid":tid,"sourceAddress":address(src_addr),"destinationAddress":address(dst_addr),"sourcePort":src_port,"destinationPort":dst_port,"protocol":"tcp","kernelEvent":"tcp_connect","policyVerdict":"connection_established"});
+                let mut rows = self
+                    .observed_connections
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if rows.len() >= 1024 {
+                    rows.pop_front();
+                }
+                rows.push_back(row);
+                drop(rows);
                 debug!(pid, tid, namespace = %namespace, app_id = %app_id, src_port, dst_port, "TCP connection opened");
                 self.metrics.tcp_connection_count.inc();
             }
@@ -329,6 +363,8 @@ impl ActionDispatcher {
                         "FD hard limit approaching - pruning idle instances immediately"
                     );
                     self.callbacks.prune_idle_instances();
+                    self.fd_backpressure
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
                     self.activate_backpressure_if_needed("FD hard limit approaching");
                 } else {
                     warn!(
@@ -351,6 +387,15 @@ impl ActionDispatcher {
             } => {
                 let (namespace, app_id) = self.identity_for_tid(tid);
                 self.metrics.fd_count.set(current_fd_count as i64);
+                if u64::from(current_fd_count) * 100
+                    <= u64::from(self.current_config().fd_soft_limit) * 80
+                {
+                    self.fd_backpressure
+                        .store(false, std::sync::atomic::Ordering::Relaxed);
+                    if self.last_pressure_level() == 0 {
+                        self.deactivate_backpressure_if_needed();
+                    }
+                }
                 debug!(pid, tid, namespace = %namespace, app_id = %app_id, fd, current_fd_count, "FD closed");
             }
             MonitorEvent::MemPressure {
@@ -361,10 +406,6 @@ impl ActionDispatcher {
                 pressure_level,
                 anon_pages,
             } => {
-                let pressure_generation = self
-                    .pressure_generation
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-                    + 1;
                 let prev_level = self
                     .last_pressure_level
                     .swap(pressure_level, std::sync::atomic::Ordering::Relaxed);
@@ -397,7 +438,6 @@ impl ActionDispatcher {
                         self.callbacks.prune_idle_instances();
                         self.activate_backpressure_if_needed("Memory pressure: MEDIUM");
                         self.callbacks.publish_node_under_pressure(&self.node_id, 1);
-                        self.schedule_memory_pressure_recovery(pressure_generation);
                     }
                     2 => {
                         error!(
@@ -483,8 +523,10 @@ impl ActionDispatcher {
                             "SECURITY: Privilege escalation syscall from Wasm instance!"
                         );
                         self.metrics.security_violations.inc();
-                        self.callbacks
-                            .kill_instance_by_tid(tid, "Privilege escalation syscall detected");
+                        if self.should_kill_tid(tid, None, None) {
+                            self.callbacks
+                                .kill_instance_by_tid(tid, "Privilege escalation syscall detected");
+                        }
                         self.callbacks.publish_security_incident(
                             &self.node_id,
                             pid,
@@ -503,8 +545,10 @@ impl ActionDispatcher {
                             "SECURITY: Process control syscall from Wasm instance!"
                         );
                         self.metrics.security_violations.inc();
-                        self.callbacks
-                            .kill_instance_by_tid(tid, "Process control syscall detected");
+                        if self.should_kill_tid(tid, None, None) {
+                            self.callbacks
+                                .kill_instance_by_tid(tid, "Process control syscall detected");
+                        }
                         self.callbacks.publish_security_incident(
                             &self.node_id,
                             pid,
@@ -598,8 +642,12 @@ impl ActionDispatcher {
                     "SECURITY: Forged namespace header detected"
                 );
                 self.metrics.security_violations.inc();
-                self.callbacks
-                    .kill_instance_by_tid(tid, "Forged namespace header detected by eBPF audit");
+                if self.should_kill_tid(tid, Some(&namespace), Some(&app_id)) {
+                    self.callbacks.kill_instance_by_tid(
+                        tid,
+                        "Forged namespace header detected by eBPF audit",
+                    );
+                }
             }
             MonitorEvent::UnregisteredTidConnection { tid } => {
                 warn!(
@@ -609,6 +657,73 @@ impl ActionDispatcher {
                 self.metrics.security_violations.inc();
             }
         }
+    }
+
+    /// Real parsed TCP connect events only. Unattributed kernel tasks never
+    /// become another application's flow records. Retention is bounded.
+    pub fn observed_connections(
+        &self,
+        app: &str,
+        since_ms: u64,
+        limit: usize,
+    ) -> serde_json::Value {
+        let rows = self
+            .observed_connections
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let selected: Vec<_> = rows
+            .iter()
+            .rev()
+            .filter(|v| v["app"] == app && v["timestampMs"].as_u64().is_some_and(|t| t >= since_ms))
+            .take(limit.min(128) + 1)
+            .cloned()
+            .collect();
+        serde_json::json!({"flows":selected.iter().take(limit.min(128)).collect::<Vec<_>>(),"truncated":selected.len()>limit.min(128),"retentionRecords":1024,"oldestRetainedAtMs":rows.front().and_then(|r|r["timestampMs"].as_u64()),"source":"ebpf-tcp-state-events","policyEvidence":"kernel observed an established connection; rejected pre-connect attempts have no TCP state event"})
+    }
+
+    /// Confirm the TID is still actively registered (and, if provided, still belongs to the
+    /// same namespace/app_id) before triggering a kill callback so a recycled TID from another
+    /// workload is not terminated by an asynchronous event.
+    fn should_kill_tid(
+        &self,
+        tid: u32,
+        expected_namespace: Option<&str>,
+        expected_app_id: Option<&str>,
+    ) -> bool {
+        let map_guard = self.namespace_map.read().unwrap();
+        let Some(ref map) = *map_guard else {
+            return true;
+        };
+        let Some(identity) = map.lookup_tid(tid) else {
+            warn!(
+                tid,
+                "Suppressing asynchronous kill for TID that is no longer registered"
+            );
+            return false;
+        };
+        if let Some(ns) = expected_namespace {
+            if !ns.is_empty() && identity.namespace_str() != ns {
+                warn!(
+                    tid,
+                    event_namespace = %ns,
+                    live_namespace = %identity.namespace_str(),
+                    "Suppressing kill due to TID reuse across namespaces"
+                );
+                return false;
+            }
+        }
+        if let Some(app) = expected_app_id {
+            if !app.is_empty() && identity.app_id_str() != app {
+                warn!(
+                    tid,
+                    event_app = %app,
+                    live_app = %identity.app_id_str(),
+                    "Suppressing kill due to TID reuse across applications"
+                );
+                return false;
+            }
+        }
+        true
     }
 
     fn identity_for_tid(&self, tid: u32) -> (String, String) {
@@ -635,37 +750,17 @@ impl ActionDispatcher {
 
     fn deactivate_backpressure_if_needed(&self) {
         if self
+            .fd_backpressure
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return;
+        }
+        if self
             .backpressure_active
             .swap(false, std::sync::atomic::Ordering::Relaxed)
         {
             self.callbacks.deactivate_backpressure();
         }
-    }
-
-    fn schedule_memory_pressure_recovery(&self, generation: u64) {
-        let pressure_generation = Arc::clone(&self.pressure_generation);
-        let last_pressure_level = Arc::clone(&self.last_pressure_level);
-        let backpressure_active = Arc::clone(&self.backpressure_active);
-        let metrics = Arc::clone(&self.metrics);
-        let callbacks = Arc::clone(&self.callbacks);
-        let node_id = self.node_id.clone();
-
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_secs(30));
-            if pressure_generation.load(std::sync::atomic::Ordering::Relaxed) != generation
-                || last_pressure_level.load(std::sync::atomic::Ordering::Relaxed) != 1
-            {
-                return;
-            }
-
-            last_pressure_level.store(0, std::sync::atomic::Ordering::Relaxed);
-            metrics.set_memory_pressure(0);
-            if backpressure_active.swap(false, std::sync::atomic::Ordering::Relaxed) {
-                callbacks.deactivate_backpressure();
-            }
-            callbacks.publish_node_pressure_recovered(&node_id);
-            info!("Memory pressure cooldown elapsed - accepting traffic again");
-        });
     }
 
     fn mark_slow_io_degraded(&self, reason: &str) {

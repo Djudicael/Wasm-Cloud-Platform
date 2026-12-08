@@ -19,15 +19,19 @@ serde_json = { workspace = true }
 tempfile = "3.27.0"
 
 [dependencies]
-argon2 = "0.5.3"
+argon2 = "0.6.0"
 base64 = "0.23.1"
-aws-config = "1.11.0"
-aws-sdk-kms = { version = "1.116.0", default-features = false, features = ["default-https-client", "rt-tokio"] }
-ureq = { version = "3.4.0", features = ["json"] }
+aws-config = "1.12.0"
+aws-sdk-kms = { version = "1.118.0", default-features = false, features = [
+    "default-https-client",
+    "rt-tokio",
+] }
+ureq = { version = "3.6.0", features = ["json"] }
 hex = { workspace = true }
 sha2 = { workspace = true }
+hmac = { workspace = true }
 ed25519-dalek = "3.0.0"
-chrono = { workspace = true }
+jiff = { workspace = true }
 tokio = { workspace = true }
 reqwest = { workspace = true }
 tracing = { workspace = true }
@@ -36,8 +40,8 @@ clap = { workspace = true, features = ["env"] }
 anyhow = { workspace = true }
 futures = "0.3.34"
 axum = { workspace = true }
-axum-server = { version = "0.8.0", features = ["tls-rustls"] }
-rustls = "0.23.43"
+axum-server = { version = "0.9.2", features = ["tls-rustls"] }
+rustls = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 toml = "1.1.4"

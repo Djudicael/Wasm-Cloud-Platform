@@ -60,9 +60,13 @@ impl Store {
         let table = tx
             .open_table(ROUTES)
             .map_err(PlatformError::storage_source)?;
-        match table.get(host).map_err(PlatformError::storage_source)? {
+        let raw = table
+            .get(host)
+            .map_err(PlatformError::storage_source)?
+            .map(|v| v.value().to_string());
+        match raw {
             Some(v) => Ok(Some(
-                serde_json::from_str(v.value()).map_err(PlatformError::storage_source)?,
+                serde_json::from_str(&v).map_err(PlatformError::storage_source)?,
             )),
             None => Ok(None),
         }

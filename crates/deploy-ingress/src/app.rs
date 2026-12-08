@@ -10,9 +10,13 @@ pub const CLUSTER_NODE_STALE_AFTER_SECS: u64 = 120;
 pub const ACTIVE_NODE_WAIT_TIMEOUT_SECS: u64 = 10;
 pub const DEPLOY_INGRESS_LEASE_KEY: &str = "leader";
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct SignaturePolicy {
     pub require_signature: bool,
+    /// Trusted Ed25519 public keys (standard base64 of the 32-byte key or
+    /// lowercase 64-hex SHA-256 fingerprint of the 32-byte key). Required for
+    /// `ed25519` and `cosign-ed25519` verification when `require_signature` is set.
+    pub trusted_public_keys: Vec<String>,
     pub allowed_issuers: Vec<String>,
     pub allowed_identities: Vec<String>,
     pub allowed_repositories: Vec<String>,

@@ -438,6 +438,22 @@ fn resolve_persisted_seal_key(
                 .as_ref()
                 .ok_or_else(|| anyhow::anyhow!("runtime.key_source=file requires runtime.key_file"))?;
 
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let meta = std::fs::metadata(key_file).map_err(|e| {
+                    anyhow::anyhow!("failed to stat key file {}: {}", key_file, e)
+                })?;
+                let mode = meta.permissions().mode() & 0o777;
+                if mode & 0o077 != 0 {
+                    anyhow::bail!(
+                        "key file {} has insecure permissions {:04o}; expected owner-only (0600 or 0400)",
+                        key_file,
+                        mode
+                    );
+                }
+            }
+
             let bytes = std::fs::read(key_file)
                 .map_err(|e| anyhow::anyhow!("failed to read key file {}: {}", key_file, e))?;
             tracing::info!(path = %key_file, "loaded KEK seal key from key file");
@@ -527,13 +543,12 @@ fn load_or_create_persisted_kek(
             symm_key_from_exact_32(&plaintext, "persisted sealed KEK")
         }
         None => {
-            let initial_kek = symm_key_from_exact_32(
-                seal_key.as_bytes(),
-                "configured file/env key source initial KEK",
-            )?;
+            let initial_kek = secrets::crypto::SymmetricKey::generate();
             let sealed = seal_kek_blob(seal_key, initial_kek.as_bytes())?;
             store.save_kek(&sealed)?;
-            tracing::info!("initialized sealed KEK in redb from configured key source");
+            tracing::info!(
+                "initialized random sealed KEK in redb wrapped under configured seal key"
+            );
             Ok(initial_kek)
         }
     }
@@ -967,7 +982,7 @@ impl proxy::health::DependencyChecker for EbpfDependencyChecker {
             status,
             message,
             latency_ms: None,
-            last_check: chrono::Utc::now().to_rfc3339(),
+            last_check: jiff::Timestamp::now().to_string(),
         }
     }
 }
@@ -983,6 +998,7 @@ impl proxy::health::DependencyChecker for EbpfDependencyChecker {
 /// avoids circular dependencies between the `ebpf_monitor` and
 /// `proxy`/`messaging` crates.
 struct NodeEbpfCallbacks {
+    runtime: tokio::runtime::Handle,
     backpressure: proxy::backpressure::BackpressureSignal,
     nats_health: Arc<NatsHealth>,
     bus: messaging::NatsBus,
@@ -992,6 +1008,9 @@ struct NodeEbpfCallbacks {
     /// (kill largest instance, prune idle, remove from upstream).
     supervisor_tx: mpsc::Sender<SupervisorCommand>,
 }
+
+#[cfg(test)]
+mod ebpf_callbacks_tests;
 
 impl EventCallbacks for NodeEbpfCallbacks {
     fn activate_backpressure(&self, reason: &str) {
@@ -1015,7 +1034,7 @@ impl EventCallbacks for NodeEbpfCallbacks {
             pressure_level,
         };
         let bus = self.bus.clone();
-        tokio::spawn(async move {
+        self.runtime.spawn(async move {
             if let Err(e) = bus.publish(&event).await {
                 tracing::warn!("Failed to publish pressure event: {}", e);
             }
@@ -1027,7 +1046,7 @@ impl EventCallbacks for NodeEbpfCallbacks {
             node_id: node_id.to_string(),
         };
         let bus = self.bus.clone();
-        tokio::spawn(async move {
+        self.runtime.spawn(async move {
             if let Err(e) = bus.publish(&event).await {
                 tracing::warn!("Failed to publish pressure recovered event: {}", e);
             }
@@ -1043,7 +1062,7 @@ impl EventCallbacks for NodeEbpfCallbacks {
             category: category.to_string(),
         };
         let bus = self.bus.clone();
-        tokio::spawn(async move {
+        self.runtime.spawn(async move {
             if let Err(e) = bus.publish(&event).await {
                 tracing::warn!("Failed to publish security incident event: {}", e);
             }
@@ -1132,6 +1151,7 @@ pub mod db_config;
 pub mod handlers;
 pub mod log_reload;
 pub mod recovery;
+mod scoped_control;
 #[cfg(test)]
 mod tests;
 pub mod upgrade;
@@ -1161,6 +1181,14 @@ async fn main() -> anyhow::Result<()> {
             .map_err(|_| anyhow::anyhow!("failed to install the rustls AWS-LC crypto provider"))?;
     }
     let args = Args::parse();
+    if let Some(path) = args.audit_log_file.as_deref() {
+        supervisor::audit::configure_output(path)?;
+    }
+    let scoped_grants = args
+        .control_grants_file
+        .as_deref()
+        .map(scoped_control::load_grants)
+        .transpose()?;
 
     // --generate-config: print a default TOML config to stdout and exit
     if args.generate_config {
@@ -1534,6 +1562,13 @@ async fn main() -> anyhow::Result<()> {
         messaging::NatsBus::connect(&config.nats.url).await?
     };
     bus.set_node_id(config.node.node_id.clone());
+    if let Some(hmac_env) = config.nats.auth_hmac_key_env.as_deref() {
+        let key = load_kek_from_env_spec(&format!("env:{hmac_env}"))?;
+        let mut key_bytes = [0u8; 32];
+        key_bytes.copy_from_slice(key.as_bytes());
+        bus.set_hmac_key(key_bytes);
+        info!(env = %hmac_env, "enabled NATS control-plane HMAC-SHA256 envelope authentication");
+    }
     info!("NATS connected");
 
     bus.setup_jetstream().await?;
@@ -1587,12 +1622,11 @@ async fn main() -> anyhow::Result<()> {
         if !config.env_vars.contains_key("HOST") {
             vars.push(("HOST".to_string(), instance_bind_address.clone()));
         }
-        // Inject DATABASE_URL if not already provided in env_vars
-        if !config.env_vars.contains_key("DATABASE_URL") {
-            vars.push((
-                "DATABASE_URL".to_string(),
-                db_config.default_database_url.clone(),
-            ));
+        // Legacy database-proxy defaults require explicit application opt-in.
+        if let Some(value) =
+            db_config::default_database_env(config, &db_config.default_database_url)
+        {
+            vars.push(value);
         }
         vars
     });
@@ -1635,6 +1669,9 @@ async fn main() -> anyhow::Result<()> {
         Some(billing_collector.tx()),
     );
 
+    Arc::get_mut(&mut supervisor)
+        .ok_or_else(|| anyhow::anyhow!("supervisor already shared before network admission setup"))?
+        .configure_network_admission(config.runtime.network_admission.clone())?;
     supervisor.restore_from_storage().await?;
     info!("supervisor state restored from storage");
 
@@ -1676,6 +1713,7 @@ async fn main() -> anyhow::Result<()> {
         kek.as_bytes(),
     );
     let secret_provider = Arc::new(secrets::LocalSecretProvider::new(store.clone(), kek));
+    supervisor.set_secret_provider(secret_provider.clone())?;
 
     // Determine whether this node still needs bootstrap. An empty node that has
     // already completed a valid bootstrap session (including an empty snapshot)
@@ -1756,6 +1794,7 @@ async fn main() -> anyhow::Result<()> {
     drop(initial_hot);
     let rate_limiter = Arc::new(proxy::rate_limiter::RateLimiter::new(default_rate_config));
     let backpressure = proxy::backpressure::BackpressureSignal::new();
+    supervisor.restore_node_admission(&backpressure)?;
 
     // -- Embedded DNS Stub (resolves *.internal without external DNS) --
     let _dns_stub_addr = if config.dns.stub_enabled {
@@ -1780,6 +1819,7 @@ async fn main() -> anyhow::Result<()> {
     };
 
     let dispatcher = Arc::new(handlers::EventDispatcher {
+        lifecycle_gate: tokio::sync::Mutex::new(()),
         supervisor: supervisor.clone(),
         upstream: upstream_registry.clone(),
         host_router: host_router.clone(),
@@ -1789,6 +1829,13 @@ async fn main() -> anyhow::Result<()> {
         artifact_server_url: artifact_server_url.clone(),
         artifact_transfer_authority: artifact_transfer_authority.clone(),
         upgrade_signing_public_key: config.runtime.upgrade_signing_public_key.clone(),
+        allowed_preopen_roots: config
+            .runtime
+            .network_admission
+            .allowed_preopen_roots
+            .clone(),
+        production_environment: config.node.environment
+            == common::config::DeploymentEnvironment::Production,
         secret_provider: secret_provider.clone(),
         secret_transport_keypair: secret_transport_keypair.clone(),
         bootstrap_session: bootstrap_session.clone(),
@@ -1811,10 +1858,15 @@ async fn main() -> anyhow::Result<()> {
         let d = dispatcher.clone();
         let consumer = format!("node-{}-{}", config.node.node_id, sanitize_subject(subject));
         tracing::info!(stream, subject, consumer = %consumer, "subscribing durable consumer");
-        bus.subscribe_durable(stream, &consumer, Some(subject), move |event| {
-            let d = d.clone();
-            async move { d.handle(event).await }
-        })
+        bus.subscribe_durable_with_delivery(
+            stream,
+            &consumer,
+            Some(subject),
+            move |event, delivery| {
+                let d = d.clone();
+                async move { d.handle_durable(event, delivery).await }
+            },
+        )
         .await?;
     }
 
@@ -1875,13 +1927,25 @@ async fn main() -> anyhow::Result<()> {
     let cold_start_supervisor = supervisor.clone();
     let cold_start = Arc::new(move |app_id: common::types::AppId| {
         let sup = cold_start_supervisor.clone();
-        Box::pin(async move { sup.ensure_instance(&app_id).await.ok() })
-            as futures::future::BoxFuture<'static, Option<std::net::SocketAddr>>
+        Box::pin(async move {
+            match sup.ensure_instance(&app_id).await {
+                Ok(address) => Some(address),
+                Err(error) => {
+                    tracing::warn!(
+                        app_id = %app_id.0,
+                        error = %error,
+                        "node-local cold start refused"
+                    );
+                    None
+                }
+            }
+        }) as futures::future::BoxFuture<'static, Option<std::net::SocketAddr>>
     });
 
     // Initialize Prometheus metrics
     let prom_metrics = Arc::new(metrics::exporter::Metrics::new());
     supervisor.set_policy_metrics(Arc::new(prom_metrics.policy.clone()));
+    supervisor.set_execution_metrics(prom_metrics.clone());
     prom_metrics.set_platform_info(
         &config.node.node_id,
         common::protocol::BINARY_VERSION,
@@ -1912,6 +1976,7 @@ async fn main() -> anyhow::Result<()> {
     let ebpf_config = MonitorConfig::from_ebpf_section(&config.ebpf);
     let ebpf_metrics = Arc::new(EbpfMetrics::new(&prom_metrics.registry));
     let ebpf_callbacks: Arc<dyn EventCallbacks> = Arc::new(NodeEbpfCallbacks {
+        runtime: tokio::runtime::Handle::current(),
         backpressure: backpressure.clone(),
         nats_health: nats_health.clone(),
         bus: bus.clone(),
@@ -1928,11 +1993,13 @@ async fn main() -> anyhow::Result<()> {
     // Clone metrics and dispatcher for admin API before moving into init()
     let ebpf_metrics_admin = ebpf_metrics.clone();
     let ebpf_dispatcher_admin = ebpf_dispatcher.clone();
+    let ebpf_dispatcher_control = ebpf_dispatcher.clone();
     let ebpf_dispatcher_sync = ebpf_dispatcher.clone();
     let ebpf_handle =
         ebpf_monitor::init(ebpf_config, ebpf_metrics, ebpf_dispatcher, node_pid).await;
     let ebpf_runtime_state = ebpf_handle.runtime_state();
     let ebpf_runtime_state_admin = ebpf_runtime_state.clone();
+    let ebpf_runtime_state_control = ebpf_runtime_state.clone();
     let ebpf_namespace_map_admin = ebpf_handle.namespace_map.clone();
     let ebpf_startup = ebpf_runtime_state.snapshot();
     if config.ebpf.required && (!ebpf_startup.ebpf_active || ebpf_startup.monitoring_degraded) {
@@ -1942,7 +2009,11 @@ async fn main() -> anyhow::Result<()> {
     if ebpf_handle.is_ebpf_active() {
         info!("eBPF monitor initialized with kernel-level monitoring");
     } else {
-        info!("eBPF monitor running in userspace fallback mode (5s polling interval)");
+        info!(
+            memory_sampling_secs = 1,
+            other_sampling_secs = config.ebpf.sampling_period_secs,
+            "eBPF monitor running in userspace fallback mode"
+        );
     }
 
     // Wire namespace_map from eBPF monitor to supervisor for TID registration.
@@ -2077,7 +2148,7 @@ async fn main() -> anyhow::Result<()> {
     let wasm_proxy = proxy::service::WasmProxy {
         router: host_router.clone(),
         upstream: upstream_registry.clone(),
-        rate_limiter,
+        rate_limiter: rate_limiter.clone(),
         node_table: node_load_table.clone(),
         local_node_id: config.node.node_id.clone(),
         cold_start,
@@ -2212,7 +2283,7 @@ async fn main() -> anyhow::Result<()> {
                         "rejecting requests - node at capacity".to_string()
                     },
                     latency_ms: None,
-                    last_check: chrono::Utc::now().to_rfc3339(),
+                    last_check: jiff::Timestamp::now().to_string(),
                 });
 
                 let status = proxy::health::compute_status_for_probe(
@@ -2223,7 +2294,7 @@ async fn main() -> anyhow::Result<()> {
                 let report = common::health::NodeHealthReport {
                     status,
                     node_id: hs.node_id.clone(),
-                    timestamp: chrono::Utc::now().to_rfc3339(),
+                    timestamp: jiff::Timestamp::now().to_string(),
                     uptime_secs: hs.started_at.elapsed().as_secs(),
                     startup_complete: hs
                         .startup_complete
@@ -2324,7 +2395,7 @@ async fn main() -> anyhow::Result<()> {
                 supervisor::audit::AuditEventType::AdminApiCall
             };
             let event = supervisor::audit::AuditEvent {
-                timestamp: chrono::Utc::now().timestamp_millis() as u64,
+                timestamp: jiff::Timestamp::now().as_millisecond() as u64,
                 node_id: info.node_id.clone(),
                 event_type,
                 actor: format!("admin:{}", info.token_type),
@@ -2567,7 +2638,7 @@ async fn main() -> anyhow::Result<()> {
                 }
             }),
         )
-        .merge(metrics::exporter::metrics_router(prom_metrics))
+        .merge(metrics::exporter::metrics_router(prom_metrics.clone()))
         // -- eBPF Monitor Admin Endpoints ------------------------------
         .route(
             "/admin/ebpf/status",
@@ -2594,6 +2665,8 @@ async fn main() -> anyhow::Result<()> {
                         events_parse_errors: metrics.events_parse_errors.get(),
                         fd_usage_ratio: metrics.get_fd_usage_ratio(),
                         memory_pressure_level: metrics.memory_pressure_level.get(),
+                        memory_sample_available: metrics.memory_sample_available.get() == 1,
+                        memory_reclaim_hints: metrics.memory_reclaim_hints.get(),
                         tcp_connection_count: metrics.tcp_connection_count.get(),
                         fd_count: metrics.fd_count.get(),
                     };
@@ -2921,6 +2994,48 @@ async fn main() -> anyhow::Result<()> {
                 }
             }),
         )
+        .route(
+            "/admin/policy/explain",
+            axum::routing::get({
+                let store = store.clone();
+                let supervisor = supervisor_instances.clone();
+                move |axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>| {
+                    let store = store.clone();
+                    let supervisor = supervisor.clone();
+                    async move {
+                        let result = (|| -> Result<serde_json::Value, common::error::PlatformError> {
+                            let id = params.get("app_id").ok_or_else(|| common::error::PlatformError::ConfigValidation("app_id is required".into()))?;
+                            let id = common::types::AppId::new_validate(id).map_err(|error| common::error::PlatformError::ConfigValidation(error.into()))?;
+                            let app = store.load_config(&id)?.ok_or_else(|| common::error::PlatformError::AppNotFound(id.0.clone()))?;
+                            Ok(serde_json::json!({
+                                "app_id": id.0,
+                                "effective_policy": supervisor.effective_network_policy(&app)?,
+                                "raw_socket_byte_metering": true,
+                                "network_byte_accounting": "raw-payload-reservations-and-http-wire",
+                                "raw_socket_host_deadlines": true,
+                                "raw_socket_connect_timeout_secs": runtime::limits::RAW_SOCKET_CONNECT_TIMEOUT.as_secs(),
+                                "raw_socket_io_timeout_secs": runtime::limits::RAW_SOCKET_IO_TIMEOUT.as_secs(),
+                                "raw_socket_connection_accounting": "resource-lifetime",
+                                "http_only_hostname_allowlist": true,
+                                "mesh_gateway_port": common::INTERNAL_GATEWAY_PORT,
+                                "allowed_bind_ports_are_spawn_templates": true,
+                            }))
+                        })();
+                        match result {
+                            Ok(policy) => (axum::http::StatusCode::OK, axum::Json(policy)),
+                            Err(error) => {
+                                let status = match &error {
+                                    common::error::PlatformError::AppNotFound(_) => axum::http::StatusCode::NOT_FOUND,
+                                    common::error::PlatformError::ConfigValidation(_) => axum::http::StatusCode::BAD_REQUEST,
+                                    _ => axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                                };
+                                (status, axum::Json(serde_json::json!({"error": error.to_string()})))
+                            }
+                        }
+                    }
+                }
+            }),
+        )
         // -- App Management Endpoints ------------------------------------
         .route(
             "/admin/apps",
@@ -2938,10 +3053,17 @@ async fn main() -> anyhow::Result<()> {
                                 for app_id in app_ids {
                                     if app_id.namespace() == namespace {
                                         let instances = supervisor.list_instances(&app_id).await.len() as u64;
+                                        let artifact_sha256 = match store.get_artifact_sha256(&app_id) {
+                                            Ok(hash) => hash,
+                                            Err(e) => return axum::Json(serde_json::json!({
+                                                "error": format!("{e}"),
+                                            })),
+                                        };
                                         apps.push(serde_json::json!({
                                             "id": app_id.0,
                                             "namespace": app_id.namespace(),
                                             "instances": instances,
+                                            "artifactSha256": artifact_sha256,
                                         }));
                                     }
                                 }
@@ -3103,6 +3225,8 @@ async fn main() -> anyhow::Result<()> {
                 let node_id = config.node.node_id.clone();
                 let cluster_node_stale_after_secs = config.health.cluster_node_stale_after_secs;
                 let bus = bus.clone();
+                let allowed_preopen_roots = config.runtime.network_admission.allowed_preopen_roots.clone();
+                let deploy_intent_prod = production_environment;
                 move |axum::Json(body): axum::Json<common::deploy::DeployIntentRequest>| {
                     let store = store.clone();
                     let secret_provider = secret_provider.clone();
@@ -3110,6 +3234,7 @@ async fn main() -> anyhow::Result<()> {
                     let artifact_transfer_authority = artifact_transfer_authority.clone();
                     let node_id = node_id.clone();
                     let bus = bus.clone();
+                    let allowed_preopen_roots = allowed_preopen_roots.clone();
                     let cluster_node_stale_after_secs = cluster_node_stale_after_secs;
                     async move {
                         match handlers::process_deploy_intent(
@@ -3121,6 +3246,8 @@ async fn main() -> anyhow::Result<()> {
                                 node_id: &node_id,
                                 cluster_node_stale_after_secs,
                                 bus: &bus,
+                                allowed_preopen_roots: &allowed_preopen_roots,
+                                production_environment: deploy_intent_prod,
                             },
                             body,
                         )
@@ -3230,14 +3357,14 @@ async fn main() -> anyhow::Result<()> {
                         axum::Json(serde_json::json!({
                             "cold": {
                                 "node_id": cold.node.node_id,
-                                "nats_url": cold.nats.url,
+                                "nats_url": common::diagnostics::connection_urls(&cold.nats.url),
                                 "proxy_http_port": cold.proxy.http_port,
                                 "proxy_https_port": cold.proxy.https_port,
                                 "admin_port": cold.admin.port,
                                 "artifact_port": cold.admin.artifact_port,
                                 "db_path": cold.storage.db_path.to_string_lossy(),
                                 "port_range": format!("{}-{}", cold.runtime.port_start, cold.runtime.port_end),
-                                "database_url": cold.database.default_url,
+                                "database_url": common::diagnostics::connection_url(&cold.database.default_url),
                                 "key_source": cold.runtime.key_source,
                             },
                             "hot": {
@@ -3507,8 +3634,13 @@ async fn main() -> anyhow::Result<()> {
                         }
                     };
 
-                    // Validate the rotation request
-                    let new_token = match proxy::auth_middleware::validate_rotation_request(&req) {
+                    // Apply the rotation under lock while validating against current tokens
+                    let mut config = auth_config.write().await;
+                    let new_token = match proxy::auth_middleware::validate_rotation_against_current(
+                        &req,
+                        &config,
+                        rotate_disabled,
+                    ) {
                         Ok(t) => t,
                         Err(e) => {
                             return (
@@ -3520,9 +3652,6 @@ async fn main() -> anyhow::Result<()> {
                             );
                         }
                     };
-
-                    // Apply the rotation
-                    let mut config = auth_config.write().await;
                     match req.token_type.as_str() {
                         "read" => {
                             config.read_token = Some(new_token.clone());
@@ -3542,7 +3671,7 @@ async fn main() -> anyhow::Result<()> {
 
                     // Audit log the rotation
                     let audit_event = supervisor::audit::AuditEvent {
-                        timestamp: chrono::Utc::now().timestamp_millis() as u64,
+                        timestamp: jiff::Timestamp::now().as_millisecond() as u64,
                         node_id,
                         event_type: supervisor::audit::AuditEventType::TokenRotated,
                         actor: "admin:write_token".to_string(),
@@ -3573,6 +3702,53 @@ async fn main() -> anyhow::Result<()> {
             proxy::auth_middleware::auth_middleware,
         ));
 
+    if scoped_grants.is_some() != args.control_port.is_some() {
+        anyhow::bail!("--control-grants-file and --control-port must be configured together");
+    }
+    if let Some(grants) = scoped_grants {
+        let tls = admin_tls_material(&config);
+        let bind_ip: IpAddr = args.control_bind_address.parse()?;
+        let private = match bind_ip {
+            IpAddr::V4(ip) => ip.is_loopback() || ip.is_private(),
+            IpAddr::V6(ip) => ip.is_loopback() || ip.is_unique_local(),
+        };
+        if tls.is_none() && (production_environment || !args.control_allow_http || !private) {
+            anyhow::bail!("scoped control requires TLS; explicit HTTP is limited to private local development");
+        }
+        let port = args.control_port.expect("validated control port");
+        if port == 0 {
+            anyhow::bail!("control port must be nonzero");
+        }
+        let listener =
+            tokio::net::TcpListener::bind(std::net::SocketAddr::new(bind_ip, port)).await?;
+        let binary_hash =
+            tokio::task::spawn_blocking(scoped_control::running_binary_sha256).await??;
+        store.save_meta("running-binary-sha256", &binary_hash)?;
+        let app = scoped_control::router(
+            grants,
+            dispatcher.clone(),
+            ebpf_dispatcher_control,
+            ebpf_runtime_state_control,
+            health_state.clone(),
+        );
+        if let Some((cert, key)) = tls {
+            let tls = axum_server::tls_rustls::RustlsConfig::from_pem_file(cert, key).await?;
+            let listener = listener.into_std()?;
+            let server = axum_server::from_tcp_rustls(listener, tls)?;
+            tokio::spawn(async move {
+                if let Err(error) = server.serve(app.into_make_service()).await {
+                    tracing::error!(%error,"scoped control TLS listener failed");
+                }
+            });
+        } else {
+            tokio::spawn(async move {
+                if let Err(error) = axum::serve(listener, app).await {
+                    tracing::error!(%error,"scoped control listener failed");
+                }
+            });
+        }
+    }
+
     let deploy_ingress_app = axum::Router::new()
         .route(
             "/deploy/intent",
@@ -3584,6 +3760,12 @@ async fn main() -> anyhow::Result<()> {
                 let node_id = config.node.node_id.clone();
                 let cluster_node_stale_after_secs = config.health.cluster_node_stale_after_secs;
                 let bus = bus.clone();
+                let allowed_preopen_roots = config
+                    .runtime
+                    .network_admission
+                    .allowed_preopen_roots
+                    .clone();
+                let deploy_intent_prod = production_environment;
                 move |axum::Json(body): axum::Json<common::deploy::DeployIntentRequest>| {
                     let store = store.clone();
                     let secret_provider = secret_provider.clone();
@@ -3591,6 +3773,7 @@ async fn main() -> anyhow::Result<()> {
                     let artifact_transfer_authority = artifact_transfer_authority.clone();
                     let node_id = node_id.clone();
                     let bus = bus.clone();
+                    let allowed_preopen_roots = allowed_preopen_roots.clone();
                     let cluster_node_stale_after_secs = cluster_node_stale_after_secs;
                     async move {
                         match handlers::process_deploy_intent(
@@ -3602,6 +3785,8 @@ async fn main() -> anyhow::Result<()> {
                                 node_id: &node_id,
                                 cluster_node_stale_after_secs,
                                 bus: &bus,
+                                allowed_preopen_roots: &allowed_preopen_roots,
+                                production_environment: deploy_intent_prod,
                             },
                             body,
                         )
@@ -3843,6 +4028,15 @@ async fn main() -> anyhow::Result<()> {
         "node fully started"
     );
 
+    let (schedule_stop, schedule_stopped) = tokio::sync::watch::channel(false);
+    let scheduler = Arc::new(supervisor::triggers::Scheduler {
+        supervisor: supervisor.clone(),
+        metrics: prom_metrics.clone(),
+        rate_limiter: rate_limiter.clone(),
+        circuit_breaker: gateway.circuit_breaker.clone(),
+    });
+    let schedule_task = tokio::spawn(scheduler.run(schedule_stopped));
+
     // Run Pingora in background to allow graceful shutdown setup
     std::thread::spawn(move || {
         proxy_server.run();
@@ -3868,6 +4062,9 @@ async fn main() -> anyhow::Result<()> {
         tokio::signal::ctrl_c().await.unwrap();
         info!("Ctrl-C received - gracefully shutting down all instances");
     }
+
+    let _ = schedule_stop.send(true);
+    let _ = schedule_task.await;
 
     // Gracefully shutdown all instances with timeout
     let shutdown_timeout = std::time::Duration::from_secs(30);

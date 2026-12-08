@@ -8,12 +8,12 @@ build = "build.rs"
 [dependencies]
 
 [build-dependencies]
-tonic-prost-build = "0.14.6"
+tonic-prost-build = "0.14.9"
 protoc-bin-vendored = "3.2.0"
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 tokio = { workspace = true }
-tonic = { version = "0.14.6", features = ["transport"] }
-tonic-prost = "0.14.6"
+tonic = { version = "0.14.9", features = ["transport"] }
+tonic-prost = "0.14.9"
 prost = "0.14.4"
 tokio-stream = { version = "0.1", features = ["net"] }

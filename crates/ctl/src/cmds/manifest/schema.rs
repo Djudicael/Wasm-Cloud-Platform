@@ -6,10 +6,16 @@ use std::collections::HashMap;
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct DeployManifest {
     #[serde(default)]
+    pub triggers: Vec<common::triggers::Trigger>,
+    #[serde(default)]
     pub app: AppManifestSection,
 
     #[serde(default)]
     pub fuel: FuelManifestSection,
+
+    /// Optional per-application resource ceilings; omitted preserves runtime defaults.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limits: Option<common::types::ExtendedLimitsConfig>,
 
     #[serde(default)]
     pub policy: Option<common::policy::PolicyConfig>,
@@ -94,6 +100,8 @@ impl Default for AppManifestSection {
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct FuelManifestSection {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_timeout_ms: Option<u32>,
     #[serde(default = "default_quota")]
     pub quota: u64,
     #[serde(default = "default_memory_pages")]
@@ -123,6 +131,7 @@ fn default_idle_timeout() -> u64 {
 impl Default for FuelManifestSection {
     fn default() -> Self {
         FuelManifestSection {
+            request_timeout_ms: None,
             quota: default_quota(),
             memory_pages: default_memory_pages(),
             max_instances: default_max_instances(),
@@ -133,6 +142,8 @@ impl Default for FuelManifestSection {
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct GatewayManifestSection {
+    #[serde(default)]
+    pub allowed_callers: Option<Vec<String>>,
     #[serde(default)]
     pub host: Option<String>,
 

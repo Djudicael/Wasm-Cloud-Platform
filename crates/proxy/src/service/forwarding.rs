@@ -13,6 +13,7 @@ use pingora_core::Result as PingoraResult;
 use pingora_proxy::Session;
 
 use super::{strip_uri_prefix, RequestCtx, WasmProxy};
+use crate::gateway::path::path_with_query;
 use tracing_opentelemetry::OpenTelemetrySpanExt as _;
 
 struct RequestHeaderInjector<'a>(&'a mut RequestHeader);
@@ -29,11 +30,24 @@ impl Injector for RequestHeaderInjector<'_> {
     }
 }
 
-/// Remove caller-controlled platform identity and trace headers before the
-/// proxy writes authoritative values. This also prevents duplicate header
-/// values from surviving `insert_header` implementation changes.
+/// Remove caller-controlled platform identity, trace, and forwarding headers
+/// before the proxy writes authoritative values. This also prevents duplicate
+/// header values from surviving `insert_header` implementation changes.
 pub(super) fn remove_untrusted_platform_headers(request: &mut RequestHeader) {
-    for header in ["x-app-id", "x-trace-id", "traceparent", "tracestate"] {
+    crate::gateway::identity::strip_identity_headers_req(request);
+    for header in [
+        "x-app-id",
+        "x-trace-id",
+        "traceparent",
+        "tracestate",
+        "forwarded",
+        "x-forwarded-for",
+        "x-forwarded-host",
+        "x-forwarded-proto",
+        "x-forwarded-prefix",
+        "x-real-ip",
+        "x-original-uri",
+    ] {
         request.remove_header(header);
     }
 }
@@ -50,7 +64,7 @@ pub(super) async fn upstream_peer(
     let endpoint = proxy
         .select_upstream(app_id)
         .await
-        .ok_or_else(|| pingora_core::Error::new_str("failed to select upstream"))?;
+        .map_err(selection_error)?;
 
     ctx.upstream_addr = Some(endpoint.addr);
     let mut peer = HttpPeer::new(endpoint.addr, false, app_id.0.clone());
@@ -60,12 +74,32 @@ pub(super) async fn upstream_peer(
     Ok(Box::new(peer))
 }
 
-pub(super) async fn upstream_request_filter(
-    _session: &mut Session,
+fn selection_error(error: super::upstream_selection::SelectionError) -> Box<pingora_core::Error> {
+    match error {
+        super::upstream_selection::SelectionError::AdmissionFenced => {
+            pingora_core::Error::new(pingora_core::ErrorType::HTTPStatus(503))
+        }
+        super::upstream_selection::SelectionError::NoUpstream => {
+            pingora_core::Error::new_str("failed to select upstream")
+        }
+    }
+}
+
+pub(super) fn upstream_request_filter(
     upstream_request: &mut RequestHeader,
     ctx: &mut RequestCtx,
 ) -> PingoraResult<()> {
     remove_untrusted_platform_headers(upstream_request);
+
+    // Ensure the upstream receives the exact normalized path evaluated by the
+    // router and gateway auth/authz rules (preserving the raw query string).
+    if let Some(ref normalized_path) = ctx.normalized_path {
+        let query = upstream_request.uri.query().map(str::to_string);
+        let canonical_uri = path_with_query(normalized_path, query.as_deref());
+        if let Ok(parsed) = canonical_uri.parse() {
+            upstream_request.set_uri(parsed);
+        }
+    }
 
     if let Some(id) = &ctx.app_id {
         let _ = upstream_request.insert_header("X-App-Id", &id.0);
@@ -97,7 +131,7 @@ pub(super) async fn upstream_request_filter(
                     .insert_header("X-Original-Uri", &original_uri)
                     .map(|_| ());
                 if let Ok(parsed) = new_uri.parse() {
-                    upstream_request.uri = parsed;
+                    upstream_request.set_uri(parsed);
                 }
             }
         }
@@ -113,11 +147,14 @@ pub(super) async fn upstream_request_filter(
         }
     }
 
+    // Authentication is independent of whether a route has a transform.
+    crate::gateway::identity::write_user_identity_req(upstream_request, ctx.user_identity.as_ref());
+
     Ok(())
 }
 
 pub(super) async fn upstream_response_filter(
-    proxy: &WasmProxy,
+    _proxy: &WasmProxy,
     session: &mut Session,
     upstream_response: &mut ResponseHeader,
     ctx: &mut RequestCtx,
@@ -134,25 +171,29 @@ pub(super) async fn upstream_response_filter(
         }
     }
 
-    if let Some(ref app_id) = ctx.app_id {
-        let status = upstream_response.status.as_u16();
-        if (500..600).contains(&status) {
-            proxy.gateway.circuit_breaker.record_failure(&app_id.0);
-        } else {
-            proxy.gateway.circuit_breaker.record_success(&app_id.0);
-        }
-    }
+    ctx.circuit_response_status = Some(upstream_response.status.as_u16());
 
     Ok(())
 }
 
-pub(super) async fn logging(proxy: &WasmProxy, session: &mut Session, ctx: &mut RequestCtx) {
+pub(super) async fn logging(
+    proxy: &WasmProxy,
+    session: &mut Session,
+    ctx: &mut RequestCtx,
+    succeeded: bool,
+) {
+    let admission = ctx.circuit_admission.take();
+    if let (Some(admission), Some(status), true) =
+        (admission, ctx.circuit_response_status.take(), succeeded)
+    {
+        admission.response(status);
+    }
     let latency_ms = ctx.start.elapsed().as_millis();
     let status = session
         .response_written()
         .map(|r| r.status.as_u16())
         .unwrap_or(0);
-    ctx.request_span.record("http.response.status_code", status);
+    common::logging::record_http_response_status(&ctx.request_span, status);
 
     proxy
         .gateway
@@ -173,4 +214,53 @@ pub(super) async fn logging(proxy: &WasmProxy, session: &mut Session, ctx: &mut 
             "request completed"
         );
     });
+}
+
+#[cfg(test)]
+mod admission_error_tests {
+    use super::*;
+    #[test]
+    fn known_admission_fence_has_503_but_unknown_failure_retains_internal_error() {
+        let fenced =
+            selection_error(super::super::upstream_selection::SelectionError::AdmissionFenced);
+        assert_eq!(fenced.etype, pingora_core::ErrorType::HTTPStatus(503));
+        let unknown = selection_error(super::super::upstream_selection::SelectionError::NoUpstream);
+        assert_eq!(
+            unknown.etype,
+            pingora_core::ErrorType::Custom("failed to select upstream")
+        );
+    }
+
+    #[test]
+    fn strips_untrusted_forwarding_and_identity_headers() {
+        let mut req = RequestHeader::build(http::Method::GET, b"/api", None).unwrap();
+        for (k, v) in [
+            ("X-Forwarded-For", "1.2.3.4"),
+            ("X-Forwarded-Proto", "https"),
+            ("X-Forwarded-Host", "evil.example"),
+            ("X-Real-IP", "1.2.3.4"),
+            ("Forwarded", "for=1.2.3.4"),
+            ("X-User-Id", "forged"),
+            ("X-App-Id", "forged"),
+            ("Accept", "application/json"),
+        ] {
+            let _ = req.insert_header(k, v);
+        }
+        remove_untrusted_platform_headers(&mut req);
+        for stripped in [
+            "x-forwarded-for",
+            "x-forwarded-proto",
+            "x-forwarded-host",
+            "x-real-ip",
+            "forwarded",
+            "x-user-id",
+            "x-app-id",
+        ] {
+            assert!(
+                !req.headers.contains_key(stripped),
+                "{stripped} should be stripped"
+            );
+        }
+        assert_eq!(req.headers["accept"], "application/json");
+    }
 }

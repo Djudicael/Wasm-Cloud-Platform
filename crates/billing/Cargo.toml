@@ -9,12 +9,14 @@ edition = "2021"
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
+hmac = { workspace = true }
+hex = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 common = { version = "0.1.0", path = "../common" }
 storage = { version = "0.1.0", path = "../storage" }
 async-trait = "0.1.92"
-chrono = { workspace = true }
+jiff = { workspace = true }
 reqwest = { workspace = true }
 
 [dev-dependencies]

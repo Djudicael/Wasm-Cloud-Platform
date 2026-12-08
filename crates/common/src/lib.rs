@@ -3,8 +3,10 @@ pub mod auth;
 pub mod billing;
 pub mod config;
 pub mod container_runtime;
+pub mod control;
 pub mod crypto;
 pub mod deploy;
+pub mod diagnostics;
 pub mod error;
 pub mod gc;
 pub mod health;
@@ -12,6 +14,7 @@ pub mod logging;
 
 pub mod policy;
 pub mod protocol;
+pub mod triggers;
 pub mod types;
 pub mod upgrade_provenance;
 

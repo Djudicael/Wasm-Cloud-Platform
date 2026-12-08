@@ -6,7 +6,7 @@ use crate::{
     audit::write_audit,
     crypto::{decrypt_credential_value, encrypt_credential_value},
     ha::publish_artifact_replication,
-    signature::verify_artifact_signature,
+    signature::{prevalidate_signature_policy, verify_artifact_signature},
 };
 use axum::{
     extract::{Path as AxumPath, State},
@@ -133,16 +133,72 @@ async fn auth_middleware(
     next.run(request).await
 }
 
+fn validate_credential_key(key: &str) -> Result<&str, &'static str> {
+    let trimmed = key.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 {
+        return Err("credential key must be between 1 and 128 characters");
+    }
+    if trimmed.contains("..") {
+        return Err("credential key must not contain '..'");
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err("credential key may only contain ASCII letters, digits, '.', '_', and '-'");
+    }
+    Ok(trimmed)
+}
+
+fn validate_route_host(host: &str) -> Result<(), &'static str> {
+    let trimmed = host.trim();
+    if trimmed.is_empty() || trimmed.len() > 253 {
+        return Err("route host must be between 1 and 253 characters");
+    }
+    if trimmed.contains("://")
+        || trimmed.contains('/')
+        || trimmed.contains('?')
+        || trimmed.contains('#')
+        || trimmed.contains('@')
+        || trimmed.contains('*')
+        || trimmed.bytes().any(|b| b.is_ascii_whitespace())
+    {
+        return Err("route host must be a bare hostname without scheme, path, port, or wildcards");
+    }
+    // Reject port suffix unless valid IPv4/hostname; RFC 1123 hostnames have no ':'
+    if trimmed.contains(':') {
+        return Err("route host must not contain ':'");
+    }
+    for label in trimmed.split('.') {
+        if label.is_empty() || label.len() > 63 {
+            return Err("route host contains an invalid DNS label length");
+        }
+        if label.starts_with('-') || label.ends_with('-') {
+            return Err("route host DNS labels cannot start or end with '-'");
+        }
+        if !label
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return Err("route host contains invalid characters");
+        }
+    }
+    Ok(())
+}
+
 async fn set_artifact_credential(
     State(state): State<AppState>,
     Json(request): Json<ArtifactCredentialSetRequest>,
 ) -> impl IntoResponse {
-    if request.key.trim().is_empty() {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": "key must not be empty" })),
-        );
-    }
+    let key = match validate_credential_key(&request.key) {
+        Ok(k) => k,
+        Err(msg) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": msg })),
+            );
+        }
+    };
 
     let app_id = AppId(ARTIFACT_CREDENTIALS_APP_ID.to_string());
     let encrypted = match encrypt_credential_value(state.credential_kek_bytes, &request.value) {
@@ -159,7 +215,7 @@ async fn set_artifact_credential(
     };
     if let Err(err) = state
         .credential_kv
-        .put(request.key.trim(), encrypted.into_bytes().into())
+        .put(key, encrypted.into_bytes().into())
         .await
     {
         return (
@@ -172,36 +228,40 @@ async fn set_artifact_credential(
     }
     match state
         .secret_provider
-        .set(&app_id, request.key.trim(), &request.value)
+        .set(&app_id, key, &request.value)
         .await
     {
         Ok(()) => {
             write_audit(
                 &state.audit_path,
                 &serde_json::json!({
-                    "timestamp": chrono::Utc::now().to_rfc3339(),
+                    "timestamp": jiff::Timestamp::now().to_string(),
                     "ingress_id": state.ingress_id,
                     "event": "artifact_credential_set",
-                    "key": request.key.trim(),
+                    "key": key,
                 }),
             );
             (
                 StatusCode::OK,
                 Json(
                     serde_json::to_value(ArtifactCredentialSetResponse {
-                        key: request.key.trim().to_string(),
+                        key: key.to_string(),
                     })
                     .unwrap(),
                 ),
             )
         }
-        Err(err) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({
-                "error": "credential_store_failed",
-                "message": err.to_string(),
-            })),
-        ),
+        Err(err) => {
+            // Keep KV and local secret store consistent if local persistence fails.
+            let _ = state.credential_kv.delete(key).await;
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({
+                    "error": "credential_store_failed",
+                    "message": err.to_string(),
+                })),
+            )
+        }
     }
 }
 
@@ -222,7 +282,7 @@ async fn deploy_intent(
             write_audit(
                 &state.audit_path,
                 &serde_json::json!({
-                    "timestamp": chrono::Utc::now().to_rfc3339(),
+                    "timestamp": jiff::Timestamp::now().to_string(),
                     "ingress_id": state.ingress_id,
                     "event": "deploy_intent_rejected",
                     "app_id": audit_app_id,
@@ -257,6 +317,24 @@ async fn process_deploy_intent(
     request: DeployIntentRequest,
 ) -> Result<DeployIntentResponse, PlatformError> {
     validate_deploy_intent_request(&state.artifact_reference_policy, &request)?;
+    validate_route_ownership(&state.store, &request)?;
+
+    // Reject missing signatures, untrusted keys, or disallowed claims BEFORE
+    // fetching or persisting any remote artifact bytes.
+    prevalidate_signature_policy(
+        &state.signature_policy,
+        &request.artifact,
+        Some(request.app_id.namespace()),
+    )?;
+    if !request.artifact.sha256.trim().is_empty() {
+        verify_artifact_signature(
+            &state.signature_policy,
+            request.artifact.sha256.trim(),
+            &request.artifact,
+            Some(request.app_id.namespace()),
+        )?;
+    }
+
     ensure_local_artifact_credential(state, request.artifact.credential_ref.as_deref()).await?;
     let target_node_ids = wait_for_active_cluster_target_nodes(
         &state.store,
@@ -277,11 +355,28 @@ async fn process_deploy_intent(
         request.artifact.clone(),
     )
     .await?;
-    let verification = verify_artifact_signature(
+    let verification = match verify_artifact_signature(
         &state.signature_policy,
         &ingress.expected_hash,
         &request.artifact,
-    )?;
+        Some(request.app_id.namespace()),
+    ) {
+        Ok(record) => record,
+        Err(err) => {
+            // Never leave an unverified artifact persisted/servable when an OCI
+            // deploy fails post-fetch signature verification.
+            if state
+                .store
+                .load_artifact_verification(&ingress.expected_hash)
+                .ok()
+                .flatten()
+                .is_none()
+            {
+                let _ = state.store.delete_raw_wasm(&ingress.expected_hash);
+            }
+            return Err(err);
+        }
+    };
     state
         .store
         .save_artifact_verification(&ingress.expected_hash, &verification)?;
@@ -324,6 +419,7 @@ async fn process_deploy_intent(
     };
 
     for route in &request.routes {
+        state.store.save_route(route)?;
         state
             .bus
             .publish(&Event::RouteAdd {
@@ -348,7 +444,7 @@ async fn process_deploy_intent(
     write_audit(
         &state.audit_path,
         &serde_json::json!({
-            "timestamp": chrono::Utc::now().to_rfc3339(),
+            "timestamp": jiff::Timestamp::now().to_string(),
             "ingress_id": state.ingress_id,
             "event": "deploy_intent_accepted",
             "app_id": request.app_id.0,
@@ -375,6 +471,32 @@ async fn process_deploy_intent(
         route_count: request.routes.len(),
         api_key_count: request.api_keys.len(),
     })
+}
+
+fn validate_route_ownership(
+    store: &Store,
+    request: &DeployIntentRequest,
+) -> Result<(), PlatformError> {
+    if request.routes.is_empty() {
+        return Ok(());
+    }
+    let existing = store.list_routes()?;
+    for route in &request.routes {
+        let req_host = route.host.trim().to_ascii_lowercase();
+        let req_prefix = route.path_prefix.trim();
+        for current in &existing {
+            if current.host.trim().eq_ignore_ascii_case(&req_host)
+                && current.path_prefix.trim() == req_prefix
+                && current.app_id.namespace() != request.app_id.namespace()
+            {
+                return Err(PlatformError::security(format!(
+                    "route host '{}' prefix '{}' is already owned by app '{}' in another namespace",
+                    route.host, route.path_prefix, current.app_id.0
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 async fn wait_for_active_cluster_target_nodes(
@@ -411,6 +533,8 @@ async fn ensure_local_artifact_credential(
     let Some(credential_ref) = credential_ref else {
         return Ok(());
     };
+    let credential_ref =
+        validate_credential_key(credential_ref).map_err(PlatformError::config_validation)?;
     let app_id = AppId(ARTIFACT_CREDENTIALS_APP_ID.to_string());
     if state
         .secret_provider
@@ -480,11 +604,9 @@ fn validate_deploy_intent_request(
                 route.host, route.app_id.0, request.app_id.0
             )));
         }
-        if route.host.trim().is_empty() {
-            return Err(PlatformError::config_validation(
-                "deploy intent route host cannot be empty",
-            ));
-        }
+        validate_route_host(&route.host).map_err(|msg| {
+            PlatformError::config_validation(format!("invalid route host '{}': {msg}", route.host))
+        })?;
     }
     if artifact_reference_policy.require_oci_digest_refs {
         if let Some(reference) = request.artifact.reference.as_deref() {
@@ -496,4 +618,24 @@ fn validate_deploy_intent_request(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_credential_keys_and_route_hosts() {
+        assert!(validate_credential_key("ghcr-ro-token_1.prod").is_ok());
+        assert!(validate_credential_key("").is_err());
+        assert!(validate_credential_key("../escape").is_err());
+        assert!(validate_credential_key("bad key").is_err());
+
+        assert!(validate_route_host("api.example.com").is_ok());
+        assert!(validate_route_host("localhost").is_ok());
+        assert!(validate_route_host("https://evil.example").is_err());
+        assert!(validate_route_host("*.example.com").is_err());
+        assert!(validate_route_host("evil.example:8080").is_err());
+        assert!(validate_route_host("evil.example/path").is_err());
+    }
 }

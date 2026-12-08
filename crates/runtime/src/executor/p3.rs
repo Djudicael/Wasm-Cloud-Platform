@@ -1,0 +1,184 @@
+//! P3 HTTP services run on the same dedicated identity thread as P2 services.
+use super::*;
+use http_body_util::{BodyExt, Full, Limited};
+use wasmtime_wasi_http::p3::{bindings::ServicePre, Request};
+mod sockets;
+
+const MAX_BODY: usize = 16 * 1024 * 1024;
+
+pub(super) fn is_service(engine: &Engine, module: &Component) -> bool {
+    module
+        .component_type()
+        .exports(engine)
+        .any(|(name, _)| name.starts_with("wasi:http/handler@0.3."))
+}
+
+pub(super) fn linker(engine: &Engine) -> Result<Linker<StoreState>, PlatformError> {
+    let mut linker = build_async_http_linker(engine)?;
+    wasmtime_wasi::p3::add_to_linker(&mut linker)
+        .and_then(|()| wasmtime_wasi_http::p3::add_to_linker(&mut linker))
+        .and_then(|()| sockets::add_to_linker(&mut linker))
+        .map_err(|e| PlatformError::runtime(format!("P3 linker error: {e}")))?;
+    Ok(linker)
+}
+
+pub(super) fn spawn(
+    prepared: &PreparedModule,
+    env: Vec<(String, String)>,
+    addr: SocketAddr,
+    check: Option<SocketAddrCheckFn>,
+    hook: Option<HttpServerThreadStartHook>,
+    observer: Option<HttpExecutionObserver>,
+) -> Result<HttpServerInstance, PlatformError> {
+    if !prepared.config.triggers.is_empty() {
+        return Err(PlatformError::ConfigValidation(
+            "P3 native triggers are not supported".into(),
+        ));
+    }
+    let pre = linker(&prepared.engine)?
+        .instantiate_pre(&prepared.module)
+        .and_then(ServicePre::new)
+        .map_err(|e| PlatformError::runtime(format!("P3 service contract error: {e}")))?;
+    let pre = Arc::new(pre);
+    let engine = prepared.engine.clone();
+    let config = prepared.config.clone();
+    let policy = resolve_instance_policy(&config, addr.port())?;
+    let counters = Arc::new(PolicyCounters::new());
+    counters.http_activity.enable_http_serving();
+    let observer = Some(observations::accounting(observer, counters.clone()));
+    let task_counters = counters.clone();
+    let error_config = config.clone();
+    let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel();
+    let (trigger_tx, _) = tokio::sync::mpsc::channel(1);
+    let task = spawn_dedicated_current_thread(
+        hook,
+        move || async move {
+            let start = Instant::now();
+            let result = async {
+            let listener = tokio::net::TcpListener::bind(addr).await?;
+            let mut connections = tokio::task::JoinSet::new();
+            loop {
+                tokio::select! {
+                    _ = &mut shutdown_rx => break,
+                    _ = connections.join_next(), if !connections.is_empty() => {},
+                    accepted = listener.accept() => {
+                        let (client, _) = accepted?;
+                        let (pre, engine, config, env, check, counters) =
+                            (pre.clone(), engine.clone(), config.clone(), env.clone(), check.clone(), task_counters.clone());
+                        let observer = observer.clone();
+                        connections.spawn(async move {
+                            let service = service_fn(move |mut req: hyper::Request<hyper::body::Incoming>| {
+                                let (pre, engine, config, env, check, counters) =
+                                    (pre.clone(), engine.clone(), config.clone(), env.clone(), check.clone(), counters.clone());
+                                let observer = observer.clone();
+                                async move {
+                                    let Some(activity) = counters.http_activity.begin() else {
+                                        return Ok::<_, wasmtime::Error>(hyper::Response::builder().status(503).body(crate::request_activity::ActivityBody::new(Full::new(bytes::Bytes::new()), None))?);
+                                    };
+                                    if common::triggers::reserved_network_path(req.uri().path()) {
+                                        return Ok::<_, wasmtime::Error>(hyper::Response::builder().status(403).body(crate::request_activity::ActivityBody::new(Full::new(bytes::Bytes::new()), Some(activity)))?);
+                                    }
+                                    let names: Vec<_> = req.headers().keys().filter(|n| n.as_str().starts_with("x-trigger-")).cloned().collect(); for name in names { req.headers_mut().remove(name); }
+                                    let state = build_store_state(&config, env, addr.port(), check, Some(counters))?;
+                                    let mut store = Store::new(&engine, state);
+                                    store.limiter(|s| &mut s.limiter);
+                                    configure_async_request_store(&mut store, config.fuel_quota, config.request_timeout_ms)?;
+                                    let mut store = observations::ObservedStore::new(store, observer, config.fuel_quota.0);
+                                    let response_status = store.status.clone();
+                                    let request_timeout = common::types::request_timeout_duration(config.request_timeout_ms).map_err(wasmtime::Error::msg)?;
+                                    let result = tokio::time::timeout(request_timeout, async {
+                                    let service = pre.instantiate_async(&mut store).await?;
+                                    let req = req.map(|b| Limited::new(b, MAX_BODY).map_err(|_| wasmtime_wasi_http::Error::HttpRequestBodySize(None)));
+                                    let (req, io) = Request::from_http(&mut store.data_mut().http_hooks, req);
+                                    let response = store.run_concurrent(async |accessor| {
+                                        let (response, ()) = tokio::try_join!(async {
+                                            let response = service.handle(accessor, req).await?
+                                                .map_err(|e| wasmtime::format_err!("P3 HTTP handler failed: {e:?}"))?;
+                                            let response = accessor.with(|s| response.into_http(s, async { Ok(()) }))?;
+                                            response_status.store(response.status().as_u16(), std::sync::atomic::Ordering::Relaxed);
+                                            let (parts, body) = response.into_parts();
+                                            let body = Limited::new(body, MAX_BODY).collect().await.map_err(|e| wasmtime::format_err!("P3 response body error: {e}"))?.to_bytes();
+                                            wasmtime::error::Ok(hyper::Response::from_parts(parts, Full::new(body)))
+                                        }, async { io.await.map_err(wasmtime::Error::from) })?;
+                                        wasmtime::error::Ok(response)
+                                    }).await??;
+                                    Ok::<_, wasmtime::Error>(response)
+                                    }).await.unwrap_or_else(|_| Err(wasmtime::format_err!("application request deadline exceeded")));
+                                    store.finish(result.is_err(), result.as_ref().err().is_some_and(|e| e.downcast_ref::<wasmtime::Trap>().is_some()));
+                                    result.map(|response| response.map(|body| crate::request_activity::ActivityBody::new(body, Some(activity))))
+                                }
+                            });
+                            let mut h2_builder = http2::Builder::new(TokioExecutor::new());
+                            h2_builder
+                                .max_concurrent_streams(256)
+                                .max_header_list_size(64 * 1024);
+                            if let Err(error) = h2_builder.serve_connection(TokioIo::new(client), service).await {
+                                tracing::warn!(%error, "P3 HTTP adapter connection failed");
+                            }
+                        });
+                    }
+                }
+            }
+            connections.abort_all();
+            while connections.join_next().await.is_some() {}
+            Ok::<(), std::io::Error>(())
+        }.await;
+            stats(
+                &config,
+                &task_counters,
+                start.elapsed().as_millis() as u64,
+                result.err().map(|e| e.to_string()),
+            )
+        },
+        move |e| {
+            stats(
+                &error_config,
+                &PolicyCounters::new(),
+                0,
+                Some(e.to_string()),
+            )
+        },
+    );
+    Ok(HttpServerInstance {
+        task,
+        shutdown_tx,
+        policy_counters: counters,
+        trigger_handle: TriggerHandle(trigger_tx),
+        policy,
+    })
+}
+
+fn stats(
+    config: &AppConfig,
+    counters: &PolicyCounters,
+    wall_clock_ms: u64,
+    trap: Option<String>,
+) -> ExecutionStats {
+    ExecutionStats {
+        instance_id: InstanceId::new(),
+        fuel_limit: config.fuel_quota.0,
+        fuel_consumed: counters
+            .http_fuel_consumed
+            .load(std::sync::atomic::Ordering::Relaxed),
+        ram_bytes: counters
+            .current_memory_bytes
+            .load(std::sync::atomic::Ordering::Relaxed) as usize,
+        wall_clock_ms,
+        trap,
+        io_stats: IoStats {
+            open_fds_peak: counters
+                .open_fds_peak
+                .load(std::sync::atomic::Ordering::Relaxed),
+            fs_bytes_written: counters
+                .fs_write_bytes
+                .load(std::sync::atomic::Ordering::Relaxed),
+            net_egress_bytes: counters
+                .egress_bytes
+                .load(std::sync::atomic::Ordering::Relaxed),
+            outbound_connections: counters
+                .outbound_connections_total
+                .load(std::sync::atomic::Ordering::Relaxed)
+                as u32,
+        },
+    }
+}
