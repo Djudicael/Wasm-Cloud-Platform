@@ -14,6 +14,20 @@ fn find_p3_probe_wasm() -> PathBuf {
     Path::new(&target).join("wasm32-wasip2/debug/http_p3_probe.wasm")
 }
 
+/// Compile the P3 probe component once per test binary and outside each test's
+/// async request timeout so unoptimized Cranelift AOT compilation on slower CI
+/// runners does not starve or duplicate work across parallel tests.
+fn compiled_p3_probe() -> &'static [u8] {
+    static ARTIFACT: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    ARTIFACT
+        .get_or_init(|| {
+            let path = find_p3_probe_wasm();
+            let runtime = WasmRuntime::new().unwrap();
+            runtime.compile(&std::fs::read(path).unwrap()).unwrap()
+        })
+        .as_slice()
+}
+
 async fn request(addr: std::net::SocketAddr, path: &str) -> (u16, String) {
     let stream = loop {
         match tokio::net::TcpStream::connect(addr).await {
@@ -46,17 +60,16 @@ async fn request(addr: std::net::SocketAddr, path: &str) -> (u16, String) {
 #[tokio::test]
 #[ignore = "requires the explicitly built P3 WASI probe"]
 async fn p3_http_policy_and_identity_boundary() {
+    let artifact = compiled_p3_probe();
     tokio::time::timeout(std::time::Duration::from_secs(60), async {
-        let path = find_p3_probe_wasm();
         let runtime = WasmRuntime::new().unwrap();
-        let artifact = runtime.compile(&std::fs::read(path).unwrap()).unwrap();
         let mut config = AppConfig::default_for(AppId("test/p3:v1".into()));
         config.fuel_quota = FuelQuota(2_000_000_000);
         config.memory_limit = MemoryPages(2048);
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         drop(listener);
-        let prepared = runtime.prepare(&artifact, config).unwrap();
+        let prepared = runtime.prepare(artifact, config).unwrap();
         let server = prepared
             .spawn_http_server(
                 vec![("PROBE_HTTP_TARGET".into(), "http://127.0.0.1:9".into())],
@@ -92,11 +105,9 @@ async fn p3_http_policy_and_identity_boundary() {
 #[tokio::test]
 #[ignore = "requires the explicitly built P3 WASI probe"]
 async fn p3_tcp_releases_slots_and_counts_connections() {
+    let artifact = compiled_p3_probe();
     tokio::time::timeout(std::time::Duration::from_secs(60), async {
         let runtime = WasmRuntime::new().unwrap();
-        let artifact = runtime
-            .compile(&std::fs::read(find_p3_probe_wasm()).unwrap())
-            .unwrap();
         let mut config = AppConfig::default_for(AppId("test/p3-tcp:v1".into()));
         config.fuel_quota = FuelQuota(2_000_000_000);
         config.memory_limit = MemoryPages(2048);
@@ -112,7 +123,7 @@ async fn p3_tcp_releases_slots_and_counts_connections() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         drop(listener);
-        let prepared = runtime.prepare(&artifact, config).unwrap();
+        let prepared = runtime.prepare(artifact, config).unwrap();
         let server = prepared
             .spawn_http_server(
                 vec![("PROBE_TCP_TARGET".into(), peer_addr.to_string())],
@@ -150,14 +161,12 @@ async fn p3_tcp_releases_slots_and_counts_connections() {
 #[tokio::test]
 #[ignore = "requires P3 probe and WCP_P3_DATABASE_FILE pointing to a disposable database URL"]
 async fn p3_postgres_streams_and_egress_quota() {
+    let artifact = compiled_p3_probe();
     tokio::time::timeout(std::time::Duration::from_secs(90), async {
         let file =
             std::env::var("WCP_P3_DATABASE_FILE").expect("explicit disposable database file");
         let url = std::fs::read_to_string(file).unwrap().trim().to_owned();
         let runtime = WasmRuntime::new().unwrap();
-        let artifact = runtime
-            .compile(&std::fs::read(find_p3_probe_wasm()).unwrap())
-            .unwrap();
         for quota in [None, Some(1)] {
             let mut config = AppConfig::default_for(AppId("test/p3-db:v1".into()));
             config.fuel_quota = FuelQuota(2_000_000_000);
@@ -172,7 +181,7 @@ async fn p3_postgres_streams_and_egress_quota() {
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             let addr = listener.local_addr().unwrap();
             drop(listener);
-            let prepared = runtime.prepare(&artifact, config).unwrap();
+            let prepared = runtime.prepare(artifact, config).unwrap();
             let server = prepared
                 .spawn_http_server(vec![("DATABASE_URL".into(), url.clone())], addr, None, None)
                 .unwrap();
