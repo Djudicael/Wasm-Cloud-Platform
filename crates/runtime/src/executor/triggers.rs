@@ -201,7 +201,6 @@ async fn execute(
     result
 }
 
-
 pub(super) struct P3Context {
     pub observer: Option<HttpExecutionObserver>,
     pub config: AppConfig,
@@ -307,20 +306,15 @@ async fn execute_p3(
                 is_trap = e.downcast_ref::<wasmtime::Trap>().is_some();
                 e.to_string()
             })?;
-        let (req, io) = wasmtime_wasi_http::p3::Request::from_http(
-            &mut store.data_mut().http_hooks,
-            request,
-        );
+        let (req, io) =
+            wasmtime_wasi_http::p3::Request::from_http(&mut store.data_mut().http_hooks, request);
         let status = store
             .run_concurrent(async |accessor| {
                 let (status, ()) = tokio::try_join!(
                     async {
-                        let response = service
-                            .handle(accessor, req)
-                            .await?
-                            .map_err(|e| {
-                                wasmtime::format_err!("P3 trigger handler failed: {e:?}")
-                            })?;
+                        let response = service.handle(accessor, req).await?.map_err(|e| {
+                            wasmtime::format_err!("P3 trigger handler failed: {e:?}")
+                        })?;
                         let response =
                             accessor.with(|s| response.into_http(s, async { Ok(()) }))?;
                         let status = response.status().as_u16();
