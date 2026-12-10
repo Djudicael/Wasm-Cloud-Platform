@@ -113,6 +113,9 @@ Plain `nats://` and `tls://` entries retain their individual transport schemes.
 Production validation requires every entry to use `tls://` and `nats.auth_hmac_key_env` to be configured (HMAC-SHA256 signing and verification of NATS control-plane event envelopes); a TLS first entry
 does not permit a later plaintext fallback. The list is retained unchanged by
 normal TOML loading and `--nats-url` overrides before NATS connection validation.
+Custom event publishers must use the subject returned by `Event::subject()`.
+Subscribers reject an envelope delivered on a different subject, including
+on local clusters where envelope signing is disabled.
 The existing read-authorized `GET /admin/config` diagnostic projects NATS and
 database URLs without userinfo, query or fragment. Invalid values become
 `[redacted]`; diagnostic failures never fall back to displaying the raw DSN.
@@ -297,6 +300,13 @@ The platform uses JetStream for durable messaging and KV storage.
 | `CONTROL` | `instance.>`, `secrets.>`, `config.>` | Limits | Instance lifecycle, config |
 | `NODE` | `node.load.>`, `node.health.>` | Limits | Load reporting |
 | `CLUSTER` | `cluster.>` | Limits | Bootstrap, upgrades |
+
+On the final allowed delivery, the subscriber waits for the `QUARANTINE` stream
+to acknowledge the quarantine record before terminating the source delivery.
+If all three quarantine publishes fail, use the subject and source sequence in
+the error log to locate the original message before its stream retention expires.
+Restoring the quarantine stream after the consumer has exhausted its deliveries
+requires operator recovery of the affected records.
 
 ### KV buckets the platform creates automatically
 

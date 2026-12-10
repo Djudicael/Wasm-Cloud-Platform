@@ -47,7 +47,13 @@ before log/OTLP fanout, including at TRACE. A custom subscriber must reuse
 methods pull one message per batch and renew the active delivery with progress
 acknowledgements every third of the consumer's effective acknowledgement window
 (30 seconds for newly created production consumers). Successful handlers ACK;
-failed handlers NAK and retain the existing three-delivery quarantine policy.
+failed handlers NAK until the consumer's configured final delivery, when
+the subscriber publishes a quarantine record. It sends TERM only after JetStream
+acknowledges storage in QUARANTINE. It makes up to three publish attempts with
+the same message ID so JetStream can deduplicate retries within its duplicate
+window. If all attempts fail, the source remains unacknowledged. At the broker's
+delivery limit, an operator must recover it before source-stream retention expires.
+New consumers allow three deliveries.
 Long artifact compilation therefore does not consume retries solely because it
 exceeds the initial acknowledgement window. Handlers must yield during lengthy
 work; the node compiles artifacts with `spawn_blocking`.
@@ -61,12 +67,15 @@ exactly-once message-processing contract.
 
 ### JetStream & Reliability
 
-- **No way to unsubscribe or cancel subscriptions** — Subscriber tasks run indefinitely with no cancellation mechanism.
+- Continuous subscriptions run in background tasks without a cancellation handle.
+  The one-shot `wait_for_event()` releases its subscription when the caller
+  drops the wait, including when a bootstrap timeout expires.
 - **No JoinHandle stored for subscriber tasks** — Subscriber task failures are invisible to the caller.
 
 ### Publisher
 
-- **No backpressure, retry, or dead-letter** — If publishing fails, the event is silently dropped. There is no retry logic or dead-letter queue.
+- The publisher drains a bounded channel. A failed publish is logged and the
+  worker continues with the next event. It does not retry or dead-letter that event.
 - **`run_publisher` stops when all channel senders are dropped, but has no explicit cancellation token** — Callers must own and close the channel as part of shutdown.
 
 ### Health Monitoring
@@ -91,6 +100,8 @@ exactly-once message-processing contract.
 - **Server-side subject authorization remains required** — NATS accounts and
   permissions must restrict each component to its required subjects. Client TLS
   proves transport identity but does not define those permissions.
-- **No message integrity verification** — Events are not signed or authenticated, allowing any NATS client on the network to inject forged events.
+- Subscribers check that the event maps to its actual delivery subject. When a
+  shared cluster HMAC key is configured, subscribers also verify the envelope
+  signature and check the sender for events that declare a node identity.
 - **JetStream data at rest** — No encryption is applied to persisted JetStream messages. Sensitive event payloads may be stored in plaintext on the NATS server.
 - **Subscriber task isolation** — Subscriber tasks share the same Tokio runtime with no resource limits, potentially allowing a misbehaving subscriber to impact other components.

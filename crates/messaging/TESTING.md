@@ -24,6 +24,21 @@ cargo test -p messaging
 
 ## Tests Included
 
+To compare serialization cost and process peak RSS on Linux, build the
+`measure_envelope` example once and run each mode in a fresh process:
+
+```bash
+export CARGO_TARGET_DIR=/tmp/wasm-cloud-platform-target
+cargo build --locked -p messaging --example measure_envelope
+for mode in owned borrowed; do
+  /usr/bin/time -f '%M KiB peak RSS' "$CARGO_TARGET_DIR/debug/examples/measure_envelope" "$mode"
+done
+```
+
+Each process serializes 100 unsigned snapshots containing 4,096 artifact hashes.
+Elapsed time covers serialization and destruction of each output buffer. Peak RSS
+covers the entire process. Neither measurement includes a NATS connection.
+
 The focused `cargo test -p messaging url_auth --lib` tests do not start a
 container. They cover percent-decoding, credential-free SDK diagnostics,
 credentials-file conflicts, token/user-password URL forms, bounded server lists

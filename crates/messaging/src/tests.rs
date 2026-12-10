@@ -269,6 +269,8 @@ mod test_helpers {
             .expect("Failed to connect to NATS");
         bus.setup_jetstream().await.unwrap();
 
+        let js = async_nats::jetstream::new(bus.client().clone());
+        js.delete_stream(crate::QUARANTINE_STREAM).await.unwrap();
         let mut quarantine_sub = bus
             .client()
             .subscribe("quarantine.>".to_string())
@@ -309,6 +311,20 @@ mod test_helpers {
             .expect("quarantine subscription ended");
         let record: serde_json::Value = serde_json::from_slice(&quarantine_msg.payload)
             .expect("quarantine payload should be JSON");
+        // Core subscribers can see the first attempt even with no backing stream.
+        // Restore the stream and verify that a retry really reaches storage.
+        bus.setup_jetstream().await.unwrap();
+        let mut quarantine = js.get_stream(crate::QUARANTINE_STREAM).await.unwrap();
+        timeout(Duration::from_secs(20), async {
+            loop {
+                if quarantine.info().await.unwrap().state.messages == 1 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("quarantine record persisted after stream recovery");
 
         assert_eq!(attempts.load(Ordering::SeqCst), 3);
         assert_eq!(record["stream"], "DEPLOY");
