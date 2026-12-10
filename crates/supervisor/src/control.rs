@@ -109,6 +109,8 @@ impl Supervisor {
         if config.id != *app || expected.len() > 128 {
             return Ok(false);
         }
+        let gate = self.spawn_gate(app).await;
+        let guard = gate.lock_owned().await;
         let prepared = if let Some((bytes, _)) = &compiled {
             Arc::new(self.runtime.prepare(bytes, config.clone())?)
         } else {
@@ -121,8 +123,6 @@ impl Supervisor {
                     .await?,
             )
         };
-        let gate = self.spawn_gate(app).await;
-        let guard = gate.lock_owned().await;
         let instances = {
             let mut pools = self.pools.write().await;
             let actual: BTreeSet<_> = pools

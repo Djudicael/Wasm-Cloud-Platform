@@ -6,7 +6,6 @@ use common::{
     error::PlatformError,
     types::{AppId, InstanceId, InstanceState},
 };
-use runtime::executor::PreparedModule;
 use std::{collections::HashMap, net::SocketAddr, sync::Arc, time::Duration};
 use tracing::{error, info, warn};
 
@@ -174,43 +173,36 @@ impl Supervisor {
     /// Rehydrate app pools from persisted config and prepared artifacts so
     /// apps can cold-start again on first request after a node restart.
     pub async fn restore_from_storage(&self) -> Result<(), PlatformError> {
-        let app_ids = self.store.list_deployed_apps()?;
-        let mut pools = self.pools.write().await;
-
-        for app_id in app_ids {
-            let config = self
-                .store
-                .load_config(&app_id)?
-                .ok_or_else(|| PlatformError::AppNotFound(app_id.0.clone()))?;
-            self.check_resource_limits(&config)?;
-
-            if self.store.artifact_exists(&app_id)? {
-                info!(app = %app_id.0, "restored app from storage (waiting for first request)");
-                pools.insert(
-                    app_id.0.clone(),
-                    InstancePool {
-                        config,
-                        prepared: Arc::new(self.get_prepared(&app_id).await?),
-                        instances: Vec::new(),
-                    },
-                );
-            } else {
-                warn!(app = %app_id.0, "no compiled artifact found, skipping");
+        for app_id in self.store.list_apps()? {
+            let gate = self.spawn_gate(&app_id).await;
+            let _guard = gate.lock().await;
+            if self.pools.read().await.contains_key(&app_id.0)
+                || self.store.is_undeployed(&app_id.0)?
+            {
+                continue;
             }
+            let Some(config) = self.store.load_config(&app_id)? else {
+                continue;
+            };
+            self.check_resource_limits(&config)?;
+            let Some(artifact) = self.store.load_artifact(&app_id)? else {
+                warn!(app = %app_id.0, "no compiled artifact found, skipping");
+                continue;
+            };
+            let prepared = self
+                .prepare_or_recompile_artifact(&app_id, &artifact, config.clone())
+                .await?;
+            self.pools
+                .write()
+                .await
+                .entry(app_id.0.clone())
+                .or_insert_with(|| InstancePool {
+                    config,
+                    prepared: Arc::new(prepared),
+                    instances: Vec::new(),
+                });
+            info!(app = %app_id.0, "restored app from storage (waiting for first request)");
         }
         Ok(())
-    }
-
-    async fn get_prepared(&self, app_id: &AppId) -> Result<PreparedModule, PlatformError> {
-        let config = self
-            .store
-            .load_config(app_id)?
-            .ok_or_else(|| PlatformError::AppNotFound(app_id.0.clone()))?;
-        let artifact = self
-            .store
-            .load_artifact(app_id)?
-            .ok_or_else(|| PlatformError::AppNotFound(format!("no artifact: {}", app_id.0)))?;
-        self.prepare_or_recompile_artifact(app_id, &artifact, config)
-            .await
     }
 }

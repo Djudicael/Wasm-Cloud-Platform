@@ -1306,6 +1306,13 @@ async fn restore_from_storage_recompiles_verified_raw_wasm_after_hmac_key_rotati
         .expect("restore_from_storage should recompile from SHA-256 verified raw_wasm");
     assert!(supervisor.pools.read().await.contains_key(&app_id.0));
 
+    let prepared = supervisor.pools.read().await[&app_id.0].prepared.clone();
+    supervisor.restore_from_storage().await.unwrap();
+    assert!(Arc::ptr_eq(
+        &prepared,
+        &supervisor.pools.read().await[&app_id.0].prepared
+    ));
+
     // Re-stored artifact should now verify directly under the new runtime key.
     let refreshed = store.load_artifact(&app_id).unwrap().unwrap();
     assert!(runtime_new.prepare(&refreshed, config.clone()).is_ok());
