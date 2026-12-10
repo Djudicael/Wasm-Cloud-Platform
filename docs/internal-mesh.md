@@ -137,6 +137,11 @@ The node **provides** the DNS service. The production image or node installer
 resolver files. The repository microVM image binds the stub to UDP port 53 and
 places `nameserver 127.0.0.1` first in `/etc/resolv.conf`.
 
+The stub matches the final `internal` label case-insensitively and answers
+Internet-class IPv4 address queries authoritatively. It does not offer recursion.
+Other well-formed names, types, and classes receive `SERVFAIL` so the resolver
+can try its next nameserver. The stub silently discards malformed questions.
+
 ### Production setup
 
 Choose one of the following based on your environment:

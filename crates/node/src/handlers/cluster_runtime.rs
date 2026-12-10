@@ -50,7 +50,7 @@ pub(crate) async fn handle_route_remove(
     ctx: ClusterRuntimeContext<'_>,
     host: String,
 ) -> Result<(), PlatformError> {
-    let existing = ctx.store.load_route(&host).ok().flatten();
+    let existing = ctx.store.load_route(&host)?;
     let app_id = existing.as_ref().map(|r| r.app_id.clone());
     let path_prefix = existing
         .as_ref()

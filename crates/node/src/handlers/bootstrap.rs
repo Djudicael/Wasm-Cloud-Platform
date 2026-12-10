@@ -255,8 +255,15 @@ pub(crate) async fn handle_node_joined(
         }
     }
 
+    info!(
+        new_node = %new_node_id,
+        apps = configs.len(),
+        fetch_manifests = artifact_fetches.len(),
+        peer_artifact_url = %peer_artifact_url,
+        "snapshot prepared with signed artifact fetch authorizations"
+    );
     let event = Event::StateSnapshot {
-        for_node_id: new_node_id.clone(),
+        for_node_id: new_node_id,
         bootstrap_session_id,
         bootstrap_nonce,
         configs,
@@ -265,16 +272,8 @@ pub(crate) async fn handle_node_joined(
         gateway_configs,
         api_keys,
         artifact_fetches,
-        artifact_hashes: artifact_hashes.clone(),
+        artifact_hashes,
     };
-
-    info!(
-        new_node = %new_node_id,
-        apps = artifact_hashes.len(),
-        fetch_manifests = artifact_hashes.len(),
-        peer_artifact_url = %peer_artifact_url,
-        "snapshot prepared with signed artifact fetch authorizations"
-    );
 
     ctx.bus.publish(&event).await?;
     Ok(())

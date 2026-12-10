@@ -35,6 +35,7 @@ impl HotConfig {
 /// Handle for accessing and updating hot-reloadable configuration.
 pub struct HotConfigHandle {
     inner: Arc<StdRwLock<HotConfig>>,
+    changes: tokio::sync::watch::Sender<()>,
     cold_config: HotConfig,
     store: Store,
     #[allow(dead_code)]
@@ -45,6 +46,7 @@ impl Clone for HotConfigHandle {
     fn clone(&self) -> Self {
         HotConfigHandle {
             inner: self.inner.clone(),
+            changes: self.changes.clone(),
             cold_config: self.cold_config.clone(),
             store: self.store.clone(),
             node_id: self.node_id.clone(),
@@ -62,22 +64,31 @@ impl HotConfigHandle {
         let cold = HotConfig::from_cold_config(cold_config);
         let mut hot_config = cold.clone();
 
-        if let Ok(Some(json)) = store.load_meta(HOT_CONFIG_KEY) {
+        if let Some(json) = store
+            .load_meta(HOT_CONFIG_KEY)
+            .map_err(PlatformError::storage_source)?
+        {
             let overrides: HotConfig =
                 serde_json::from_str(&json).map_err(|e| PlatformError::Storage {
                     message: e.to_string(),
                     source: None,
                 })?;
             hot_config = merge_hot_config(hot_config, overrides);
+            validate_hot_config(&hot_config)?;
             tracing::info!("loaded hot config overrides from storage");
         }
 
         Ok(HotConfigHandle {
             inner: Arc::new(StdRwLock::new(hot_config)),
+            changes: tokio::sync::watch::channel(()).0,
             cold_config: cold,
             store,
             node_id,
         })
+    }
+
+    pub fn subscribe_changes(&self) -> tokio::sync::watch::Receiver<()> {
+        self.changes.subscribe()
     }
 
     pub async fn read(&self) -> HotConfig {
@@ -91,6 +102,7 @@ impl HotConfigHandle {
     pub async fn apply_update(&self, update: HotConfigUpdate) -> Result<(), PlatformError> {
         let inner = self.inner.clone();
         let store = self.store.clone();
+        let changes = self.changes.clone();
         tokio::task::spawn_blocking(move || {
             let mut hot = inner.write().unwrap();
             let original = hot.clone();
@@ -107,6 +119,7 @@ impl HotConfigHandle {
                     source: None,
                 })?;
             *hot = updated;
+            changes.send_replace(());
             Ok::<(), PlatformError>(())
         })
         .await
@@ -119,6 +132,7 @@ impl HotConfigHandle {
     pub async fn reset(&self) -> Result<(), PlatformError> {
         let inner = self.inner.clone();
         let cold = self.cold_config.clone();
+        let changes = self.changes.clone();
         let store = self.store.clone();
         tokio::task::spawn_blocking(move || {
             let mut hot = inner.write().unwrap();
@@ -129,6 +143,7 @@ impl HotConfigHandle {
                     source: None,
                 })?;
             *hot = cold;
+            changes.send_replace(());
             tracing::info!("hot config reset to cold defaults");
             Ok::<(), PlatformError>(())
         })

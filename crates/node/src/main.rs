@@ -1486,18 +1486,20 @@ async fn main() -> anyhow::Result<()> {
     // long-running background tasks without restarting them.
 
     // GC config watch (interval, disk threshold, keep versions, etc.)
+    let initial_hot = hot_config_handle.read().await;
     let initial_gc_config = common::gc::GcConfig {
-        artifact_keep_versions: config.gc.artifact_keep_versions,
-        metrics_retain_days: config.gc.metrics_retain_days,
-        undeploy_grace_secs: config.gc.undeploy_grace_secs,
-        gc_interval_secs: config.gc.gc_interval_secs,
-        disk_warning_threshold: config.gc.disk_warning_threshold,
+        artifact_keep_versions: initial_hot.gc.artifact_keep_versions,
+        metrics_retain_days: initial_hot.gc.metrics_retain_days,
+        undeploy_grace_secs: initial_hot.gc.undeploy_grace_secs,
+        gc_interval_secs: initial_hot.gc.gc_interval_secs,
+        disk_warning_threshold: initial_hot.gc.disk_warning_threshold,
     };
     let (gc_config_tx, gc_config_rx) = tokio::sync::watch::channel(initial_gc_config);
 
     // Health-check interval watch
     let (health_interval_tx, health_interval_rx) =
-        tokio::sync::watch::channel(config.health.check_interval_secs);
+        tokio::sync::watch::channel(initial_hot.health.check_interval_secs);
+    drop(initial_hot);
 
     // Start the GC loop with the watch receiver (hot-reloadable interval)
     storage::gc::start_gc_loop(
@@ -1669,22 +1671,13 @@ async fn main() -> anyhow::Result<()> {
         Some(billing_collector.tx()),
     );
 
-    Arc::get_mut(&mut supervisor)
-        .ok_or_else(|| anyhow::anyhow!("supervisor already shared before network admission setup"))?
-        .configure_network_admission(config.runtime.network_admission.clone())?;
+    let supervisor_setup = Arc::get_mut(&mut supervisor).ok_or_else(|| {
+        anyhow::anyhow!("supervisor already shared before network admission setup")
+    })?;
+    supervisor_setup.configure_network_admission(config.runtime.network_admission.clone())?;
+    supervisor_setup.set_health_interval_rx(health_interval_rx);
     supervisor.restore_from_storage().await?;
     info!("supervisor state restored from storage");
-
-    // Set the health interval watch before starting the loop.
-    // set_health_interval_rx requires &mut Self, but Supervisor is behind Arc.
-    // Arc::get_mut only succeeds if there's a single owner. Since supervisor
-    // was just created by Supervisor::new (which returns Arc<Self>), we are
-    // the sole owner at this point.
-    if let Some(sup) = Arc::get_mut(&mut supervisor) {
-        sup.set_health_interval_rx(health_interval_rx);
-    } else {
-        tracing::warn!("could not set health interval watch - supervisor already shared");
-    }
 
     supervisor.clone().start_health_loop();
     supervisor.clone().start_command_loop();
@@ -3852,8 +3845,16 @@ async fn main() -> anyhow::Result<()> {
 
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(Duration::from_secs(10));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut changes = sync_hot.subscribe_changes();
+            let mut needs_apply = true;
             loop {
                 ticker.tick().await;
+                if !needs_apply && !changes.has_changed().unwrap_or(false) {
+                    continue;
+                }
+                changes.borrow_and_update();
+                needs_apply = false;
                 let hot = sync_hot.read().await;
 
                 // 1. Rate limiter
@@ -3864,22 +3865,7 @@ async fn main() -> anyhow::Result<()> {
                 });
 
                 // 2. eBPF monitor thresholds
-                let new_ebpf_config =
-                    ebpf_monitor::MonitorConfig::from_ebpf_section(&common::config::EbpfSection {
-                        enabled: hot.ebpf.enabled,
-                        required: hot.ebpf.required,
-                        fd_soft_limit: hot.ebpf.fd_soft_limit,
-                        fd_hard_limit: hot.ebpf.fd_hard_limit,
-                        mem_low_threshold_pages: hot.ebpf.mem_low_threshold_pages,
-                        mem_critical_threshold_pages: hot.ebpf.mem_critical_threshold_pages,
-                        disk_slow_threshold_ns: hot.ebpf.disk_slow_threshold_ns,
-                        tcp_conn_limit_per_pid: hot.ebpf.tcp_conn_limit_per_pid,
-                        syscall_rate_limit: hot.ebpf.syscall_rate_limit,
-                        sampling_period_secs: hot.ebpf.sampling_period_secs,
-                        enable_namespace_enforcer: hot.ebpf.enable_namespace_enforcer,
-                        gateway_port: hot.ebpf.gateway_port,
-                        enable_forged_header_detect: hot.ebpf.enable_forged_header_detect,
-                    });
+                let new_ebpf_config = ebpf_monitor::MonitorConfig::from_ebpf_section(&hot.ebpf);
                 sync_ebpf_dispatcher.update_thresholds(new_ebpf_config.clone());
                 if let Err(error) = sync_ebpf_handle
                     .lock()
@@ -3887,6 +3873,7 @@ async fn main() -> anyhow::Result<()> {
                     .update_kernel_thresholds(&new_ebpf_config)
                 {
                     tracing::warn!(%error, "failed to hot-reload eBPF kernel thresholds");
+                    needs_apply = true;
                 }
 
                 // 3. GC config (interval + disk threshold)
@@ -3904,6 +3891,7 @@ async fn main() -> anyhow::Result<()> {
 
                 // 5. Log level (apply via reload handle if changed)
                 if let Err(e) = sync_log_handle.update_levels(&hot.logging.level) {
+                    needs_apply = true;
                     tracing::debug!(error = %e, "config sync: log level unchanged or invalid");
                 }
             }

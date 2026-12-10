@@ -22,10 +22,14 @@ pub async fn start_dns_stub(bind: SocketAddr) -> Result<SocketAddr, std::io::Err
 
     tokio::spawn(async move {
         let mut buf = [0u8; 512];
+        let mut response = Vec::with_capacity(512);
         loop {
             match socket.recv_from(&mut buf).await {
                 Ok((len, src)) => {
-                    let response = build_response(&buf[..len]);
+                    build_response(&buf[..len], &mut response);
+                    if response.is_empty() {
+                        continue;
+                    }
                     if let Err(e) = socket.send_to(&response, src).await {
                         warn!(error = %e, "DNS stub send failed");
                     }
@@ -46,52 +50,40 @@ pub async fn start_dns_stub(bind: SocketAddr) -> Result<SocketAddr, std::io::Err
 /// `.internal`, and returns an `A` record pointing to `127.0.0.1`.
 /// Otherwise returns `SERVFAIL` so this authoritative split-DNS stub does not
 /// claim that unrelated public names do not exist.
-fn build_response(query: &[u8]) -> Vec<u8> {
+fn build_response(query: &[u8], resp: &mut Vec<u8>) {
+    resp.clear();
     if query.len() < 12 {
-        return Vec::new();
+        return;
     }
 
     let tx_id = [query[0], query[1]];
     let flags = u16::from_be_bytes([query[2], query[3]]);
 
     // Only handle standard queries (QR = 0)
-    if flags & 0x8000 != 0 {
-        return Vec::new();
+    if flags & 0xf800 != 0 {
+        return;
     }
 
     let qdcount = u16::from_be_bytes([query[4], query[5]]);
     if qdcount != 1 {
-        return Vec::new();
+        return;
     }
 
     // Parse the question name
-    let (name, name_len) = match parse_name(query, 12) {
-        Some(v) => v,
-        None => return Vec::new(),
+    let Some((qtype_pos, is_internal)) = question_name(query) else {
+        return;
     };
-
-    let qtype_pos = 12 + name_len;
-    if query.len() < qtype_pos + 4 {
-        return Vec::new();
-    }
-    let qtype = u16::from_be_bytes([query[qtype_pos], query[qtype_pos + 1]]);
-    let _qclass = u16::from_be_bytes([query[qtype_pos + 2], query[qtype_pos + 3]]);
-
-    let is_internal = name.ends_with(".internal");
-    let is_a_query = qtype == 1; // A record
-
-    // Build response
-    let mut resp = Vec::with_capacity(512);
+    let Some(question_tail) = query.get(qtype_pos..qtype_pos + 4) else {
+        return;
+    };
+    let answer = is_internal && question_tail == [0, 1, 0, 1];
 
     // Header
     resp.extend_from_slice(&tx_id); // Transaction ID
-    if is_internal && is_a_query {
-        resp.extend_from_slice(&[0x81, 0x80]); // QR=1, AA=1, RCODE=0 (NOERROR)
-    } else {
-        resp.extend_from_slice(&[0x81, 0x82]); // QR=1, AA=1, RCODE=2 (SERVFAIL)
-    }
+    let response_flags = (flags & 0x0100) | if answer { 0x8400 } else { 0x8002 };
+    resp.extend_from_slice(&response_flags.to_be_bytes());
     resp.extend_from_slice(&[0x00, 0x01]); // QDCOUNT = 1
-    if is_internal && is_a_query {
+    if answer {
         resp.extend_from_slice(&[0x00, 0x01]); // ANCOUNT = 1
     } else {
         resp.extend_from_slice(&[0x00, 0x00]); // ANCOUNT = 0
@@ -103,7 +95,7 @@ fn build_response(query: &[u8]) -> Vec<u8> {
     resp.extend_from_slice(&query[12..qtype_pos + 4]);
 
     // Answer section (only for internal A queries)
-    if is_internal && is_a_query {
+    if answer {
         // Name (pointer to question name at offset 12)
         resp.push(0xC0);
         resp.push(0x0C);
@@ -118,63 +110,37 @@ fn build_response(query: &[u8]) -> Vec<u8> {
         // RDATA: 127.0.0.1
         resp.extend_from_slice(&[127, 0, 0, 1]);
     }
-
-    resp
 }
 
-/// Parse a DNS name from a query packet.
-/// Returns (name_string, bytes_consumed).
-fn parse_name(packet: &[u8], offset: usize) -> Option<(String, usize)> {
-    let mut pos = offset;
-    let mut name = String::new();
-    let mut jumped = false;
-    let mut len_consumed = 0;
-
+// The only question begins immediately after the header, so there is no
+// earlier domain name in this message that a compression pointer can refer to.
+fn question_name(packet: &[u8]) -> Option<(usize, bool)> {
+    let mut pos = 12;
+    let mut labels = 0;
+    let mut last_is_internal = false;
     loop {
-        if pos >= packet.len() {
+        let len = usize::from(*packet.get(pos)?);
+        pos += 1;
+        if pos - 12 > 255 || len > 63 {
             return None;
         }
-        let len = packet[pos] as usize;
-
         if len == 0 {
-            pos += 1;
-            if !jumped {
-                len_consumed = pos - offset;
-            }
-            break;
+            return Some((pos, labels >= 2 && last_is_internal));
         }
-
-        // Compression pointer
-        if len & 0xC0 == 0xC0 {
-            if pos + 1 >= packet.len() {
-                return None;
-            }
-            let pointer = ((len & 0x3F) << 8) | (packet[pos + 1] as usize);
-            if !jumped {
-                jumped = true;
-                len_consumed = (pos + 2) - offset;
-            }
-            pos = pointer;
-            continue;
-        }
-
-        if len > 63 || pos + 1 + len > packet.len() {
-            return None;
-        }
-
-        if !name.is_empty() {
-            name.push('.');
-        }
-        name.push_str(std::str::from_utf8(&packet[pos + 1..pos + 1 + len]).ok()?);
-        pos += 1 + len;
+        let label = packet.get(pos..pos + len)?;
+        last_is_internal = label.eq_ignore_ascii_case(b"internal");
+        labels += 1;
+        pos += len;
     }
-
-    Some((name, len_consumed))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::build_response;
+    fn build_response(query: &[u8]) -> Vec<u8> {
+        let mut response = Vec::new();
+        super::build_response(query, &mut response);
+        response
+    }
 
     fn a_query(name: &str) -> Vec<u8> {
         let mut query = vec![0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0];
@@ -189,16 +155,54 @@ mod tests {
 
     #[test]
     fn internal_a_query_resolves_to_loopback() {
-        let response = build_response(&a_query("api.production.internal"));
-        assert_eq!(&response[2..4], &[0x81, 0x80]);
+        let response = build_response(&a_query("api.production.InTeRnAl"));
+        assert_eq!(&response[2..4], &[0x85, 0x00]);
         assert_eq!(&response[6..8], &[0, 1]);
         assert_eq!(&response[response.len() - 4..], &[127, 0, 0, 1]);
     }
 
     #[test]
+    fn non_internet_class_gets_no_address_and_recursion_is_not_advertised() {
+        let mut query = a_query("api.internal");
+        query[2] = 0;
+        *query.last_mut().unwrap() = 3;
+        let response = build_response(&query);
+        assert_eq!(&response[2..4], &[0x80, 2]);
+        assert_eq!(&response[6..8], &[0, 0]);
+    }
+
+    #[test]
+    fn truncated_question_clears_previous_response() {
+        let query = a_query("api.internal");
+        let mut response = build_response(&query);
+        super::build_response(&query[..query.len() - 1], &mut response);
+        assert!(response.is_empty());
+    }
+
+    #[test]
     fn unrelated_name_returns_servfail_for_resolver_fallback() {
         let response = build_response(&a_query("example.com"));
-        assert_eq!(&response[2..4], &[0x81, 0x82]);
+        assert_eq!(&response[2..4], &[0x81, 0x02]);
         assert_eq!(&response[6..8], &[0, 0]);
+    }
+
+    #[tokio::test]
+    async fn udp_listener_reuses_buffer_across_answer_and_servfail() {
+        let addr = super::start_dns_stub(([127, 0, 0, 1], 0).into())
+            .await
+            .unwrap();
+        let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        client.connect(addr).await.unwrap();
+        let mut buf = [0; 512];
+        for name in ["api.internal", "example.com", "api.INTERNAL"] {
+            let query = a_query(name);
+            client.send(&query).await.unwrap();
+            let size =
+                tokio::time::timeout(std::time::Duration::from_secs(2), client.recv(&mut buf))
+                    .await
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(&buf[..size], build_response(&query));
+        }
     }
 }

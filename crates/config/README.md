@@ -78,6 +78,12 @@ Hot configuration allows runtime updates to a subset of settings. Updates are ap
 - **`HotConfigHandle::apply_update()`** — Applies a `HotConfigUpdate` to the current hot configuration.
 - **`HotConfigHandle::reset()`** — Resets hot configuration back to the cold defaults.
 
+The node initializes garbage collection and the supervisor health interval from
+the persisted hot configuration. A zero GC interval fails validation. Successful
+updates and resets notify the node's ten-second synchronization loop. Idle ticks
+skip component updates, and failed kernel-threshold or log-filter updates retry
+on the next tick.
+
 ## Known Issues & Improvements
 
 ### Critical

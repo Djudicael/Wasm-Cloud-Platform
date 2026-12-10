@@ -946,3 +946,32 @@ fn network_admission_config_rejects_invalid_ranges_and_survives_overlay() {
     bad.runtime.network_admission.denied_cidrs = vec!["not-a-cidr".into()];
     assert!(validate_config(&bad).is_err());
 }
+#[tokio::test]
+async fn hot_config_notifies_subscribers_after_update_and_reset() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = storage::Store::open(&dir.path().join("config.redb")).unwrap();
+    let handle = crate::HotConfigHandle::new(&NodeConfig::default(), store, "test".into()).unwrap();
+    let mut changes = handle.subscribe_changes();
+    assert!(!changes.has_changed().unwrap());
+    assert!(handle
+        .apply_update(crate::HotConfigUpdate {
+            gc_interval_secs: Some(0),
+            ..Default::default()
+        })
+        .await
+        .is_err());
+    assert!(!changes.has_changed().unwrap());
+    handle
+        .clone()
+        .apply_update(crate::HotConfigUpdate {
+            logging_level: Some("debug".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(changes.has_changed().unwrap());
+    changes.borrow_and_update();
+    assert_eq!(handle.read().await.logging.level, "debug");
+    handle.reset().await.unwrap();
+    assert!(changes.has_changed().unwrap());
+}

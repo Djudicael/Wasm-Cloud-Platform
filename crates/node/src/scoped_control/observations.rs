@@ -52,7 +52,7 @@ pub(super) async fn billing(
     if apps.is_empty() {
         return error(StatusCode::FORBIDDEN, "control_access_denied");
     }
-    let result = (|| {
+    let result = tokio::task::spawn_blocking(move || {
         let rows = state
             .dispatcher
             .store
@@ -60,10 +60,10 @@ pub(super) async fn billing(
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
         let fuel: u128 = rows.iter().map(|r| u128::from(r.fuel_consumed)).sum();
         let wall: u128 = rows.iter().map(|r| u128::from(r.wall_clock_ms)).sum();
-        let ram_time: u128 = rows
+        let ram_time = rows
             .iter()
-            .map(|r| u128::from(r.ram_bytes) * u128::from(r.wall_clock_ms))
-            .sum();
+            .try_fold(0u128, |total, r| total.checked_add(u128::from(r.ram_bytes) * u128::from(r.wall_clock_ms)))
+            .ok_or(StatusCode::PAYLOAD_TOO_LARGE)?;
         let cost=state.grants.pricing.as_ref().map(|p|{
             let micros=fuel.checked_mul(u128::from(p.fuel_micros_per_million)).and_then(|n|n.checked_div(1_000_000)).and_then(|n|ram_time.checked_mul(u128::from(p.memory_micros_per_gib_second)).and_then(|m|m.checked_div(1_073_741_824_000)).and_then(|m|n.checked_add(m))).ok_or(StatusCode::PAYLOAD_TOO_LARGE)?;
             Ok::<_,StatusCode>(json!({"currency":p.currency,"estimatedCostMicros":u64::try_from(micros).map_err(|_|StatusCode::PAYLOAD_TOO_LARGE)?,"pricingSha256":digest(p)?,"basis":"completed-execution-fuel-and-reserved-ram-time","rounding":"floor-per-resource-to-microcurrency"}))
@@ -72,7 +72,7 @@ pub(super) async fn billing(
         Ok::<_, StatusCode>(
             json!({"namespace":q.namespace,"node":state.dispatcher.node_id,"startMs":w.start_ms,"endMs":w.end_ms,"applications":apps,"completedRecords":rows.len(),"fuelConsumed":u64::try_from(fuel).map_err(|_|StatusCode::PAYLOAD_TOO_LARGE)?,"wallClockMs":u64::try_from(wall).map_err(|_|StatusCode::PAYLOAD_TOO_LARGE)?,"reservedRamByteMilliseconds":ram_time.to_string(),"trapCount":rows.iter().filter(|r|r.is_trap).count(),"pricingConfigured":cost.is_some(),"cost":cost,"recordReferences":refs,"referencesTruncated":rows.len()>32,"completeTotals":true,"source":"persisted-billing-records"}),
         )
-    })();
+    }).await.unwrap_or(Err(StatusCode::SERVICE_UNAVAILABLE));
     match result {
         Ok(v) => response(v),
         Err(s) => error(s, "control_billing_unavailable"),
@@ -89,7 +89,7 @@ pub(super) async fn storage(
     if node != state.dispatcher.node_id {
         return error(StatusCode::NOT_FOUND, "control_node_not_local");
     }
-    let result = (|| {
+    let result = tokio::task::spawn_blocking(move || {
         let path = state.dispatcher.store.db_path();
         let bytes = std::fs::metadata(&path)
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
@@ -107,7 +107,7 @@ pub(super) async fn storage(
         Ok::<_, StatusCode>(
             json!({"node":node,"databaseFileBytes":bytes,"availableFilesystemBytes":available,"artifactCount":state.dispatcher.store.count_artifacts().map_err(|_|StatusCode::SERVICE_UNAVAILABLE)?,"garbageCollection":gc,"measuredAtMs":now()}),
         )
-    })();
+    }).await.unwrap_or(Err(StatusCode::SERVICE_UNAVAILABLE));
     match result {
         Ok(v) => response(v),
         Err(s) => error(s, "control_storage_unavailable"),

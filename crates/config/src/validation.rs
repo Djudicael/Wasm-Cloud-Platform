@@ -351,6 +351,9 @@ pub(crate) fn validate_config(config: &NodeConfig) -> Result<(), PlatformError> 
     if config.gc.disk_warning_threshold <= 0.0 || config.gc.disk_warning_threshold > 1.0 {
         errors.push("disk_warning_threshold must be between 0.0 and 1.0".to_string());
     }
+    if config.gc.gc_interval_secs == 0 {
+        errors.push("gc.gc_interval_secs must be greater than zero".to_string());
+    }
     if config.gc.artifact_keep_versions == 0 {
         errors.push("artifact_keep_versions must be > 0".to_string());
     }
@@ -739,6 +742,9 @@ pub(crate) fn validate_hot_config(config: &crate::hot::HotConfig) -> Result<(), 
 
     if config.gc.disk_warning_threshold <= 0.0 || config.gc.disk_warning_threshold > 1.0 {
         errors.push("disk_warning_threshold must be between 0.0 and 1.0".to_string());
+    }
+    if config.gc.gc_interval_secs == 0 {
+        errors.push("gc.gc_interval_secs must be greater than zero".to_string());
     }
     if config.gc.artifact_keep_versions == 0 {
         errors.push("artifact_keep_versions must be > 0".to_string());
