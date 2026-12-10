@@ -96,6 +96,7 @@ fn monitored_stream_names() -> &'static [&'static str] {
 
 pub async fn nats_monitor_loop(client: async_nats::Client, metrics: NatsMetrics) {
     let mut ticker = interval(Duration::from_secs(30));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let node_id = std::env::var("NODE_ID").unwrap_or_else(|_| "node-0".to_string());
 
     let js = async_nats::jetstream::new(client.clone());
@@ -118,24 +119,19 @@ pub async fn nats_monitor_loop(client: async_nats::Client, metrics: NatsMetrics)
             was_connected = false;
         }
 
-        let mut jetstream_healthy = true;
         for stream_name in monitored_stream_names() {
             match js.get_stream(stream_name).await {
-                Ok(mut stream) => match stream.info().await {
-                    Ok(info) => {
-                        metrics
-                            .stream_bytes
-                            .with_label_values(&[stream_name])
-                            .set(info.state.bytes as f64);
-                        metrics
-                            .stream_messages
-                            .with_label_values(&[stream_name])
-                            .set(info.state.messages as f64);
-                    }
-                    Err(_) => {
-                        jetstream_healthy = false;
-                    }
-                },
+                Ok(stream) => {
+                    let info = stream.cached_info();
+                    metrics
+                        .stream_bytes
+                        .with_label_values(&[stream_name])
+                        .set(info.state.bytes as f64);
+                    metrics
+                        .stream_messages
+                        .with_label_values(&[stream_name])
+                        .set(info.state.messages as f64);
+                }
                 Err(_) => {
                     metrics
                         .stream_bytes
@@ -145,13 +141,8 @@ pub async fn nats_monitor_loop(client: async_nats::Client, metrics: NatsMetrics)
                         .stream_messages
                         .with_label_values(&[stream_name])
                         .set(0.0);
-                    jetstream_healthy = false;
                 }
             }
-        }
-
-        if !jetstream_healthy && state != async_nats::connection::State::Connected {
-            metrics.connection_healthy.set(0.0);
         }
     }
 }

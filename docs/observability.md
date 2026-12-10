@@ -117,6 +117,10 @@ sum by (operation) (rate(wasm_policy_io_timeouts_total[5m]))
 | `wasm_active_instances` | Gauge | Running instances by app |
 | `wasm_trap_total` | Counter | Wasm traps by app and reason |
 
+The node also exports `wasm_platform_info` as a gauge with value 1 for its
+node ID, binary version, and protocol version. Concurrent scrapes of the same
+registry serialize collection and text encoding to limit peak memory.
+
 #### Rate limiting metrics
 
 | Metric | Type | Description |

@@ -91,13 +91,13 @@ The `metrics` crate provides a unified observability layer combining Prometheus 
 
 ### Reliability
 
-- **No graceful shutdown** — No shutdown signaling or join handle is exposed for the collector, log dispatcher, or NATS monitor; in-flight data may be lost
+- Dropping the last sender drains the collector and log dispatcher and flushes their pending data. Callers have no join handle to await completion before stopping the runtime.
 - **No rate limiting on log dispatch** — Uncontrolled log volume can overwhelm sinks
 - **Failed sink deliveries are not retried** — HTTP failures and non-success statuses are warned about, while NATS publish errors are discarded; the batch is cleared after one attempt
 
 ### Performance
 
-- **Unbounded `latency_samples` Vec in `MetricBucket`** — Should use an HDR histogram for bounded, statistically meaningful latency tracking
+- Minute buckets count repeated millisecond latencies exactly up to 1,024 distinct values. Beyond that threshold, p50 and p99 use the lower edge of a bin with seven significant binary digits. The reported latency can fall below the exact percentile by less than 1.57%. This affects stored minute buckets only.
 - **Hardcoded 7-day retention** — Collector retention period is not configurable
 
 ### Design

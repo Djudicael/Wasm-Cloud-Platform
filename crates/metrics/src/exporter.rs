@@ -10,13 +10,14 @@ use std::sync::Arc;
 #[derive(Clone)]
 pub struct Metrics {
     pub registry: Arc<Registry>,
+    scrape_lock: Arc<tokio::sync::Mutex<()>>,
     pub requests_total: IntCounterVec,
     pub fuel_consumed_total: CounterVec,
     pub ram_usage_bytes: GaugeVec,
     pub request_duration_seconds: HistogramVec,
     pub active_instances: GaugeVec,
     pub trap_total: IntCounterVec,
-    pub platform_info: IntCounterVec,
+    pub platform_info: IntGaugeVec,
     pub policy: PolicyMetrics,
     pub schedule_events_total: IntCounterVec,
 }
@@ -92,7 +93,7 @@ impl Metrics {
         .unwrap();
         registry.register(Box::new(trap_total.clone())).unwrap();
 
-        let platform_info = IntCounterVec::new(
+        let platform_info = IntGaugeVec::new(
             Opts::new(
                 "wasm_platform_info",
                 "Platform version information (value is always 1)",
@@ -116,6 +117,7 @@ impl Metrics {
         Metrics {
             schedule_events_total,
             registry: Arc::new(registry),
+            scrape_lock: Arc::default(),
             requests_total,
             fuel_consumed_total,
             ram_usage_bytes,
@@ -131,7 +133,7 @@ impl Metrics {
     pub fn set_platform_info(&self, node_id: &str, binary_version: &str, protocol_version: u32) {
         self.platform_info
             .with_label_values(&[node_id, binary_version, &protocol_version.to_string()])
-            .inc();
+            .set(1);
     }
 
     pub fn record_execution(&self, sample: &super::ExecutionSample) {
@@ -151,11 +153,7 @@ impl Metrics {
 
         if sample.is_trap {
             let reason = sample.trap_reason.as_deref().unwrap_or("unknown");
-            let app_owned = app.to_string();
-            let reason_owned = reason.to_string();
-            self.trap_total
-                .with_label_values(&[&app_owned, &reason_owned])
-                .inc();
+            self.trap_total.with_label_values(&[app, reason]).inc();
         }
     }
 }
@@ -165,12 +163,22 @@ pub async fn metrics_handler(
     axum::extract::State(metrics): axum::extract::State<Arc<Metrics>>,
 ) -> impl IntoResponse {
     use prometheus::Encoder;
-    let mut buf = Vec::new();
-    let encoder = prometheus::TextEncoder::new();
-    encoder
-        .encode(&metrics.registry.gather(), &mut buf)
-        .unwrap();
-    ([("content-type", "text/plain; version=0.0.4")], buf)
+    let guard = metrics.scrape_lock.clone().lock_owned().await;
+    let result = tokio::task::spawn_blocking(move || {
+        let _guard = guard;
+        let mut buf = Vec::new();
+        prometheus::TextEncoder::new().encode(&metrics.registry.gather(), &mut buf)?;
+        Ok::<_, prometheus::Error>(buf)
+    })
+    .await;
+    match result {
+        Ok(Ok(buf)) => {
+            return ([("content-type", "text/plain; version=0.0.4")], buf).into_response()
+        }
+        Err(e) => tracing::error!(error = %e, "metrics scrape worker failed"),
+        Ok(Err(e)) => tracing::error!(error = %e, "metrics encoding failed"),
+    }
+    axum::http::StatusCode::INTERNAL_SERVER_ERROR.into_response()
 }
 
 pub fn metrics_router(metrics: Arc<Metrics>) -> Router {

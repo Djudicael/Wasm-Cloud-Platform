@@ -51,7 +51,7 @@ impl WasmLogRecord {
         line: &[u8],
         trace_id: Option<String>,
     ) -> Self {
-        let message = String::from_utf8_lossy(line).to_string();
+        let message = String::from_utf8_lossy(line).into_owned();
         // Try to parse as structured JSON (tracing-subscriber with .json() format)
         let structured = serde_json::from_str::<serde_json::Value>(&message).ok();
         WasmLogRecord {

@@ -1,5 +1,5 @@
 use super::ExecutionSample;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
 use storage::{metrics::MetricBucket, Store};
 use tokio::sync::mpsc;
@@ -41,28 +41,48 @@ async fn aggregation_loop(mut rx: mpsc::Receiver<ExecutionSample>, store: Store)
     let mut buckets: HashMap<BucketKey, InProgressBucket> = HashMap::new();
     let mut flush_interval = tokio::time::interval(Duration::from_secs(60));
 
+    flush_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
-        tokio::select! {
-            Some(sample) = rx.recv() => {
-                record_sample(&mut buckets, sample);
-            }
-            _ = flush_interval.tick() => {
-                // Only flush buckets for completed minutes, not the current one.
-                // The current minute's bucket may still be accumulating samples.
-                let now_ms = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_millis() as u64;
-                let current_minute = floor_to_minute(now_ms);
-
-                for bucket in take_completed_buckets(&mut buckets, current_minute) {
-                    let mb = bucket.finalize();
-                    if let Err(e) = store.write_metric_bucket(&mb) {
-                        error!(error = %e, "failed to write metric bucket");
-                    }
+        let closed = tokio::select! {
+            sample = rx.recv() => match sample {
+                Some(sample) => {
+                    record_sample(&mut buckets, sample);
+                    continue;
                 }
-                store.prune_old_metrics(METRICS_RETENTION_MINUTES).ok();
+                None => true,
+            },
+            _ = flush_interval.tick() => false,
+        };
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
+        let completed = take_completed_buckets(
+            &mut buckets,
+            if closed {
+                u64::MAX
+            } else {
+                now.as_secs() / 60 * 60
+            },
+        );
+        let store = store.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            for bucket in completed {
+                if let Err(e) = store.write_metric_bucket(&bucket.finalize()) {
+                    error!(error = %e, "failed to write metric bucket");
+                }
             }
+            if !closed {
+                if let Err(e) = store.prune_old_metrics(METRICS_RETENTION_MINUTES) {
+                    error!(error = %e, "failed to prune metric buckets");
+                }
+            }
+        })
+        .await;
+        if let Err(e) = result {
+            error!(error = %e, "metric storage worker failed");
+        }
+        if closed {
+            return;
         }
     }
 }
@@ -79,27 +99,20 @@ fn take_completed_buckets(
     buckets: &mut HashMap<BucketKey, InProgressBucket>,
     current_minute: u64,
 ) -> Vec<InProgressBucket> {
-    let all: Vec<_> = buckets.drain().collect();
-    let mut completed = Vec::new();
-
-    for (key, bucket) in all {
-        if bucket.minute_ts < current_minute {
-            completed.push(bucket);
-        } else {
-            buckets.insert(key, bucket);
-        }
-    }
-
-    completed
+    buckets
+        .extract_if(|(_, ts), _| *ts < current_minute)
+        .map(|(_, bucket)| bucket)
+        .collect()
 }
 
 struct InProgressBucket {
     app_id: String,
     minute_ts: u64,
     count: u64,
-    fuel_sum: u64,
+    fuel_sum: u128,
     ram_peak: u64,
-    latency_samples: Vec<u64>,
+    latencies: BTreeMap<u64, u64>,
+    grouped: bool,
     trap_count: u64,
 }
 
@@ -111,31 +124,56 @@ impl InProgressBucket {
             count: 0,
             fuel_sum: 0,
             ram_peak: 0,
-            latency_samples: Vec::new(),
+            latencies: BTreeMap::new(),
+            grouped: false,
             trap_count: 0,
         }
     }
 
     fn add(&mut self, s: &ExecutionSample) {
         self.count += 1;
-        self.fuel_sum += s.fuel_consumed;
+        self.fuel_sum += u128::from(s.fuel_consumed);
         self.ram_peak = self.ram_peak.max(s.ram_bytes as u64);
-        self.latency_samples.push(s.wall_clock_ms);
+        if !self.grouped
+            && self.latencies.len() == 1024
+            && !self.latencies.contains_key(&s.wall_clock_ms)
+        {
+            for (ms, count) in std::mem::take(&mut self.latencies) {
+                *self.latencies.entry(latency_bin(ms)).or_default() += count;
+            }
+            self.grouped = true;
+        }
+        let latency = if self.grouped {
+            latency_bin(s.wall_clock_ms)
+        } else {
+            s.wall_clock_ms
+        };
+        *self.latencies.entry(latency).or_default() += 1;
         if s.is_trap {
             self.trap_count += 1;
         }
     }
 
-    fn finalize(mut self) -> MetricBucket {
-        self.latency_samples.sort_unstable();
-        let p50 = percentile(&self.latency_samples, 50) as f64;
-        let p99 = percentile(&self.latency_samples, 99) as f64;
+    fn percentile(&self, percent: u64) -> f64 {
+        let mut rank = (u128::from(self.count) * u128::from(percent) / 100) as u64;
+        for (&latency, &count) in &self.latencies {
+            if rank < count {
+                return latency as f64;
+            }
+            rank -= count;
+        }
+        0.0
+    }
+
+    fn finalize(self) -> MetricBucket {
+        let p50 = self.percentile(50);
+        let p99 = self.percentile(99);
         MetricBucket {
             app_id: self.app_id,
             minute_ts: self.minute_ts,
             request_count: self.count,
-            fuel_consumed_total: self.fuel_sum,
-            fuel_consumed_avg: self.fuel_sum.checked_div(self.count).unwrap_or(0),
+            fuel_consumed_total: self.fuel_sum.try_into().unwrap_or(u64::MAX),
+            fuel_consumed_avg: self.fuel_sum.checked_div(self.count.into()).unwrap_or(0) as u64,
             ram_usage_peak_bytes: self.ram_peak,
             latency_p50_ms: p50,
             latency_p99_ms: p99,
@@ -144,12 +182,10 @@ impl InProgressBucket {
     }
 }
 
-fn percentile(sorted: &[u64], p: usize) -> u64 {
-    if sorted.is_empty() {
-        return 0;
-    }
-    let idx = (sorted.len() * p / 100).min(sorted.len().saturating_sub(1));
-    sorted[idx]
+// Keep seven significant binary digits, giving at most 64 bins per octave.
+fn latency_bin(ms: u64) -> u64 {
+    let shift = ms.checked_ilog2().unwrap_or(0).saturating_sub(6);
+    (ms >> shift) << shift
 }
 
 fn floor_to_minute(timestamp_ms: u64) -> u64 {
@@ -176,6 +212,43 @@ mod tests {
             trap_reason: None,
             trace_id: None,
         }
+    }
+
+    #[test]
+    fn busy_bucket_bounds_latency_storage_and_preserves_percentile_rank() {
+        let mut bucket = InProgressBucket::new("app", 0);
+        let mut event = sample("app", 0, 0);
+        event.fuel_consumed = u64::MAX;
+        for ms in 0..100_000 {
+            event.wall_clock_ms = ms;
+            bucket.add(&event);
+        }
+        assert!(bucket.grouped);
+        assert!(bucket.latencies.len() <= 64 * 64);
+        let result = bucket.finalize();
+        assert_eq!(result.latency_p50_ms, super::latency_bin(50_000) as f64);
+        assert_eq!(result.latency_p99_ms, super::latency_bin(99_000) as f64);
+        assert_eq!(result.fuel_consumed_avg, u64::MAX);
+        assert_eq!(result.fuel_consumed_total, u64::MAX);
+    }
+
+    #[tokio::test]
+    async fn closed_collector_drains_and_persists_the_current_minute() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let store = storage::Store::open(file.path()).unwrap();
+        let (tx, rx) = tokio::sync::mpsc::channel(2);
+        let timestamp = jiff::Timestamp::now().as_millisecond() as u64;
+        tx.send(sample("app", timestamp, 23)).await.unwrap();
+        drop(tx);
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            super::aggregation_loop(rx, store.clone()),
+        )
+        .await
+        .unwrap();
+        let rows = store.load_recent_metrics("app", 2).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].latency_p99_ms, 23.0);
     }
 
     #[test]
@@ -235,6 +308,6 @@ mod tests {
             .get(&("api:v1".to_string(), floor_to_minute(just_after)))
             .unwrap();
         assert_eq!(in_progress.count, 1);
-        assert_eq!(in_progress.latency_samples, vec![200]);
+        assert_eq!(in_progress.percentile(99), 200.0);
     }
 }

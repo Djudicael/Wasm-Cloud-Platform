@@ -1,6 +1,5 @@
 // crates/metrics/src/log_dispatcher.rs
 use crate::WasmLogRecord;
-use std::sync::Arc;
 use tokio::sync::mpsc;
 
 pub enum LogSink {
@@ -25,16 +24,22 @@ pub struct LogDispatcher {
 impl LogDispatcher {
     pub fn start(sinks: Vec<LogSink>) -> Self {
         let (tx, mut rx) = mpsc::channel::<WasmLogRecord>(4096);
-        let sinks = Arc::new(sinks);
 
         tokio::spawn(async move {
             // Batch records for efficiency
             let mut batch: Vec<WasmLogRecord> = Vec::with_capacity(100);
             let mut flush_interval = tokio::time::interval(std::time::Duration::from_millis(500));
+            flush_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
             loop {
                 tokio::select! {
-                    Some(record) = rx.recv() => {
+                    record = rx.recv() => {
+                        let Some(record) = record else {
+                            if !batch.is_empty() {
+                                flush_batch(&sinks, &mut batch).await;
+                            }
+                            break;
+                        };
                         batch.push(record);
                         if batch.len() >= 100 {
                             flush_batch(&sinks, &mut batch).await;

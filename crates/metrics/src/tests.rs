@@ -8,6 +8,15 @@ mod test_helpers {
     #[tokio::test]
     async fn test_prometheus_exporter_format() {
         let metrics = Arc::new(Metrics::new());
+        metrics.set_platform_info("node", "v1", 2);
+        metrics.set_platform_info("node", "v1", 2);
+        assert_eq!(
+            metrics
+                .platform_info
+                .with_label_values(&["node", "v1", "2"])
+                .get(),
+            1
+        );
 
         let sample = ExecutionSample {
             app_id: "test-app:v1".to_string(),
@@ -48,14 +57,15 @@ mod test_helpers {
             .with_label_values(&["test-app:v1"])
             .inc();
 
-        // Gather and encode metrics
-        use prometheus::Encoder;
-        let mut buf = Vec::new();
-        let encoder = prometheus::TextEncoder::new();
-        encoder
-            .encode(&metrics.registry.gather(), &mut buf)
+        use axum::response::IntoResponse;
+        let response = crate::exporter::metrics_handler(axum::extract::State(metrics))
+            .await
+            .into_response();
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
             .unwrap();
-        let output = String::from_utf8(buf).unwrap();
+        let output = std::str::from_utf8(&bytes).unwrap();
 
         // Assert expected Prometheus text format output
         assert!(output.contains("wasm_requests_total"));
