@@ -62,7 +62,7 @@ pub(super) async fn resolve_route(
     path: &str,
     ctx: &mut RequestCtx,
 ) {
-    let resolved = proxy.router.resolve(normalized_host, path).await;
+    let resolved = proxy.router.resolve_normalized(normalized_host, path).await;
     let route_config = match &resolved {
         Some(r) => proxy.gateway.get_route_config(&r.app_id).await,
         None => None,

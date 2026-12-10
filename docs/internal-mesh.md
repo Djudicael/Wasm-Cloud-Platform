@@ -372,7 +372,8 @@ Caller-supplied `X-Namespace`, `X-Source-App`, `X-Source-Namespace`,
 `X-Source-Tid`, `X-App-Id`, and all `X-User-*` headers (including duplicate
 values) are stripped.
 
-After attribution and authorization, the gateway writes `X-Source-App` with the
+The gateway removes headers named by the caller's `Connection` header before
+writing trusted identity headers. After attribution and authorization, it writes `X-Source-App` with the
 exact application ID registered for the caller, and `X-Source-Namespace` with its
 namespace. These describe the calling workload, not the end user or an
 application-level run. Unavailable attribution still fails closed. Gateway

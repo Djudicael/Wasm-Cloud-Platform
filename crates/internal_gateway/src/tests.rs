@@ -286,6 +286,18 @@ fn test_parse_internal_host() {
         Some(("bare-app", "default"))
     );
     assert_eq!(parse_internal_host("invalid"), None);
+    assert_eq!(
+        parse_internal_host("api.internal.internal"),
+        Some(("api", "internal"))
+    );
+    for invalid in [
+        ".internal",
+        "api..internal",
+        "api.default.internal:text",
+        "api.default.internal:65536",
+    ] {
+        assert_eq!(parse_internal_host(invalid), None);
+    }
 
     // With port number
     assert_eq!(
@@ -809,6 +821,7 @@ async fn anonymous_mesh_request_has_only_kernel_derived_caller_identity() {
     let mut req = Request::builder()
         .uri("/")
         .header("host", "target.default.internal")
+        .header("connection", "x-source-app, x-namespace")
         .body(Body::empty())
         .unwrap();
     for name in [

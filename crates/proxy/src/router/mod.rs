@@ -84,6 +84,11 @@ impl HostRouter {
     /// Remove a route by host and path_prefix.
     pub async fn remove_route(&self, host: &str, path_prefix: &str) {
         let mut routes = self.routes.write().await;
+        let path_prefix = if path_prefix.is_empty() {
+            "/"
+        } else {
+            path_prefix
+        };
         if let Some(entries) = routes.get_mut(host) {
             entries.retain(|e| e.path_prefix != path_prefix);
             if entries.is_empty() {
@@ -104,17 +109,25 @@ impl HostRouter {
     /// to stripping `"www."` from the host if no exact match is found.
     pub async fn resolve(&self, host: &str, path: &str) -> Option<ResolvedRoute> {
         let normalized_path = normalize_request_path(path).ok()?;
+        self.resolve_normalized(host, &normalized_path).await
+    }
+
+    pub(crate) async fn resolve_normalized(
+        &self,
+        host: &str,
+        normalized_path: &str,
+    ) -> Option<ResolvedRoute> {
         let routes = self.routes.read().await;
 
         // Try exact host match, then www-stripped
-        let host_candidates = [host, host.trim_start_matches("www.")];
+        let host_candidates = std::iter::once(host).chain(host.strip_prefix("www."));
 
-        for h in &host_candidates {
-            if let Some(entries) = routes.get(*h) {
+        for h in host_candidates {
+            if let Some(entries) = routes.get(h) {
                 // Entries are sorted longest-prefix-first, so the first match
                 // is the most specific one.
                 for entry in entries {
-                    if path_matches_prefix(&normalized_path, &entry.path_prefix) {
+                    if path_matches_prefix(normalized_path, &entry.path_prefix) {
                         return Some(ResolvedRoute {
                             app_id: entry.app_id.clone(),
                             strip_prefix: entry.strip_prefix,
@@ -178,6 +191,23 @@ impl HostRouter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn empty_prefix_has_the_same_meaning_for_add_and_remove() {
+        let router = HostRouter::default();
+        router
+            .add_route(
+                "app.test".into(),
+                String::new(),
+                AppId("app:v1".into()),
+                false,
+            )
+            .await;
+        assert!(router.resolve("www.app.test", "/").await.is_some());
+        assert!(router.resolve("www.www.app.test", "/").await.is_none());
+        router.remove_route("app.test", "").await;
+        assert!(router.resolve("app.test", "/").await.is_none());
+    }
 
     #[tokio::test]
     async fn test_host_only_routing() {

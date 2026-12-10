@@ -420,7 +420,6 @@ async fn forward_with_budget(
     target_app_name: &str,
     budget: Duration,
 ) -> Result<Response<axum::body::Body>, StatusCode> {
-    strip_hop_by_hop_headers(&mut headers);
     // One absolute deadline spans connect, handshake, request and first response
     // headers. It is never reset between phases. The caller can cancel earlier.
     let deadline = tokio::time::Instant::now() + budget;
@@ -430,15 +429,14 @@ async fn forward_with_budget(
             .await.map_err(|_| StatusCode::GATEWAY_TIMEOUT)?
             .map_err(|_| StatusCode::BAD_GATEWAY)?;
         let io = TokioIo::new(stream);
-        let mut req_builder = Request::builder().method(method).uri(
+        let req_builder = Request::builder().method(method).uri(
             path_and_query.parse::<Uri>().map_err(|_| StatusCode::BAD_REQUEST)?,
         );
-        for (k, v) in &headers {
-            if k.as_str() != "host" { req_builder = req_builder.header(k, v); }
-        }
         let real_host = format!("{}:{}", target_app_name, endpoint.addr.port());
-        let forward_req = req_builder.header("host", &real_host).body(body)
+        headers.insert(http::header::HOST, real_host.parse().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?);
+        let mut forward_req = req_builder.body(body)
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        *forward_req.headers_mut() = headers;
         let response = if endpoint.h2c {
             let (mut sender, conn) = http2::Builder::new(TokioExecutor::new()).handshake(io).await
                 .map_err(|_| StatusCode::BAD_GATEWAY)?;
@@ -478,36 +476,26 @@ fn map_hyper_response(response: http::Response<Incoming>) -> Response<axum::body
 /// by taking the last segment before ".internal" as the namespace and everything
 /// before it as the app name.
 fn parse_internal_host(host: &str) -> Option<(&str, &str)> {
-    // Strip port number if present (e.g., "echo-service.default.internal:9080")
-    let hostname = if host.starts_with('[') {
-        if let Some(bracket_end) = host.find(']') {
-            &host[..bracket_end + 1]
-        } else {
-            host
+    let hostname = match host.split_once(':') {
+        Some((hostname, port)) => {
+            if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            port.parse::<u16>().ok()?;
+            hostname
         }
-    } else {
-        host.rfind(':').map(|pos| &host[..pos]).unwrap_or(host)
+        None => host,
     };
-
-    // Only accept hostnames that end with ".internal"
-    if !hostname.ends_with(".internal") {
+    let name = hostname.strip_suffix(".internal")?;
+    if name.split('.').any(|label| {
+        label.is_empty()
+            || !label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    }) {
         return None;
     }
-
-    let hostname = hostname.trim_end_matches(".internal");
-    let parts: Vec<&str> = hostname.split('.').collect();
-    if parts.len() >= 2 {
-        // Last part is the namespace, everything before is the app name
-        // (handles app names with dots, e.g., "my.api-service.production" -> app="my.api-service", ns="production")
-        let namespace = parts[parts.len() - 1];
-        let app_name = &hostname[..hostname.len() - namespace.len() - 1];
-        Some((app_name, namespace))
-    } else if parts.len() == 1 {
-        // Bare app name without namespace -> assume "default"
-        Some((parts[0], "default"))
-    } else {
-        None
-    }
+    Some(name.rsplit_once('.').unwrap_or((name, "default")))
 }
 
 async fn proxy_handler(
@@ -517,8 +505,9 @@ async fn proxy_handler(
 ) -> Result<Response<axum::body::Body>, StatusCode> {
     let start_time = std::time::Instant::now();
     let peer_addr = connection.peer;
-    let method = req.method().clone();
-    let raw_path = req.uri().path();
+    let (parts, body) = req.into_parts();
+    let method = parts.method;
+    let raw_path = parts.uri.path();
     let path = normalize_request_path(raw_path).map_err(|reason| {
         tracing::warn!(
             raw_path,
@@ -527,10 +516,10 @@ async fn proxy_handler(
         );
         StatusCode::BAD_REQUEST
     })?;
-    let req_method_str = method.as_str().to_string();
+    let req_method_str = method.as_str();
 
-    if let Some(content_length) = req
-        .headers()
+    if let Some(content_length) = parts
+        .headers
         .get("content-length")
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.parse::<usize>().ok())
@@ -545,7 +534,7 @@ async fn proxy_handler(
         }
     }
 
-    let mut sanitized_headers = req.headers().clone();
+    let mut sanitized_headers = parts.headers;
     strip_internal_identity_headers(&mut sanitized_headers);
 
     let caller_identity: CallerIdentity = if peer_addr.ip().is_loopback() {
@@ -600,8 +589,9 @@ async fn proxy_handler(
         return Err(StatusCode::FORBIDDEN);
     };
 
-    let host_header = sanitized_headers
-        .get("host")
+    let host_value = sanitized_headers.get("host").cloned();
+    let host_header = host_value
+        .as_ref()
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
 
@@ -676,9 +666,13 @@ async fn proxy_handler(
         if candidates.next().is_some() {
             return Err(StatusCode::CONFLICT);
         }
-        candidate.unwrap_or_else(|| {
-            common::types::AppId::new_namespaced(target_namespace, target_app_name, "v1")
-        })
+        match candidate {
+            Some(id) => id,
+            None => common::types::AppId::new_validate(&format!(
+                "{target_namespace}/{target_app_name}:v1"
+            ))
+            .map_err(|_| StatusCode::BAD_REQUEST)?,
+        }
     };
 
     if target_app_id.namespace() != target_namespace
@@ -740,9 +734,9 @@ async fn proxy_handler(
         .map(|cfg| cfg.auth.clone())
         .unwrap_or(proxy::gateway::config::AuthPolicy::None);
 
-    let endpoint_rule = route_config.as_ref().and_then(|cfg| {
-        find_most_specific_endpoint_rule(&cfg.endpoints, &path, req_method_str.as_str())
-    });
+    let endpoint_rule = route_config
+        .as_ref()
+        .and_then(|cfg| find_most_specific_endpoint_rule(&cfg.endpoints, &path, req_method_str));
 
     let mut user_identity: Option<proxy::gateway::oidc::UserIdentity> = None;
 
@@ -856,7 +850,6 @@ async fn proxy_handler(
         }
     }
 
-    let (parts, body) = req.into_parts();
     // Enforce max_body_size_bytes even for chunked / HTTP/2 streaming requests
     // that omit or understate Content-Length.
     let bounded_body_bytes = axum::body::to_bytes(body, gw.max_body_size_bytes)
@@ -873,7 +866,8 @@ async fn proxy_handler(
 
     let path_and_query = path_with_query(&path, parts.uri.query());
 
-    let mut forwarded_headers = sanitized_headers.clone();
+    let mut forwarded_headers = sanitized_headers;
+    strip_hop_by_hop_headers(&mut forwarded_headers);
     proxy::gateway::identity::write_user_identity(&mut forwarded_headers, user_identity.as_ref());
     write_caller_identity(&mut forwarded_headers, &caller_identity)?;
 
