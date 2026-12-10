@@ -50,7 +50,7 @@ impl TriggerHandle {
 
 pub(super) struct Context {
     pub observer: Option<HttpExecutionObserver>,
-    pub config: AppConfig,
+    pub config: Arc<AppConfig>,
     pub engine: Arc<Engine>,
     pub pre: Arc<ProxyPre<StoreState>>,
     pub env: Arc<Vec<(String, String)>>,
@@ -108,7 +108,7 @@ async fn execute(
 ) -> Result<u16, String> {
     let state = build_store_state(
         &context.config,
-        context.env.as_ref().clone(),
+        &context.env,
         context.port,
         context.socket_check.clone(),
         Some(context.counters.clone()),
@@ -203,7 +203,7 @@ async fn execute(
 
 pub(super) struct P3Context {
     pub observer: Option<HttpExecutionObserver>,
-    pub config: AppConfig,
+    pub config: Arc<AppConfig>,
     pub engine: Arc<Engine>,
     pub pre: Arc<wasmtime_wasi_http::p3::bindings::ServicePre<StoreState>>,
     pub env: Arc<Vec<(String, String)>>,
@@ -261,7 +261,7 @@ async fn execute_p3(
 ) -> Result<u16, String> {
     let state = build_store_state(
         &context.config,
-        context.env.as_ref().clone(),
+        &context.env,
         context.port,
         context.socket_check.clone(),
         Some(context.counters.clone()),

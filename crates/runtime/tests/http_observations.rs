@@ -202,6 +202,26 @@ async fn p2_guest_success_trap_and_admission_are_measured_once() {
 }
 
 #[tokio::test]
+async fn p2_missing_response_is_reported_as_an_error() {
+    let (server, addr, samples) = start(false, false).await;
+    assert!(
+        tokio::time::timeout(Duration::from_secs(10), request(addr, "/probe/no-response"))
+            .await
+            .unwrap()
+            .is_err()
+    );
+    count(&samples, 1).await;
+    {
+        let samples = samples.lock().unwrap();
+        assert_eq!(samples[0].status_code, 0);
+        assert_eq!(samples[0].error, Some("http_execution_error"));
+        assert!(!samples[0].is_trap);
+    }
+    server.shutdown_tx.send(()).unwrap();
+    server.task.await.unwrap();
+}
+
+#[tokio::test]
 async fn p3_guest_success_trap_and_admission_are_measured_once() {
     let _ = compiled_fixture(true);
     tokio::time::timeout(Duration::from_secs(60), success_and_trap(true))

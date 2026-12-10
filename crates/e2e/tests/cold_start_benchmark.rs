@@ -101,14 +101,19 @@ async fn benchmark_platform_cold_start() {
         );
         let instance_ready_at =
             instance_ready_result.expect("Timed out waiting for InstanceReady event");
-        let (first_request_to_first_success_ms, probe_attempts_until_ready) =
+        let (first_success_at, probe_attempts_until_ready) =
             first_success_result.expect("App did not become ready in time");
-        let initial_deploy_and_first_hit_ms = deploy_started.elapsed().as_millis();
+        let initial_deploy_and_first_hit_ms =
+            first_success_at.duration_since(deploy_started).as_millis();
+        let first_request_to_first_success_ms = first_success_at
+            .duration_since(first_request_started)
+            .as_millis();
         let on_demand_spawn_ms = instance_ready_at
             .duration_since(first_request_started)
             .as_millis();
-        let ready_to_first_success_ms =
-            first_request_to_first_success_ms.saturating_sub(on_demand_spawn_ms);
+        let ready_to_first_success_ms = first_success_at
+            .saturating_duration_since(instance_ready_at)
+            .as_millis();
 
         let mut follow_up_latencies_ms = Vec::with_capacity(follow_up_request_count);
         for _ in 0..follow_up_request_count {
@@ -179,13 +184,12 @@ async fn wait_for_first_success(
     proxy_port: u16,
     host: &str,
     max_attempts: u32,
-) -> Result<(u128, u32), Box<dyn std::error::Error>> {
-    let started = Instant::now();
+) -> Result<(Instant, u32), Box<dyn std::error::Error>> {
     for attempt in 1..=max_attempts {
         match send_request(proxy_port, host, "/").await {
             Ok(response) if response.status().is_success() => {
                 let _body = response.text().await?;
-                return Ok((started.elapsed().as_millis(), attempt));
+                return Ok((Instant::now(), attempt));
             }
             _ => sleep(Duration::from_millis(250)).await,
         }

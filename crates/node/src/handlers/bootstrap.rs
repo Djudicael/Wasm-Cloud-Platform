@@ -429,7 +429,9 @@ pub(crate) async fn handle_state_snapshot(
         } else {
             let mut attempts = 0;
             loop {
-                if let Ok(Some(raw)) = ctx.store.load_raw_wasm(&sha256) {
+                if let Some(raw) = ctx.store.load_raw_wasm(&sha256)? {
+                    super::verify_artifact_digest(&raw, &sha256)
+                        .map_err(PlatformError::security)?;
                     break Some(raw);
                 }
                 if attempts >= 50 {

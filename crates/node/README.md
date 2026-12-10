@@ -91,7 +91,7 @@ This crate produces the `wasm-node` binary. It is not intended to be used as a l
 
 ### Cluster coordination
 
-Durable consumers use distinct names and explicit subject filters. Bootstrap snapshots carry a session identifier and nonce, accept only the first matching response, and use signed artifact-fetch authorizations. Rolling upgrades derive the active node list from the persisted cluster registry and handle predecessor ordering.
+Durable consumers use distinct names and explicit subject filters. Bootstrap snapshots carry a session identifier and nonce, accept only the first matching response, and use signed artifact-fetch authorizations. Nodes verify cached raw Wasm against the expected SHA-256 digest before compiling it for a deployment event or bootstrap snapshot. Rolling upgrades derive the active node list from the persisted cluster registry and handle predecessor ordering.
 
 The upgrade handler records `WaitForPredecessor` and relies on subsequent control-plane progress; operators must validate the complete rolling-upgrade and rollback workflow before production promotion.
 

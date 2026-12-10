@@ -42,7 +42,7 @@ pub(crate) struct PolicyCounterSnapshot {
     pub active_outbound_connections: u32,
     pub open_fds: u32,
     pub current_memory_bytes: u64,
-    pub current_table_elements: u32,
+    pub current_table_elements: u64,
 }
 
 impl PolicyCounterSnapshot {

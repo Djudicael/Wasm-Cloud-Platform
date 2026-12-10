@@ -20,6 +20,7 @@ impl bindings::exports::wasi::http::incoming_handler::Guest for HttpHelloCompone
             .unwrap_or_else(|| "/".to_string());
         let mut status = 200;
         let body = match path.split('?').next().unwrap_or("/") {
+            "/probe/no-response" => return,
             "/probe/trigger-identity" => request
                 .headers()
                 .get("x-trigger-id")

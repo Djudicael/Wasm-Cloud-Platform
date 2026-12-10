@@ -598,6 +598,7 @@ async fn test_ingest_remote_artifact_fetches_with_stored_authorization_header() 
         .await
         .unwrap();
 
+    store.save_raw_wasm(&sha256, b"stale cache entry").unwrap();
     let response = ingest_remote_artifact(
         &store,
         &provider,
@@ -623,7 +624,7 @@ async fn test_ingest_remote_artifact_fetches_with_stored_authorization_header() 
         format!("http://node-under-test.internal:9091/artifacts/{sha256}")
     );
     assert_eq!(response.artifact_transfer_manifests.len(), 1);
-    assert!(store.load_raw_wasm(&sha256).unwrap().is_some());
+    assert_eq!(store.load_raw_wasm(&sha256).unwrap().unwrap(), wasm_bytes);
 }
 
 #[tokio::test]

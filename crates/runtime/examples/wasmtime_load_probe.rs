@@ -85,10 +85,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 fn parse_args(args: Vec<String>) -> Result<ProbeOptions, Box<dyn std::error::Error>> {
     let mut scenario = Scenario::Baseline;
-    let mut component_path = default_component_path().ok_or_else(|| {
-        "component path not provided and target/wasm32-wasip2/release/hello-axum.wasm was not found"
-            .to_string()
-    })?;
+    let mut component_path = None;
     let mut sequential_spawns = 64;
     let mut peak_live_instances = 32;
 
@@ -107,7 +104,7 @@ fn parse_args(args: Vec<String>) -> Result<ProbeOptions, Box<dyn std::error::Err
                 let value = args
                     .get(i)
                     .ok_or_else(|| "--component requires a value".to_string())?;
-                component_path = PathBuf::from(value);
+                component_path = Some(PathBuf::from(value));
             }
             "--sequential-spawns" => {
                 i += 1;
@@ -140,6 +137,9 @@ fn parse_args(args: Vec<String>) -> Result<ProbeOptions, Box<dyn std::error::Err
     if peak_live_instances == 0 {
         return Err("--peak-live-instances must be > 0".into());
     }
+    let component_path = component_path
+        .or_else(default_component_path)
+        .ok_or("provide --component or build hello-axum for wasm32-wasip2 in release mode")?;
     if !component_path.exists() {
         return Err(format!("component not found: {}", component_path.display()).into());
     }
@@ -162,9 +162,12 @@ fn print_usage() {
 
 fn default_component_path() -> Option<PathBuf> {
     let workspace_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let target = env::var_os("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| workspace_root.join("target"));
     let candidates = [
-        workspace_root.join("target/wasm32-wasip2/release/hello-axum.wasm"),
-        workspace_root.join("target/wasm32-wasip2/release/hello_axum.wasm"),
+        target.join("wasm32-wasip2/release/hello-axum.wasm"),
+        target.join("wasm32-wasip2/release/hello_axum.wasm"),
     ];
     candidates.into_iter().find(|path| path.exists())
 }
@@ -192,23 +195,18 @@ fn run_probe(options: &ProbeOptions) -> Result<ProbeResult, Box<dyn std::error::
     let rss_before_bytes = read_proc_status_bytes("VmRSS");
 
     let cache_root = if options.scenario.cache_enabled() {
-        let path = std::env::temp_dir().join(format!(
-            "wasmtime-load-probe-{}-{}",
-            std::process::id(),
-            options.scenario.as_str()
-        ));
-        if path.exists() {
-            let _ = fs::remove_dir_all(&path);
-        }
-        fs::create_dir_all(&path)?;
-        Some(path)
+        Some(
+            tempfile::Builder::new()
+                .prefix("wasmtime-load-probe-")
+                .tempdir()?,
+        )
     } else {
         None
     };
 
     let cold_config = runtime_config(
         options.scenario,
-        cache_root.as_deref(),
+        cache_root.as_ref().map(|dir| dir.path()),
         options.peak_live_instances,
     );
     let cold_runtime = WasmRuntime::new_with_runtime_config(Some(&cold_config))?;
@@ -255,10 +253,6 @@ fn run_probe(options: &ProbeOptions) -> Result<ProbeResult, Box<dyn std::error::
     drop(live_instances);
 
     let rss_high_water_bytes = read_proc_status_bytes("VmHWM");
-
-    if let Some(path) = cache_root {
-        let _ = fs::remove_dir_all(path);
-    }
 
     Ok(ProbeResult {
         scenario: options.scenario,

@@ -380,10 +380,10 @@ async fn authorize_artifact(
         &sha256,
     )?;
 
-    if s.store
-        .load_raw_wasm(&sha256)
+    if !s
+        .store
+        .raw_wasm_exists(&sha256)
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-        .is_none()
     {
         return Err(StatusCode::NOT_FOUND);
     }

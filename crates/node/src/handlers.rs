@@ -426,11 +426,10 @@ impl EventDispatcher {
         );
 
         // 1. Check local cache first (another node may have already stored it)
-        let wasm_bytes = if self.store.raw_wasm_exists(&sha256)? {
+        let wasm_bytes = if let Some(bytes) = self.store.load_raw_wasm(&sha256)? {
+            verify_artifact_digest(&bytes, &sha256).map_err(PlatformError::security)?;
             info!(sha256, "artifact already in local cache");
-            self.store.load_raw_wasm(&sha256)?.ok_or_else(|| {
-                PlatformError::storage("artifact vanished between exists and load")
-            })?
+            bytes
         } else {
             // 2. Fetch from the source node
             info!(url = %artifact_url, "fetching artifact via HTTP");
@@ -472,7 +471,6 @@ impl EventDispatcher {
             .await
             .map_err(PlatformError::external)?;
 
-            // Hash already verified by download_and_verify_bytes.
             // Persisting raw bytes is part of successful deploy processing.
             self.store.save_raw_wasm(&sha256, &bytes)?;
             bytes
@@ -855,7 +853,7 @@ impl EventDispatcher {
         for dependency in &config.local_dependencies {
             let dependency_is_available = !self.store.is_undeployed(&dependency.0)?
                 && self.store.load_config(dependency)?.is_some()
-                && self.store.load_artifact(dependency)?.is_some();
+                && self.store.artifact_exists(dependency)?;
             if !dependency_is_available {
                 return Err(PlatformError::ConfigValidation(format!(
                     "required node-local dependency {} for {} is not deployed on node {}; deploy the dependency first with the same every_node placement",
@@ -1071,7 +1069,12 @@ async fn fetch_artifact(
         bytes.extend_from_slice(&chunk);
     }
 
-    let actual_sha256 = hex::encode(sha2::Sha256::digest(&bytes));
+    verify_artifact_digest(&bytes, expected_sha256)?;
+    Ok(bytes)
+}
+
+fn verify_artifact_digest(bytes: &[u8], expected_sha256: &str) -> Result<(), String> {
+    let actual_sha256 = hex::encode(sha2::Sha256::digest(bytes));
     if !common::crypto::constant_time_eq(
         actual_sha256.as_bytes(),
         expected_sha256.to_ascii_lowercase().as_bytes(),
@@ -1082,5 +1085,5 @@ async fn fetch_artifact(
         ));
     }
 
-    Ok(bytes)
+    Ok(())
 }

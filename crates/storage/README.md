@@ -145,16 +145,15 @@ Exposes metrics including:
 
 ### Garbage collection
 
-- `prune_raw_wasm_older_than(hours)` currently ignores `hours` and deletes every raw artifact entry. Callers must not treat it as an age-based retention control.
-- `gc_artifacts()` deletes raw Wasm by the application-version artifact key even though the raw table is keyed by SHA-256. The compiled artifact and config are removed, but the corresponding raw blob may remain.
-- The private `has_active_instances()` helper uses the presence of a deployed configuration as a conservative proxy for activity. It protects deployed versions but does not observe the supervisor's live instance set.
+- Version GC protects an entire app family while it has a persisted configuration. It selects and removes old unconfigured compiled versions and their hash mappings in one write transaction. The supervisor owns live instance state.
+- Raw Wasm uses SHA-256 keys and can be shared across apps. `prune_raw_wasm_older_than(hours)` preserves referenced hashes, prunes eligible unreferenced uploads, and treats legacy unreferenced blobs without timestamps as eligible.
 
 ### API and performance
 
 - Both `db_path()` and `get_db_path()` expose the recorded database path. The duplicate names should be consolidated.
 - `Store::db()` exposes the underlying redb handle to workspace callers, so those callers can bypass higher-level validation.
 - Billing queries scan and deserialize the billing table. Retention and query cost must be monitored as the table grows.
-- `artifact_exists()` loads the stored artifact rather than using a key-only existence check.
+- `artifact_exists()` checks the stored key without copying artifact bytes. App and tenant billing queries deserialize rows as they scan and retain only matching records.
 
 ### Schema behavior
 

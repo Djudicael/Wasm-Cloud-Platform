@@ -166,29 +166,29 @@ impl Store {
                 .open_table(ARTIFACTS)
                 .map_err(PlatformError::storage_source)?;
 
-            let mut versions: Vec<String> = table
-                .iter()
+            let end = format!("{app_name};");
+            let mut versions = Vec::new();
+            for entry in table
+                .range(prefix.as_str()..end.as_str())
                 .map_err(PlatformError::storage_source)?
-                .filter_map(|e| match e {
-                    Ok(v) => Some(v),
-                    Err(err) => {
-                        tracing::warn!(error = %err, "error iterating artifacts table entry, skipping");
-                        None
-                    }
-                })
-                .filter(|(k, _)| k.value().starts_with(&prefix))
-                .map(|(k, _)| k.value().to_string())
-                .collect();
+            {
+                let (key, _) = entry.map_err(PlatformError::storage_source)?;
+                if key
+                    .value()
+                    .rsplit_once(':')
+                    .is_some_and(|(owner, _)| owner == app_name)
+                {
+                    versions.push(key.value().to_owned());
+                }
+            }
 
             versions.sort_by(|a, b| version_sort_key(a).cmp(&version_sort_key(b)));
-            let to_delete: Vec<String> = versions
+            for key in versions
                 .into_iter()
                 .rev()
                 .skip(keep)
                 .filter(|v| !active_versions.contains(&v.as_str()))
-                .collect();
-
-            for key in to_delete {
+            {
                 table
                     .remove(key.as_str())
                     .map_err(PlatformError::storage_source)?;
@@ -227,22 +227,24 @@ impl Store {
 
     /// Load raw .wasm bytes by SHA-256.
     pub fn load_raw_wasm(&self, sha256: &str) -> Result<Option<Vec<u8>>, PlatformError> {
-        let tx = self
-            .db
-            .begin_read()
-            .map_err(PlatformError::storage_source)?;
-        let table = tx
-            .open_table(RAW_WASM)
-            .map_err(PlatformError::storage_source)?;
-        let res = table
-            .get(sha256)
-            .map_err(PlatformError::storage_source)?
-            .map(|v| v.value().to_vec());
-        Ok(res)
+        self.with_raw_wasm(sha256, |stored| stored.map(<[u8]>::to_vec))
     }
 
-    /// Check if raw wasm exists without loading the bytes.
+    /// Compare a verified download with the cached bytes in place.
+    pub fn raw_wasm_matches(&self, sha256: &str, bytes: &[u8]) -> Result<bool, PlatformError> {
+        self.with_raw_wasm(sha256, |stored| stored == Some(bytes))
+    }
+
+    /// Check if raw wasm exists without copying the bytes.
     pub fn raw_wasm_exists(&self, sha256: &str) -> Result<bool, PlatformError> {
+        self.with_raw_wasm(sha256, |stored| stored.is_some())
+    }
+
+    fn with_raw_wasm<T>(
+        &self,
+        sha256: &str,
+        inspect: impl FnOnce(Option<&[u8]>) -> T,
+    ) -> Result<T, PlatformError> {
         let tx = self
             .db
             .begin_read()
@@ -250,11 +252,8 @@ impl Store {
         let table = tx
             .open_table(RAW_WASM)
             .map_err(PlatformError::storage_source)?;
-        let exists = table
-            .get(sha256)
-            .map_err(PlatformError::storage_source)?
-            .is_some();
-        Ok(exists)
+        let stored = table.get(sha256).map_err(PlatformError::storage_source)?;
+        Ok(inspect(stored.as_ref().map(|value| value.value())))
     }
 
     /// Delete raw wasm bytes and its timestamp metadata.
@@ -348,14 +347,9 @@ impl Store {
             let hashes = hash_table
                 .iter()
                 .map_err(PlatformError::storage_source)?
-                .filter_map(|e| match e {
-                    Ok((_, v)) => Some(v.value().to_string()),
-                    Err(err) => {
-                        tracing::warn!(error = %err, "error iterating artifact_hashes table entry, skipping");
-                        None
-                    }
-                })
-                .collect();
+                .map(|entry| entry.map(|(_, hash)| hash.value().to_owned()))
+                .collect::<Result<_, _>>()
+                .map_err(PlatformError::storage_source)?;
             hashes
         };
 
@@ -369,29 +363,25 @@ impl Store {
 
             let mut candidates = Vec::new();
             for entry in raw_table.iter().map_err(PlatformError::storage_source)? {
-                let (k, _) = match entry {
-                    Ok(v) => v,
-                    Err(err) => {
-                        tracing::warn!(error = %err, "error iterating raw_wasm table entry, skipping");
-                        continue;
-                    }
-                };
-                let sha256 = k.value().to_string();
-                if referenced_hashes.contains(&sha256) {
+                let (k, _) = entry.map_err(PlatformError::storage_source)?;
+                let sha256 = k.value();
+                if referenced_hashes.contains(sha256) {
                     continue;
                 }
                 if hours == 0 {
-                    candidates.push(sha256);
+                    candidates.push(sha256.to_owned());
                     continue;
                 }
-                let ts_key = raw_wasm_ts_key(&sha256);
+                let ts_key = raw_wasm_ts_key(sha256);
                 let saved_at = meta_table
                     .get(ts_key.as_str())
                     .map_err(PlatformError::storage_source)?
-                    .and_then(|v| v.value().parse::<u64>().ok());
+                    .map(|v| v.value().parse::<u64>())
+                    .transpose()
+                    .map_err(PlatformError::storage_source)?;
                 // Legacy entries without a recorded timestamp are eligible for pruning once unreferenced.
                 if saved_at.is_none_or(|ts| ts <= cutoff_secs) {
-                    candidates.push(sha256);
+                    candidates.push(sha256.to_owned());
                 }
             }
             candidates
@@ -477,6 +467,26 @@ impl Store {
 mod tests {
     use super::*;
     use tempfile::NamedTempFile;
+
+    #[test]
+    fn corrupt_age_metadata_aborts_raw_pruning() {
+        let file = NamedTempFile::new().unwrap();
+        let store = Store::open(file.path()).unwrap();
+        for key in ["a", "b"] {
+            store.save_raw_wasm(key, b"raw").unwrap();
+        }
+        let tx = store.db.begin_write().unwrap();
+        {
+            let mut meta = tx.open_table(SCHEMA_META).unwrap();
+            meta.insert(raw_wasm_ts_key("a").as_str(), "1").unwrap();
+            meta.insert(raw_wasm_ts_key("b").as_str(), "invalid")
+                .unwrap();
+        }
+        tx.commit().unwrap();
+        assert!(store.prune_raw_wasm_older_than(1).is_err());
+        assert!(store.raw_wasm_exists("a").unwrap());
+        assert!(store.raw_wasm_exists("b").unwrap());
+    }
 
     #[test]
     fn test_raw_wasm_lifecycle() {

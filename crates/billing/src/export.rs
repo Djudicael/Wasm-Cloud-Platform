@@ -210,11 +210,13 @@ pub fn start_export_loop(store: Store, exporter: Arc<dyn BillingExporter>, inter
                     // Persist the export watermark using spawn_blocking
                     let store_clone = store.clone();
                     if let Err(e) = tokio::task::spawn_blocking(move || {
-                        store_clone.set_billing_export_watermark(last_seq)
+                        store_clone.acknowledge_billing_export(&records)
                     })
                     .await
+                    .map_err(|e| e.to_string())
+                    .and_then(|r| r.map_err(|e| e.to_string()))
                     {
-                        tracing::error!(error = %e, "spawn_blocking task panicked while saving watermark");
+                        tracing::error!(error = %e, "failed to acknowledge billing export");
                         continue;
                     }
                     tracing::info!(count, last_seq, "billing export complete");

@@ -35,8 +35,8 @@ pub struct PolicyCounters {
     // Runtime resource limiter counters
     pub current_memory_bytes: AtomicU64,
     pub memory_bytes_peak: AtomicU64,
-    pub current_table_elements: AtomicU32,
-    pub table_elements_peak: AtomicU32,
+    pub current_table_elements: AtomicU64,
+    pub table_elements_peak: AtomicU64,
 
     // Filesystem counters
     pub open_fds: AtomicU32,
@@ -82,8 +82,8 @@ impl PolicyCounters {
             inbound_connections_active: AtomicU32::new(0),
             current_memory_bytes: AtomicU64::new(0),
             memory_bytes_peak: AtomicU64::new(0),
-            current_table_elements: AtomicU32::new(0),
-            table_elements_peak: AtomicU32::new(0),
+            current_table_elements: AtomicU64::new(0),
+            table_elements_peak: AtomicU64::new(0),
             open_fds: AtomicU32::new(0),
             open_fds_peak: AtomicU32::new(0),
             fd_open_total: AtomicU64::new(0),

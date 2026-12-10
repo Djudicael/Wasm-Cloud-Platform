@@ -71,7 +71,7 @@ async fn store_extended_limits_bound_http_wire_writes_and_raw_connects() {
             max_fs_write_bytes: None,
             max_table_elements: None,
         });
-        let mut state = super::super::build_store_state(&config, vec![], 8080, None, None).unwrap();
+        let mut state = super::super::build_store_state(&config, &[], 8080, None, None).unwrap();
         let enforcer = state.policy_enforcer.clone();
         // A raw socket reservation competes with HTTP for the same ceiling.
         let raw = enforcer.check_outbound_tcp_connect(server.addr.ip(), server.addr.port());
@@ -131,7 +131,7 @@ async fn extended_wire_budget_is_shared_between_request_stores() {
     for _ in 0..2 {
         let server = spawn_server(OK, Duration::ZERO, false).await;
         let mut state =
-            super::super::build_store_state(&config, vec![], 8080, None, Some(counters.clone()))
+            super::super::build_store_state(&config, &[], 8080, None, Some(counters.clone()))
                 .unwrap();
         assert!(
             send(&mut state.http_hooks, &format!("http://{}/", server.addr))
@@ -265,7 +265,7 @@ async fn outgoing_http_uses_store_policy_including_ipv4_ipv6_and_mapped_addresse
             }),
             ..Default::default()
         });
-        let mut state = super::super::build_store_state(&config, vec![], 8080, None, None).unwrap();
+        let mut state = super::super::build_store_state(&config, &[], 8080, None, None).unwrap();
         use wasmtime_wasi_http::WasiHttpView;
         let future =
             state

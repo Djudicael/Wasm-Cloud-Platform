@@ -210,6 +210,8 @@ wasm-ctl deploy \
   --artifact-credential ghcr-reader
 ```
 
+A node that already has the raw Wasm verifies its SHA-256 digest before compiling it for a deployment event. A digest mismatch fails the deployment.
+
 Remote artifact fetch is capped at `64 MiB` per artifact. Oversized remote payloads fail closed before deploy publication.
 
 ### OCI / GHCR reference
@@ -1356,7 +1358,7 @@ exhausted. Managed WASI HTTP P2/P3 instances track request activity through
 both guest execution and the response body, including scheduled deliveries
 using those adapters. Idle retirement requires no active request and an elapsed
 `idle_timeout_secs` since completion; EOF, terminal error, cancellation or body
-drop releases the corresponding activity ownership. The final retirement check
+drop releases the corresponding activity ownership. A final frame marked end-of-stream releases body ownership immediately. A Preview 2 handler that returns without setting a response produces an HTTP execution error with recorded status zero. The final retirement check
 is atomic with new admission, so a stale idle candidate cannot stop a request
 that has just begun. This does not extend execution deadlines or prevent
 explicit operator/quota shutdown. Legacy CLI/raw-TCP applications retain their
@@ -1426,6 +1428,8 @@ all defaults, including the 10000-element table cap. This is an application
 limit, not a global runtime increase; fuel and linear-memory ceilings remain
 separate. For a large C++ WASI component, size its table cap explicitly before
 deployment rather than weakening the default for unrelated applications.
+
+Within each Wasmtime store, linear memories share the configured byte budget and tables share the element budget. Growth beyond a memory or table's declared maximum leaves the shared budget available to other resources in the store. Instance memory and table gauges sum the charges of all live stores, including concurrent HTTP requests. The HTTP instance shutdown summary records peak charged linear memory.
 
 P2 execution-model detection inspects export types and validates linker imports
 without instantiating the component. Preparing or restoring an artifact therefore

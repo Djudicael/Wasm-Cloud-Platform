@@ -46,7 +46,7 @@ impl Store {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        let cutoff = (now / 60 - last_n_minutes) * 60;
+        let cutoff = (now / 60).saturating_sub(last_n_minutes) * 60;
         let prefix = format!("{app_id}:");
 
         let tx = self
@@ -58,21 +58,19 @@ impl Store {
             .map_err(PlatformError::storage_source)?;
 
         let mut buckets = Vec::new();
-        for entry in table.iter().map_err(PlatformError::storage_source)? {
-            let (k, v) = entry.map_err(PlatformError::storage_source)?;
-            if k.value().starts_with(&prefix) {
-                let ts: u64 = k
-                    .value()
-                    .split(':')
-                    .next_back()
-                    .unwrap_or("")
-                    .parse()
-                    .unwrap_or(0);
-                if ts >= cutoff {
-                    let bucket: MetricBucket =
-                        serde_json::from_str(v.value()).map_err(PlatformError::storage_source)?;
-                    buckets.push(bucket);
-                }
+        let end = format!("{app_id};");
+        for entry in table
+            .range(prefix.as_str()..end.as_str())
+            .map_err(PlatformError::storage_source)?
+        {
+            let (key, value) = entry.map_err(PlatformError::storage_source)?;
+            if key.value()[prefix.len()..]
+                .parse::<u64>()
+                .is_ok_and(|ts| ts >= cutoff)
+            {
+                buckets.push(
+                    serde_json::from_str(value.value()).map_err(PlatformError::storage_source)?,
+                );
             }
         }
         Ok(buckets)
@@ -86,6 +84,10 @@ impl Store {
             .unwrap_or(0);
         let cutoff = (now / 60).saturating_sub(retention_minutes) * 60;
 
+        self.prune_metrics_before(cutoff)
+    }
+
+    pub(crate) fn prune_metrics_before(&self, cutoff: u64) -> Result<u64, PlatformError> {
         let tx = self
             .db
             .begin_write()
@@ -95,33 +97,18 @@ impl Store {
             let mut table = tx
                 .open_table(METRICS)
                 .map_err(PlatformError::storage_source)?;
-            let stale_keys: Vec<String> = table
-                .iter()
-                .map_err(PlatformError::storage_source)?
-                .filter_map(|e| match e {
-                    Ok(v) => Some(v),
-                    Err(err) => {
-                        tracing::warn!(error = %err, "error iterating metrics table entry, skipping");
-                        None
+            table
+                .retain(|key, _| {
+                    let stale = key
+                        .rsplit_once(':')
+                        .and_then(|(_, ts)| ts.parse::<u64>().ok())
+                        .is_some_and(|ts| ts < cutoff);
+                    if stale {
+                        removed += 1;
                     }
+                    !stale
                 })
-                .filter(|(k, _)| {
-                    k.value()
-                        .split(':')
-                        .next_back()
-                        .and_then(|ts| ts.parse::<u64>().ok())
-                        .map(|ts| ts < cutoff)
-                        .unwrap_or(false)
-                })
-                .map(|(k, _)| k.value().to_string())
-                .collect();
-
-            for key in stale_keys {
-                table
-                    .remove(key.as_str())
-                    .map_err(PlatformError::storage_source)?;
-                removed += 1;
-            }
+                .map_err(PlatformError::storage_source)?;
         }
         tx.commit().map_err(PlatformError::storage_source)?;
         Ok(removed)

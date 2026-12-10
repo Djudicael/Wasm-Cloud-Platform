@@ -248,6 +248,7 @@ impl Supervisor {
             if let Some(pool) = pools.get(&app_id.0) {
                 (pool.config.clone(), pool.prepared.clone())
             } else {
+                drop(pools);
                 let config = self
                     .store
                     .load_config(app_id)?
@@ -287,7 +288,7 @@ impl Supervisor {
         for dependency in &config.local_dependencies {
             let dependency_is_available = !self.store.is_undeployed(&dependency.0)?
                 && self.store.load_config(dependency)?.is_some()
-                && self.store.load_artifact(dependency)?.is_some();
+                && self.store.artifact_exists(dependency)?;
             if !dependency_is_available {
                 return Err(PlatformError::AppNotFound(format!(
                     "required node-local dependency {} for {} is unavailable",

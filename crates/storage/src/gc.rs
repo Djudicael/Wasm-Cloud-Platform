@@ -7,18 +7,6 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tracing::{debug, info, warn};
 
-/// Metadata about an artifact version, used for GC decisions.
-#[derive(Debug, Clone)]
-#[allow(dead_code)]
-struct VersionEntry {
-    /// Full key in redb, e.g. "api-users:v3"
-    key: String,
-    /// App name without version, e.g. "api-users"
-    app_name: String,
-    /// Version suffix, e.g. "v3"
-    version: String,
-}
-
 /// Statistics from a GC run.
 #[derive(Debug, Default)]
 pub struct GcStats {
@@ -30,156 +18,69 @@ pub struct GcStats {
 }
 
 impl Store {
-    /// Scan the artifacts table and group entries by app name.
-    /// Returns: app_name → [versions sorted by version number]
-    fn inventory_versions(&self) -> Result<HashMap<String, Vec<VersionEntry>>, PlatformError> {
-        let tx = self
-            .db
-            .begin_read()
-            .map_err(PlatformError::storage_source)?;
-        let table = tx
-            .open_table(ARTIFACTS)
-            .map_err(PlatformError::storage_source)?;
-
-        let mut inventory: HashMap<String, Vec<VersionEntry>> = HashMap::new();
-
-        for entry in table.iter().map_err(PlatformError::storage_source)? {
-            let (k, _) = entry.map_err(PlatformError::storage_source)?;
-            let key = k.value().to_string();
-
-            // Parse "api-users:v3" into ("api-users", "v3")
-            if let Some((app_name, version)) = key.rsplit_once(':') {
-                inventory
-                    .entry(app_name.to_string())
-                    .or_default()
-                    .push(VersionEntry {
-                        key: key.clone(),
-                        app_name: app_name.to_string(),
-                        version: version.to_string(),
-                    });
-            }
-        }
-
-        // Sort versions within each app (numeric-aware sort)
-        for versions in inventory.values_mut() {
-            versions.sort_by_key(|a| version_sort_key(&a.version));
-        }
-
-        Ok(inventory)
-    }
-
-    /// Delete stale artifact versions, keeping the most recent N per app.
-    /// Also protects versions that have active instances running.
+    /// Keep configured app families and the newest unconfigured versions.
+    /// Selection and deletion share a write transaction with deployment updates.
     pub fn gc_artifacts(&self, keep: usize) -> Result<GcStats, PlatformError> {
-        let inventory = self.inventory_versions()?;
-        let mut stats = GcStats::default();
-
-        for (app_name, versions) in &inventory {
-            if versions.len() <= keep {
-                continue; // Nothing to prune
-            }
-
-            // Keep the last `keep` versions, delete the rest
-            let candidates_to_delete = &versions[..versions.len() - keep];
-
-            for entry in candidates_to_delete {
-                // Check if this version has active instances
-                // If it does, skip deletion to prevent breaking running instances
-                if self.has_active_instances(&entry.key)? {
-                    info!(
-                        app = %app_name,
-                        version = %entry.version,
-                        "GC: skipping version with active instances"
-                    );
-                    continue;
-                }
-
-                // Delete from artifacts table
-                self.delete_artifact_by_key(&entry.key)?;
-                stats.artifacts_deleted += 1;
-
-                // Delete corresponding raw Wasm (if it exists)
-                if self.delete_raw_wasm_by_key(&entry.key).is_ok() {
-                    stats.raw_wasm_deleted += 1;
-                }
-
-                // Delete corresponding config
-                if self.delete_config_by_key(&entry.key).is_ok() {
-                    stats.configs_deleted += 1;
-                }
-
-                info!(
-                    app = %app_name,
-                    version = %entry.version,
-                    "GC: deleted stale version"
-                );
-            }
-        }
-
-        Ok(stats)
-    }
-
-    /// Check if a specific artifact version has active instances.
-    /// Returns true if ANY instance is currently using this artifact.
-    fn has_active_instances(&self, artifact_key: &str) -> Result<bool, PlatformError> {
-        // Parse app_id from key (e.g., "api-users:v3" -> "api-users")
-        let app_id_str = artifact_key.split(':').next().unwrap_or("");
-
-        // Check if any config exists for this app (any version)
-        // Configs are stored with versioned keys like "app-name:v1",
-        // so we check if any config starts with the app_name prefix.
-        let apps = self.list_apps()?;
-        let has_config = apps
-            .iter()
-            .any(|app| app.0.starts_with(&format!("{}:", app_id_str)));
-        if !has_config {
-            return Ok(false);
-        }
-
-        // If config exists, the app is still deployed — don't delete
-        Ok(true)
-    }
-
-    fn delete_artifact_by_key(&self, key: &str) -> Result<(), PlatformError> {
         let tx = self
             .db
             .begin_write()
             .map_err(PlatformError::storage_source)?;
+        let mut stats = GcStats::default();
         {
-            let mut table = tx
+            let mut artifacts = tx
                 .open_table(ARTIFACTS)
                 .map_err(PlatformError::storage_source)?;
-            table.remove(key).map_err(PlatformError::storage_source)?;
-        }
-        tx.commit().map_err(PlatformError::storage_source)
-    }
-
-    fn delete_raw_wasm_by_key(&self, key: &str) -> Result<(), PlatformError> {
-        let tx = self
-            .db
-            .begin_write()
-            .map_err(PlatformError::storage_source)?;
-        {
-            let mut table = tx
-                .open_table(RAW_WASM)
-                .map_err(PlatformError::storage_source)?;
-            table.remove(key).map_err(PlatformError::storage_source)?;
-        }
-        tx.commit().map_err(PlatformError::storage_source)
-    }
-
-    fn delete_config_by_key(&self, key: &str) -> Result<(), PlatformError> {
-        let tx = self
-            .db
-            .begin_write()
-            .map_err(PlatformError::storage_source)?;
-        {
-            let mut table = tx
+            let configs = tx
                 .open_table(CONFIGS)
                 .map_err(PlatformError::storage_source)?;
-            table.remove(key).map_err(PlatformError::storage_source)?;
+            let mut hashes = tx
+                .open_table(ARTIFACT_HASHES)
+                .map_err(PlatformError::storage_source)?;
+            let mut inventory: HashMap<String, Vec<String>> = HashMap::new();
+            for entry in artifacts.iter().map_err(PlatformError::storage_source)? {
+                let (key, _) = entry.map_err(PlatformError::storage_source)?;
+                if let Some((app, version)) = key.value().rsplit_once(':') {
+                    inventory
+                        .entry(app.to_owned())
+                        .or_default()
+                        .push(version.to_owned());
+                }
+            }
+            for (app, mut versions) in inventory {
+                if versions.len() <= keep {
+                    continue;
+                }
+                let prefix = format!("{app}:");
+                let end = format!("{app};");
+                if configs
+                    .get(app.as_str())
+                    .map_err(PlatformError::storage_source)?
+                    .is_some()
+                    || configs
+                        .range(prefix.as_str()..end.as_str())
+                        .map_err(PlatformError::storage_source)?
+                        .next()
+                        .transpose()
+                        .map_err(PlatformError::storage_source)?
+                        .is_some()
+                {
+                    continue;
+                }
+                versions.sort_by_key(|v| version_sort_key(v));
+                for version in &versions[..versions.len() - keep] {
+                    let key = format!("{prefix}{version}");
+                    artifacts
+                        .remove(key.as_str())
+                        .map_err(PlatformError::storage_source)?;
+                    hashes
+                        .remove(key.as_str())
+                        .map_err(PlatformError::storage_source)?;
+                    stats.artifacts_deleted += 1;
+                }
+            }
         }
-        tx.commit().map_err(PlatformError::storage_source)
+        tx.commit().map_err(PlatformError::storage_source)?;
+        Ok(stats)
     }
 
     /// Delete metric buckets older than `retain_days` days.
@@ -189,54 +90,10 @@ impl Store {
                 .duration_since(UNIX_EPOCH)
                 .map(|d| d.as_secs())
                 .unwrap_or(0);
-            now - (retain_days as u64 * 86400)
+            now.saturating_sub(retain_days as u64 * 86400)
         };
 
-        let tx = self
-            .db
-            .begin_write()
-            .map_err(PlatformError::storage_source)?;
-        let mut deleted = 0u64;
-        {
-            let mut table = tx
-                .open_table(METRICS)
-                .map_err(PlatformError::storage_source)?;
-
-            // Collect keys to delete (cannot mutate while iterating)
-            let stale_keys: Vec<String> = table
-                .iter()
-                .map_err(PlatformError::storage_source)?
-                .filter_map(|e| match e {
-                    Ok(v) => Some(v),
-                    Err(err) => {
-                        warn!(error = %err, "GC: error iterating metrics table entry, skipping");
-                        None
-                    }
-                })
-                .filter_map(|(k, _)| {
-                    let key = k.value().to_string();
-                    // Key format: "app_id:minute_timestamp"
-                    let ts: u64 = key
-                        .rsplit_once(':')
-                        .and_then(|(_, ts)| ts.parse().ok())
-                        .unwrap_or(0);
-                    if ts < cutoff_ts {
-                        Some(key)
-                    } else {
-                        None
-                    }
-                })
-                .collect();
-
-            for key in &stale_keys {
-                table
-                    .remove(key.as_str())
-                    .map_err(PlatformError::storage_source)?;
-                deleted += 1;
-            }
-        }
-        tx.commit().map_err(PlatformError::storage_source)?;
-
+        let deleted = self.prune_metrics_before(cutoff_ts)?;
         if deleted > 0 {
             info!(deleted, retain_days, "GC: pruned old metric buckets");
         }
@@ -281,7 +138,9 @@ impl Store {
             let mut table = tx
                 .open_table(SCHEMA_META)
                 .map_err(PlatformError::storage_source)?;
-            table.remove(meta_key.as_str()).ok();
+            table
+                .remove(meta_key.as_str())
+                .map_err(PlatformError::storage_source)?;
         }
         tx.commit().map_err(PlatformError::storage_source)?;
         info!(app = %app_name, "application marked as deployed");
@@ -415,18 +274,12 @@ impl Store {
                 .open_table(METRICS)
                 .map_err(PlatformError::storage_source)?;
             let prefix = format!("{app}:");
-            let mut keys = Vec::new();
-            for entry in metrics.iter().map_err(PlatformError::storage_source)? {
-                let (key, _) = entry.map_err(PlatformError::storage_source)?;
-                if key.value().starts_with(&prefix) {
-                    keys.push(key.value().to_owned());
-                }
-            }
-            for key in keys {
-                metrics
-                    .remove(key.as_str())
-                    .map_err(PlatformError::storage_source)?;
-            }
+            let end = format!("{app};");
+            metrics
+                .retain_in(prefix.as_str()..end.as_str(), |key, _| {
+                    key.rsplit_once(':').is_none_or(|(owner, _)| owner != app)
+                })
+                .map_err(PlatformError::storage_source)?;
         }
         {
             let mut routes = tx
@@ -766,14 +619,50 @@ mod undeploy_regressions {
             .unwrap();
     }
     #[test]
+    fn version_cleanup_preserves_configured_families_and_shared_content() {
+        let (store, _file) = fixture();
+        let deployed = AppId::new("live", "v2");
+        seeded(&store, &deployed, b"live");
+        let live_old = AppId::new("live", "v1");
+        let old = AppId::new("old", "v1");
+        let latest = AppId::new("old", "v10");
+        for id in [&live_old, &old, &latest] {
+            store.store_artifact(id, b"compiled").unwrap();
+            store.save_artifact_hash(id, "shared-sha").unwrap();
+        }
+        store.save_raw_wasm("shared-sha", b"raw").unwrap();
+        let stats = store.gc_artifacts(1).unwrap();
+        assert_eq!(
+            (
+                stats.artifacts_deleted,
+                stats.raw_wasm_deleted,
+                stats.configs_deleted
+            ),
+            (1, 0, 0)
+        );
+        assert!(store.get_artifact_sha256(&old).unwrap().is_none());
+        assert!(!store.artifact_exists(&old).unwrap());
+        for id in [&deployed, &live_old, &latest] {
+            assert!(store.artifact_exists(id).unwrap());
+        }
+        assert_eq!(store.prune_raw_wasm_older_than(0).unwrap(), 0);
+    }
+
+    #[test]
     fn exact_undeploy_gc_survives_reopen_preserves_neighbours_secrets_and_shared_blobs() {
+        check_exact_undeploy("agents/tool:v1");
+        check_exact_undeploy("agents/tool");
+    }
+
+    fn check_exact_undeploy(target_name: &str) {
         let (store, file) = fixture();
-        let ids: [AppId; 5] = [
+        let ids: [AppId; 6] = [
             "agents/tool:v1",
             "agents/tool:v2",
             "other/tool:v1",
             "agents/toolbox:v1",
             "agents/tool:v10",
+            "agents/tool",
         ]
         .map(|s| AppId(s.into()));
         for id in &ids {
@@ -819,7 +708,7 @@ mod undeploy_regressions {
                 .unwrap();
         }
         tx.commit().unwrap();
-        let target = &ids[0];
+        let target = ids.iter().find(|id| id.0 == target_name).unwrap();
         store
             .begin_lifecycle_event("stream", "epoch", 99, target, true)
             .unwrap();
@@ -871,7 +760,7 @@ mod undeploy_regressions {
             .get(crate::triggers::cursor_key("node", target, "tick").as_str())
             .unwrap()
             .is_none());
-        for id in &ids[1..] {
+        for id in ids.iter().filter(|id| *id != target) {
             assert_eq!(store.load_artifact(id).unwrap().unwrap(), b"compiled");
             assert!(store.load_config(id).unwrap().is_some());
             assert_eq!(

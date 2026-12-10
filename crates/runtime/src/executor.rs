@@ -114,7 +114,7 @@ fn resolve_instance_policy(config: &AppConfig, port: u16) -> Result<InstancePoli
 
 fn build_store_state(
     config: &AppConfig,
-    env_vars: Vec<(String, String)>,
+    env_vars: &[(String, String)],
     port: u16,
     socket_addr_check: Option<SocketAddrCheckFn>,
     shared_policy_counters: Option<Arc<PolicyCounters>>,
@@ -162,7 +162,7 @@ fn build_store_state(
     });
 
     for (k, v) in env_vars {
-        builder.env(&k, &v);
+        builder.env(k, v);
     }
     let port_str = port.to_string();
     builder.env("PORT", &port_str);
@@ -347,7 +347,13 @@ impl HyperBodyTrait for ManagedOutgoingBody {
                 self.signal_complete();
                 Poll::Ready(Some(Err(error)))
             }
-            other => other,
+            Poll::Ready(frame) => {
+                if self.inner.is_end_stream() {
+                    self.signal_complete();
+                }
+                Poll::Ready(frame)
+            }
+            Poll::Pending => Poll::Pending,
         }
     }
 
@@ -388,14 +394,18 @@ mod http_activity_tests {
     #[tokio::test]
     async fn p2_body_eof_releases_activity_and_completion_signal() {
         let activity = Arc::new(crate::request_activity::RequestActivity::default());
-        let (complete, completed) = tokio::sync::oneshot::channel();
+        let (complete, mut completed) = tokio::sync::oneshot::channel();
         let body = Full::new(bytes::Bytes::from_static(b"result"))
             .map_err(|never| match never {})
             .boxed_unsync();
-        let body =
+        let mut body =
             ManagedOutgoingBody::new(body, complete).with_activity(activity.begin().unwrap());
-        assert_eq!(body.collect().await.unwrap().to_bytes(), "result");
-        completed.await.unwrap();
+        let frame = body.frame().await.unwrap().unwrap();
+        assert_eq!(frame.into_data().unwrap(), "result");
+        assert!(body.is_end_stream());
+        completed
+            .try_recv()
+            .expect("final frame must release the request");
         assert!(activity.try_retire_if_idle(std::time::Duration::ZERO));
     }
 }
@@ -475,9 +485,7 @@ impl PreparedModule {
         let id = InstanceId::new();
         tracing::info!(instance_id = %id.0, "instance ID created");
 
-        let state = build_store_state(&self.config, env_vars, port, socket_addr_check, None)?;
-        let policy_counters = state.policy_enforcer.counters.clone();
-
+        let state = build_store_state(&self.config, &env_vars, port, socket_addr_check, None)?;
         let mut store = Store::new(&self.engine, state);
 
         // Hook up the resource limiter for memory bounds
@@ -502,8 +510,6 @@ impl PreparedModule {
             instance,
             store,
             config: self.config.clone(),
-            policy_counters,
-            started_at: Instant::now(),
         })
     }
 
@@ -549,7 +555,7 @@ impl PreparedModule {
         }
 
         let app_id = self.config.id.clone();
-        let config = self.config.clone();
+        let config = Arc::new(self.config.clone());
         let engine = self.engine.clone();
         let module = self.module.clone();
         let env_vars = Arc::new(env_vars);
@@ -736,7 +742,7 @@ impl PreparedModule {
                                                     let mut report = observations::DeferredReport::new(observer, handler_status);
                                                         let state = build_store_state(
                                                             &config,
-                                                            env_vars.as_ref().clone(),
+                                                            &env_vars,
                                                             addr.port(),
                                                             socket_addr_check.clone(),
                                                             Some(request_policy_counters),
@@ -788,11 +794,14 @@ impl PreparedModule {
 
                                                     store.finish(result.is_err(), is_trap);
                                                     drop(store);
-                                                    let status = response_started_rx.await.ok().flatten();
-                                                    if status.is_some() {
-                                                        let _ = body_complete_rx.await;
+                                                    match response_started_rx.await {
+                                                        Ok(Some(_)) => {
+                                                            let _ = body_complete_rx.await;
+                                                            report.finish(None);
+                                                        }
+                                                        Ok(None) => report.finish(Some("http_execution_error")),
+                                                        Err(_) => report.finish(Some("http_execution_cancelled")),
                                                     }
-                                                    report.finish();
 
                                                     if let Err(err) = &result {
                                                         tracing::warn!(
@@ -876,7 +885,7 @@ impl PreparedModule {
                         .http_fuel_consumed
                         .load(std::sync::atomic::Ordering::Relaxed),
                     ram_bytes: task_policy_counters
-                        .current_memory_bytes
+                        .memory_bytes_peak
                         .load(std::sync::atomic::Ordering::Relaxed)
                         as usize,
                     wall_clock_ms: started_at.elapsed().as_millis() as u64,
@@ -943,9 +952,12 @@ where
     Task: Future<Output = T> + 'static,
     OnRuntimeError: FnOnce(std::io::Error) -> T + Send + 'static,
 {
+    let (finished_tx, finished_rx) = tokio::sync::oneshot::channel::<()>();
     let spawn_result = std::thread::Builder::new()
         .name("wasi-http-instance".to_string())
         .spawn(move || -> Result<T, std::io::Error> {
+            // Closing the channel on return or unwind wakes the joiner.
+            let _finished = finished_tx;
             if let Some(hook) = thread_start_hook {
                 hook();
             }
@@ -958,6 +970,7 @@ where
 
     match spawn_result {
         Ok(thread) => tokio::spawn(async move {
+            let _ = finished_rx.await;
             let result = match tokio::task::spawn_blocking(move || thread.join()).await {
                 Ok(Ok(result)) => result,
                 Ok(Err(_)) => Err(std::io::Error::other("dedicated wasi:http thread panicked")),
@@ -988,10 +1001,6 @@ pub struct RunningInstance {
     instance: Instance,
     store: Store<StoreState>,
     config: AppConfig,
-    #[cfg_attr(not(test), allow(dead_code))]
-    policy_counters: Arc<PolicyCounters>,
-    #[allow(dead_code)]
-    started_at: Instant,
 }
 
 #[derive(Debug, Clone)]
@@ -1124,7 +1133,7 @@ impl Drop for RunningInstance {
 
 impl RunningInstance {
     pub fn policy_counters(&self) -> Arc<PolicyCounters> {
-        self.policy_counters.clone()
+        self.store.data().policy_enforcer.counters.clone()
     }
 
     fn detect_execution_model(&mut self) -> ResolvedExecutionModel {

@@ -22,7 +22,7 @@ pub use policy_boundary::{
 
 const EPOCH_TICK_INTERVAL: Duration = Duration::from_millis(10);
 
-fn start_epoch_thread(engine: &Engine) {
+fn start_epoch_thread(engine: &Engine) -> Result<(), PlatformError> {
     let weak = engine.weak();
     std::thread::Builder::new()
         .name("wasmtime-epoch-ticker".to_string())
@@ -32,7 +32,10 @@ fn start_epoch_thread(engine: &Engine) {
                 engine.increment_epoch();
             }
         })
-        .expect("failed to spawn wasmtime epoch ticker thread");
+        .map_err(|e| {
+            PlatformError::runtime(format!("failed to spawn Wasmtime epoch ticker: {e}"))
+        })?;
+    Ok(())
 }
 
 /// High-level runtime handle shared across the node.
@@ -54,7 +57,7 @@ impl WasmRuntime {
         runtime: Option<&RuntimeSection>,
     ) -> Result<Self, PlatformError> {
         let engine = compiler::build_engine(runtime)?;
-        start_epoch_thread(&engine);
+        start_epoch_thread(&engine)?;
         Ok(WasmRuntime {
             engine: Arc::new(engine),
             artifact_hmac_key: None,

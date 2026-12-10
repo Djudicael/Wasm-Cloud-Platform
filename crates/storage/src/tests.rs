@@ -154,8 +154,20 @@ fn test_metrics_store() {
     assert_eq!(recent.len(), 1);
     assert_eq!(recent[0].request_count, 5);
 
+    let mut neighbour = bucket.clone();
+    neighbour.app_id.push_str(":v1");
+    store.write_metric_bucket(&neighbour).unwrap();
+    assert_eq!(
+        store
+            .load_recent_metrics("met-app", u64::MAX)
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(store.gc_metrics(u32::MAX).unwrap(), 0);
+
     let removed = store.prune_old_metrics(0).unwrap();
-    assert_eq!(removed, 1);
+    assert_eq!(removed, 2);
 
     let recent2 = store.load_recent_metrics("met-app", 5).unwrap();
     assert!(recent2.is_empty());
@@ -382,13 +394,42 @@ fn test_billing_sequence_recovery_is_exact_node_local() {
         store.write_billing_record(record).unwrap();
     }
 
+    let mut related = records[0].clone();
+    related.node_id.push_str(":secondary");
+    store.write_billing_record(&related).unwrap();
+    assert_eq!(
+        store.get_billing_records_for_node("node-1").unwrap().len(),
+        1
+    );
+
+    // Two nodes have sequence 7; a one-record page splits that tie.
+    for expected in [3, 7, 7, 11] {
+        let page = store.read_unexported_billing_records(1).unwrap();
+        assert_eq!(page.len(), 1);
+        assert_eq!(page[0].seq, expected);
+        let retry = store.read_unexported_billing_records(1).unwrap();
+        assert_eq!(retry[0].node_id, page[0].node_id);
+        store.acknowledge_billing_export(&page).unwrap();
+    }
+    assert!(store
+        .read_unexported_billing_records(10)
+        .unwrap()
+        .is_empty());
+    let mut next = records[0].clone();
+    next.seq = 8;
+    next.record_hash = "hash-node-1-8".into();
+    store.write_billing_record(&next).unwrap();
+    assert_eq!(store.read_unexported_billing_records(1).unwrap()[0].seq, 8);
+    store.set_billing_export_watermark(7).unwrap();
+    let migrated = store.read_unexported_billing_records(10).unwrap();
+    assert_eq!(migrated.iter().map(|r| r.seq).collect::<Vec<_>>(), [8, 11]);
     assert_eq!(store.get_billing_sequence().unwrap(), 11);
-    assert_eq!(store.get_billing_sequence_for_node("node-1").unwrap(), 7);
+    assert_eq!(store.get_billing_sequence_for_node("node-1").unwrap(), 8);
     assert_eq!(store.get_billing_sequence_for_node("prod-a").unwrap(), 11);
     assert_eq!(store.get_billing_sequence_for_node("edge-17").unwrap(), 3);
     assert_eq!(
         store.get_last_billing_hash_for_node("node-1").unwrap(),
-        "hash-node-1-7"
+        "hash-node-1-8"
     );
     assert_eq!(
         store.get_last_billing_hash_for_node("prod-a").unwrap(),

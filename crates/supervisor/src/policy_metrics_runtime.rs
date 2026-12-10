@@ -107,7 +107,7 @@ impl Supervisor {
             active_outbound_connections += i64::from(snapshot.active_outbound_connections);
             open_fds += i64::from(snapshot.open_fds);
             current_memory_bytes += snapshot.current_memory_bytes as i64;
-            current_table_elements += i64::from(snapshot.current_table_elements);
+            current_table_elements += snapshot.current_table_elements as i64;
             instance.last_policy_export = snapshot;
         }
 
@@ -201,7 +201,7 @@ impl Supervisor {
                 active_outbound_connections += i64::from(snapshot.active_outbound_connections);
                 open_fds += i64::from(snapshot.open_fds);
                 current_memory_bytes += snapshot.current_memory_bytes as i64;
-                current_table_elements += i64::from(snapshot.current_table_elements);
+                current_table_elements += snapshot.current_table_elements as i64;
             }
         }
 

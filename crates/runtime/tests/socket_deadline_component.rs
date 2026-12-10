@@ -55,6 +55,8 @@ async fn stalled(mode: &'static str, cli: bool) {
     let runtime = WasmRuntime::new().unwrap();
     let artifact = runtime.compile(&std::fs::read(fixture).unwrap()).unwrap();
     let mut config = AppConfig::default_for(AppId::new("deadline-probe", "v1"));
+    // Exercise the 30s socket deadline before the outer HTTP request expires.
+    config.request_timeout_ms = Some(60_000);
     config.fuel_quota = FuelQuota(2_000_000_000);
     config.policy = Some(PolicyConfig {
         network: Some(NetworkPolicyConfig {

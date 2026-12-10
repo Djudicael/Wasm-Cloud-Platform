@@ -58,6 +58,7 @@ Key storage concepts:
 - **Blocking async runtime** — Blocking store methods are called from async contexts, which blocks the Tokio runtime and can cause stalls across the system.
 - **Lossy overload behavior** — `BillingCollector::record` drops records when its bounded channel is full. It increments an internal counter and warns on the first and every thousandth drop, but the counter is not exposed through its public API.
 - **Unbounded memory usage** — `generate_tenant_billing_report` and `get_tenant_list` load ALL records into memory. For large deployments, this can cause out-of-memory conditions.
+- Billing export pages use numeric sequence order and track delivery independently for each node. A successful export advances its node checkpoints. A failure between delivery and checkpoint persistence can replay the batch. Existing databases import their legacy watermark for previously recorded node sequences. That watermark cannot identify records skipped by older exporters.
 - **Fixed-interval export retry** — a failed export leaves the watermark unchanged and is retried on the next interval, without backoff, jitter, or a dead-letter path.
 - **Shutdown completion cannot be awaited** — `BillingCollector::shutdown` asks the writer to flush buffered records, but it does not return the writer's join handle. The detached export loop has no shutdown API.
 

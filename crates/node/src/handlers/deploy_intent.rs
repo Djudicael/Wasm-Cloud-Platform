@@ -630,12 +630,9 @@ pub async fn ingest_remote_artifact(
         (expected_hash, bytes)
     };
 
-    let bytes = if let Some(existing) = store.load_raw_wasm(&expected_hash)? {
-        existing
-    } else {
+    if !store.raw_wasm_matches(&expected_hash, &bytes)? {
         store.save_raw_wasm(&expected_hash, &bytes)?;
-        bytes
-    };
+    }
 
     let target_node_ids: Vec<String> = store
         .list_cluster_nodes()?

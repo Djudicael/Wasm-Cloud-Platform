@@ -56,6 +56,8 @@ The runtime is built on top of [Wasmtime](https://wasmtime.dev/) and provides se
 
 ## HTTP request activity and idle retirement
 
+Each managed HTTP instance runs on a dedicated OS thread. The supervisor-side task waits asynchronously for that thread to finish before joining it, keeping Tokio blocking workers available for compilation and other work while guests serve requests.
+
 `PolicyCounters.http_activity` holds a shared
 `runtime::request_activity::RequestActivity`. Managed WASI HTTP P2/P3 adapters
 call `enable_http_serving()` and acquire a `RequestGuard` through `begin()`.
@@ -68,7 +70,7 @@ active count and updates `last_completed`.
 `is_idle()` is only a candidate check. `try_retire_if_idle()` shares the same
 mutex as `begin()`, atomically requiring zero active requests and sufficient
 completion-based idle time before fencing new admission. A retiring instance
-rejects new managed HTTP requests with503. Explicit `retire()` still allows
+rejects new managed HTTP requests with 503. Explicit `retire()` still allows
 operator/quota shutdown of active work. Supervisor removes the claimed instance
 under its pool write lock before completing shutdown.
 
@@ -83,6 +85,8 @@ The runtime now includes a repeatable Wasmtime load-review path for WSL/Linux:
 
 - probe: `cargo run -p runtime --example wasmtime_load_probe -- --scenario baseline`
 - full review: `bash scripts/run_wasmtime_load_review.sh`
+
+Use `--component <path>` to select an existing CLI component. Without that option the probe looks for the release build of `hello-axum` under `CARGO_TARGET_DIR` or the workspace target directory. Cache scenarios use a private temporary directory shared by the cold and warm engines for that run.
 
 The review uses the real `hello-axum` component, compares baseline vs cache vs pooling allocator scenarios, and records:
 

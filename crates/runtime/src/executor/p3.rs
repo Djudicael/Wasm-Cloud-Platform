@@ -38,7 +38,7 @@ pub(super) fn spawn(
         .map_err(|e| PlatformError::runtime(format!("P3 service contract error: {e}")))?;
     let pre = Arc::new(pre);
     let engine = prepared.engine.clone();
-    let config = prepared.config.clone();
+    let config = Arc::new(prepared.config.clone());
     let env = Arc::new(env);
     let policy = resolve_instance_policy(&config, addr.port())?;
     let counters = Arc::new(PolicyCounters::new());
@@ -101,7 +101,7 @@ pub(super) fn spawn(
                                         return Ok::<_, wasmtime::Error>(hyper::Response::builder().status(403).body(crate::request_activity::ActivityBody::new(Full::new(bytes::Bytes::new()), Some(activity)))?);
                                     }
                                     let names: Vec<_> = req.headers().keys().filter(|n| n.as_str().starts_with("x-trigger-")).cloned().collect(); for name in names { req.headers_mut().remove(name); }
-                                    let state = build_store_state(&config, env.as_ref().clone(), addr.port(), check, Some(counters))?;
+                                    let state = build_store_state(&config, &env, addr.port(), check, Some(counters))?;
                                     let mut store = Store::new(&engine, state);
                                     store.limiter(|s| &mut s.limiter);
                                     configure_async_request_store(&mut store, config.fuel_quota, config.request_timeout_ms)?;
@@ -185,7 +185,7 @@ fn stats(
             .http_fuel_consumed
             .load(std::sync::atomic::Ordering::Relaxed),
         ram_bytes: counters
-            .current_memory_bytes
+            .memory_bytes_peak
             .load(std::sync::atomic::Ordering::Relaxed) as usize,
         wall_clock_ms,
         trap,

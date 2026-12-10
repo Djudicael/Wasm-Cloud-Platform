@@ -238,21 +238,38 @@ impl MemoryLimiter {
         }
     }
 
-    fn record_memory_growth(&self, desired: u64) {
+    fn record_memory_growth(&self, delta: u64) {
         if let Some(counters) = self.policy_counters.as_ref() {
-            counters
+            let total = counters
                 .current_memory_bytes
-                .store(desired, std::sync::atomic::Ordering::Release);
-            PolicyEnforcer::update_peak_u64(&counters.memory_bytes_peak, desired);
+                .fetch_add(delta, std::sync::atomic::Ordering::Relaxed)
+                + delta;
+            PolicyEnforcer::update_peak_u64(&counters.memory_bytes_peak, total);
         }
     }
 
-    fn record_table_growth(&self, desired: u32) {
+    fn record_table_growth(&self, delta: u32) {
         if let Some(counters) = self.policy_counters.as_ref() {
-            counters
+            let delta = u64::from(delta);
+            let total = counters
                 .current_table_elements
-                .store(desired, std::sync::atomic::Ordering::Release);
-            PolicyEnforcer::update_peak_u32(&counters.table_elements_peak, desired);
+                .fetch_add(delta, std::sync::atomic::Ordering::Relaxed)
+                + delta;
+            PolicyEnforcer::update_peak_u64(&counters.table_elements_peak, total);
+        }
+    }
+}
+
+impl Drop for MemoryLimiter {
+    fn drop(&mut self) {
+        if let Some(counters) = &self.policy_counters {
+            counters
+                .current_memory_bytes
+                .fetch_sub(self.memory_used, std::sync::atomic::Ordering::Relaxed);
+            counters.current_table_elements.fetch_sub(
+                u64::from(self.table_elements),
+                std::sync::atomic::Ordering::Relaxed,
+            );
         }
     }
 }
@@ -262,16 +279,16 @@ impl ResourceLimiter for MemoryLimiter {
         &mut self,
         current: usize,
         desired: usize,
-        _maximum: Option<usize>,
+        maximum: Option<usize>,
     ) -> Result<bool, wasmtime::Error> {
         let delta = (desired as u64).saturating_sub(current as u64);
         let next_total = self.memory_used.saturating_add(delta);
-        if next_total > self.max_memory {
+        if maximum.is_some_and(|max| desired > max) || next_total > self.max_memory {
             self.record_memory_growth_denied();
             return Ok(false);
         }
         self.memory_used = next_total;
-        self.record_memory_growth(next_total);
+        self.record_memory_growth(delta);
         Ok(true)
     }
 
@@ -279,7 +296,7 @@ impl ResourceLimiter for MemoryLimiter {
         &mut self,
         current: usize,
         desired: usize,
-        _maximum: Option<usize>,
+        maximum: Option<usize>,
     ) -> Result<bool, wasmtime::Error> {
         let Ok(desired_u32) = u32::try_from(desired) else {
             self.record_table_growth_denied();
@@ -287,13 +304,14 @@ impl ResourceLimiter for MemoryLimiter {
         };
         let current_u32 = u32::try_from(current).unwrap_or(u32::MAX);
         let delta = desired_u32.saturating_sub(current_u32);
-        let next_total = self.table_elements.saturating_add(delta);
-        if next_total > self.max_table_elements {
+        if maximum.is_some_and(|max| desired > max)
+            || delta > self.max_table_elements - self.table_elements
+        {
             self.record_table_growth_denied();
             return Ok(false);
         }
-        self.table_elements = next_total;
-        self.record_table_growth(next_total);
+        self.table_elements += delta;
+        self.record_table_growth(delta);
         Ok(true)
     }
 }
@@ -384,6 +402,64 @@ mod tests {
                 .load(std::sync::atomic::Ordering::Relaxed),
             1
         );
+    }
+
+    #[test]
+    fn growth_past_declared_maximum_preserves_budget_for_other_resources() {
+        let mut limiter = MemoryLimiter::new(MemoryPages(2), ExtendedLimits::default(), None);
+        assert!(limiter.memory_growing(0, 65_536, Some(65_536)).unwrap());
+        assert!(!limiter
+            .memory_growing(65_536, 131_072, Some(65_536))
+            .unwrap());
+        assert!(limiter.memory_growing(0, 65_536, None).unwrap());
+        assert_eq!(limiter.current_memory(), 131_072);
+
+        assert!(limiter.table_growing(0, 1, Some(1)).unwrap());
+        assert!(!limiter.table_growing(1, 2, Some(1)).unwrap());
+        assert_eq!(limiter.current_table_elements(), 1);
+    }
+
+    #[test]
+    fn shared_gauges_track_live_stores_and_preserve_the_peak() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let counters = Arc::new(PolicyCounters::new());
+        let make_limiter = || {
+            MemoryLimiter::new(
+                MemoryPages(2),
+                ExtendedLimits::default(),
+                Some(counters.clone()),
+            )
+        };
+        let mut first = make_limiter();
+        let mut second = make_limiter();
+        for limiter in [&mut first, &mut second] {
+            assert!(limiter.memory_growing(0, 65536, None).unwrap());
+            assert!(limiter.table_growing(0, 8, None).unwrap());
+        }
+        assert_eq!(counters.current_memory_bytes.load(Relaxed), 131072);
+        assert_eq!(counters.current_table_elements.load(Relaxed), 16);
+        drop(first);
+        assert_eq!(counters.current_memory_bytes.load(Relaxed), 65536);
+        assert_eq!(counters.current_table_elements.load(Relaxed), 8);
+        drop(second);
+        assert_eq!(counters.current_memory_bytes.load(Relaxed), 0);
+        assert_eq!(counters.current_table_elements.load(Relaxed), 0);
+        assert_eq!(counters.memory_bytes_peak.load(Relaxed), 131072);
+        assert_eq!(counters.table_elements_peak.load(Relaxed), 16);
+    }
+
+    #[test]
+    fn aggregate_table_count_cannot_overflow() {
+        let mut limiter = MemoryLimiter::new(
+            MemoryPages(1),
+            ExtendedLimits {
+                max_table_elements: u32::MAX,
+                ..ExtendedLimits::default()
+            },
+            None,
+        );
+        assert!(limiter.table_growing(0, u32::MAX as usize, None).unwrap());
+        assert!(!limiter.table_growing(0, 1, None).unwrap());
     }
 
     #[test]

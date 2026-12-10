@@ -135,10 +135,10 @@ pub async fn export(store_path: &str, output_path: &str) -> Result<()> {
     std::fs::write(output_path, body.as_bytes())?;
 
     let last_seq = records.last().map(|r| r.seq).unwrap_or(0);
-    store.set_billing_export_watermark(last_seq)?;
+    store.acknowledge_billing_export(&records)?;
 
     println!(
-        "Exported {} billing records to {} (watermark: {})",
+        "Exported {} billing records to {} (last sequence in batch: {})",
         records.len(),
         output_path,
         last_seq

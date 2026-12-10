@@ -336,13 +336,13 @@ fn test_runtime_initialization_with_code_cache_directory() {
 
     let runtime = WasmRuntime::new_with_runtime_config(Some(&runtime_cfg))
         .expect("Failed to create WasmRuntime with cache directory");
-    assert!(Arc::strong_count(&runtime.engine) >= 1);
-    assert!(temp_dir.path().join("wasmtime-cache").exists());
+    let component = wat::parse_str("(component)").unwrap();
+    runtime.compile(&component).unwrap();
     assert!(temp_dir
         .path()
         .join("wasmtime-cache")
-        .join("wasmtime-cache-config.toml")
-        .exists());
+        .join("modules")
+        .is_dir());
 }
 
 #[test]
@@ -494,6 +494,39 @@ async fn test_dedicated_http_executor_stays_on_registered_thread() {
     assert_eq!(registered_thread, before_yield);
     assert_eq!(before_yield, after_yield);
     assert_ne!(registered_thread, thread::current().id());
+}
+
+#[test]
+fn live_http_instance_leaves_blocking_pool_available() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let (ready, started) = tokio::sync::oneshot::channel();
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        let instance = super::executor::spawn_dedicated_current_thread(
+            None,
+            move || async move {
+                ready.send(()).unwrap();
+                stopped.await.unwrap();
+            },
+            |e| panic!("instance failed: {e}"),
+        );
+        started.await.unwrap();
+        tokio::task::yield_now().await;
+        let worker = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            tokio::task::spawn_blocking(|| ()),
+        )
+        .await;
+        stop.send(()).unwrap();
+        instance.await.unwrap();
+        worker
+            .expect("a live guest must leave the blocking worker available")
+            .unwrap();
+    });
 }
 
 #[test]

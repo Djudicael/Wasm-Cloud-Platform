@@ -258,7 +258,7 @@ mod tests {
             }),
             ..Default::default()
         });
-        let mut state = super::super::build_store_state(&config, vec![], 8080, None, None).unwrap();
+        let mut state = super::super::build_store_state(&config, &[], 8080, None, None).unwrap();
         let pipe = MemoryOutputPipe::new(32);
         let output = state
             .table
@@ -314,7 +314,7 @@ mod tests {
     #[tokio::test]
     async fn tcp_stream_wrapper_covers_zeroes_blocking_writes_and_splice_in_place() {
         let config = AppConfig::default_for(AppId::new("meter", "v1"));
-        let mut state = super::super::build_store_state(&config, vec![], 8080, None, None).unwrap();
+        let mut state = super::super::build_store_state(&config, &[], 8080, None, None).unwrap();
         state.policy_enforcer.policy.network.max_egress_bytes = 8;
         let parent = state.table.push(42u32).unwrap();
         let pipe = MemoryOutputPipe::new(32);

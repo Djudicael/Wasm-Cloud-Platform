@@ -1,10 +1,12 @@
 use common::{config::RuntimeSection, error::PlatformError};
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::OnceLock;
 use wasmtime::component::Component;
-use wasmtime::{Cache, Config, Engine, InstanceAllocationStrategy, PoolingAllocationConfig};
+use wasmtime::{
+    Cache, CacheConfig, Config, Engine, InstanceAllocationStrategy, PoolingAllocationConfig,
+};
 
 const ARTIFACT_ENVELOPE_MAGIC: &[u8; 4] = b"WCPA";
 const ARTIFACT_MAC_LEN: usize = 32;
@@ -91,27 +93,12 @@ fn configure_code_cache(
         )?;
     }
 
-    let config_path = cache_dir_path.join("wasmtime-cache-config.toml");
-    let escaped_dir = cache_dir_path
-        .to_string_lossy()
-        .replace('\\', "\\\\")
-        .replace('"', "\\\"")
-        .replace('\n', "\\n")
-        .replace('\r', "\\r");
-    let config_body = format!("[cache]\ndirectory = \"{escaped_dir}\"\n");
-    std::fs::write(&config_path, config_body).map_err(|e| {
+    let mut cache_config = CacheConfig::new();
+    cache_config.with_directory(&cache_dir_path);
+    let cache = Cache::new(cache_config).map_err(|e| {
         PlatformError::runtime(format!(
-            "failed to write Wasmtime cache config {}: {}",
-            config_path.display(),
-            e
-        ))
-    })?;
-
-    let cache = Cache::from_file(Some(Path::new(&config_path))).map_err(|e| {
-        PlatformError::runtime(format!(
-            "failed to load Wasmtime cache config {}: {}",
-            config_path.display(),
-            e
+            "failed to initialize Wasmtime cache at {}: {e}",
+            cache_dir_path.display()
         ))
     })?;
     config.cache(Some(cache));

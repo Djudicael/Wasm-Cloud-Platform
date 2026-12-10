@@ -4,6 +4,11 @@ use common::billing::BillingRecord;
 use common::error::PlatformError;
 use redb::{ReadableDatabase, ReadableTable, ReadableTableMetadata};
 
+use std::collections::{BTreeMap, BTreeSet};
+
+const EXPORT_CHECKPOINTS: &str = "billing_export_checkpoints_v1";
+const EXPORT_WATERMARK: &str = "billing_export_watermark";
+
 impl Store {
     /// Bounded source scan under one read transaction. Refuse a larger source
     /// instead of returning incomplete usage/cost totals as complete.
@@ -207,15 +212,17 @@ impl Store {
             .map_err(PlatformError::storage_source)?;
 
         let mut records = Vec::new();
-        let prefix = format!("{}:", node_id);
-
-        for entry in table.iter().map_err(PlatformError::storage_source)? {
-            let (k, v) = entry.map_err(PlatformError::storage_source)?;
-            let key_str = k.value();
-            if key_str.starts_with(&prefix) {
-                let record: BillingRecord =
-                    serde_json::from_str(v.value()).map_err(PlatformError::storage_source)?;
-                records.push(record);
+        let prefix = format!("{node_id}:");
+        let end = format!("{node_id};");
+        for entry in table
+            .range(prefix.as_str()..end.as_str())
+            .map_err(PlatformError::storage_source)?
+        {
+            let (key, value) = entry.map_err(PlatformError::storage_source)?;
+            if Self::parse_billing_key(key.value()).is_some_and(|(owner, _)| owner == node_id) {
+                records.push(
+                    serde_json::from_str(value.value()).map_err(PlatformError::storage_source)?,
+                );
             }
         }
 
@@ -223,6 +230,13 @@ impl Store {
     }
 
     pub fn get_all_billing_records(&self) -> Result<Vec<BillingRecord>, PlatformError> {
+        self.billing_records_matching(|_| true)
+    }
+
+    fn billing_records_matching(
+        &self,
+        matches: impl Fn(&BillingRecord) -> bool,
+    ) -> Result<Vec<BillingRecord>, PlatformError> {
         let tx = self
             .db
             .begin_read()
@@ -237,7 +251,9 @@ impl Store {
             let (_, v) = entry.map_err(PlatformError::storage_source)?;
             let record: BillingRecord =
                 serde_json::from_str(v.value()).map_err(PlatformError::storage_source)?;
-            records.push(record);
+            if matches(&record) {
+                records.push(record);
+            }
         }
 
         Ok(records)
@@ -247,16 +263,165 @@ impl Store {
         &self,
         limit: usize,
     ) -> Result<Vec<BillingRecord>, PlatformError> {
-        let watermark = self.get_billing_export_watermark()?;
-        let all_records = self.get_all_billing_records()?;
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let (tx, checkpoints) = loop {
+            let tx = self
+                .db
+                .begin_read()
+                .map_err(PlatformError::storage_source)?;
+            let meta = tx
+                .open_table(crate::tables::SCHEMA_META)
+                .map_err(PlatformError::storage_source)?;
+            if let Some(raw) = meta
+                .get(EXPORT_CHECKPOINTS)
+                .map_err(PlatformError::storage_source)?
+            {
+                let checkpoints: BTreeMap<String, u64> =
+                    serde_json::from_str(raw.value()).map_err(PlatformError::storage_source)?;
+                break (tx, checkpoints);
+            }
+            drop(meta);
+            drop(tx);
+            self.initialize_billing_checkpoints()?;
+        };
+        let table = tx
+            .open_table(BILLING)
+            .map_err(PlatformError::storage_source)?;
+        // Decimal sequence suffixes have variable width in existing databases.
+        // Keep only the earliest page of keys, and decode only its records.
+        let mut page: BTreeSet<(u64, String)> = BTreeSet::new();
+        for row in table.iter().map_err(PlatformError::storage_source)? {
+            let (key, _) = row.map_err(PlatformError::storage_source)?;
+            let (node, seq) = Self::parse_billing_key(key.value())
+                .ok_or_else(|| PlatformError::storage("invalid billing record key"))?;
+            if checkpoints.get(node).is_some_and(|last| seq <= *last) {
+                continue;
+            }
+            if page.len() == limit {
+                if page
+                    .last()
+                    .is_some_and(|(last, owner)| (seq, node) >= (*last, owner.as_str()))
+                {
+                    continue;
+                }
+                page.pop_last();
+            }
+            page.insert((seq, node.to_owned()));
+        }
+        page.into_iter()
+            .map(|(seq, node)| {
+                let key = format!("{node}:{seq}");
+                let value = table
+                    .get(key.as_str())
+                    .map_err(PlatformError::storage_source)?
+                    .ok_or_else(|| {
+                        PlatformError::storage("billing record missing from read snapshot")
+                    })?;
+                let record: BillingRecord =
+                    serde_json::from_str(value.value()).map_err(PlatformError::storage_source)?;
+                if record.seq != seq || record.node_id != node {
+                    return Err(PlatformError::storage(
+                        "billing record identity differs from its key",
+                    ));
+                }
+                Ok(record)
+            })
+            .collect()
+    }
 
-        let unexported: Vec<BillingRecord> = all_records
-            .into_iter()
-            .filter(|r| r.seq > watermark)
-            .take(limit)
-            .collect();
+    fn initialize_billing_checkpoints(&self) -> Result<(), PlatformError> {
+        let tx = self
+            .db
+            .begin_write()
+            .map_err(PlatformError::storage_source)?;
+        {
+            let mut meta = tx
+                .open_table(crate::tables::SCHEMA_META)
+                .map_err(PlatformError::storage_source)?;
+            if meta
+                .get(EXPORT_CHECKPOINTS)
+                .map_err(PlatformError::storage_source)?
+                .is_some()
+            {
+                return Ok(());
+            }
+            let mut checkpoints: BTreeMap<String, u64> = BTreeMap::new();
+            if let Some(value) = meta
+                .get(EXPORT_WATERMARK)
+                .map_err(PlatformError::storage_source)?
+            {
+                let legacy = value
+                    .value()
+                    .parse::<u64>()
+                    .map_err(PlatformError::storage_source)?;
+                let table = tx
+                    .open_table(BILLING)
+                    .map_err(PlatformError::storage_source)?;
+                for row in table.iter().map_err(PlatformError::storage_source)? {
+                    let (key, _) = row.map_err(PlatformError::storage_source)?;
+                    let (node, seq) = Self::parse_billing_key(key.value())
+                        .ok_or_else(|| PlatformError::storage("invalid billing record key"))?;
+                    if seq <= legacy {
+                        let last = checkpoints.entry(node.to_owned()).or_default();
+                        *last = (*last).max(seq);
+                    }
+                }
+            }
+            let json =
+                serde_json::to_string(&checkpoints).map_err(PlatformError::storage_source)?;
+            meta.insert(EXPORT_CHECKPOINTS, json.as_str())
+                .map_err(PlatformError::storage_source)?;
+        }
+        tx.commit().map_err(PlatformError::storage_source)
+    }
 
-        Ok(unexported)
+    /// Acknowledge a successfully delivered page returned by read_unexported_billing_records.
+    pub fn acknowledge_billing_export(
+        &self,
+        records: &[BillingRecord],
+    ) -> Result<(), PlatformError> {
+        let tx = self
+            .db
+            .begin_write()
+            .map_err(PlatformError::storage_source)?;
+        {
+            let mut meta = tx
+                .open_table(crate::tables::SCHEMA_META)
+                .map_err(PlatformError::storage_source)?;
+            let mut checkpoints: BTreeMap<String, u64> = serde_json::from_str(
+                meta.get(EXPORT_CHECKPOINTS)
+                    .map_err(PlatformError::storage_source)?
+                    .ok_or_else(|| PlatformError::storage("billing export checkpoints missing"))?
+                    .value(),
+            )
+            .map_err(PlatformError::storage_source)?;
+            for record in records {
+                let last = checkpoints.entry(record.node_id.clone()).or_default();
+                *last = (*last).max(record.seq);
+            }
+            let json =
+                serde_json::to_string(&checkpoints).map_err(PlatformError::storage_source)?;
+            meta.insert(EXPORT_CHECKPOINTS, json.as_str())
+                .map_err(PlatformError::storage_source)?;
+            let previous = meta
+                .get(EXPORT_WATERMARK)
+                .map_err(PlatformError::storage_source)?
+                .map(|v| v.value().parse::<u64>())
+                .transpose()
+                .map_err(PlatformError::storage_source)?
+                .unwrap_or(0);
+            let watermark = checkpoints
+                .values()
+                .copied()
+                .max()
+                .unwrap_or(0)
+                .max(previous);
+            meta.insert(EXPORT_WATERMARK, watermark.to_string().as_str())
+                .map_err(PlatformError::storage_source)?;
+        }
+        tx.commit().map_err(PlatformError::storage_source)
     }
 
     pub fn get_billing_export_watermark(&self) -> Result<u64, PlatformError> {
@@ -267,14 +432,17 @@ impl Store {
         let table = tx
             .open_table(crate::tables::SCHEMA_META)
             .map_err(PlatformError::storage_source)?;
-
-        let val = match table.get("billing_export_watermark") {
-            Ok(Some(v)) => v.value().parse::<u64>().unwrap_or(0),
-            Ok(None) | Err(_) => 0,
-        };
-        Ok(val)
+        let watermark = table
+            .get(EXPORT_WATERMARK)
+            .map_err(PlatformError::storage_source)?
+            .map(|v| v.value().parse::<u64>())
+            .transpose()
+            .map_err(PlatformError::storage_source)?
+            .unwrap_or(0);
+        Ok(watermark)
     }
 
+    /// Explicitly reset the legacy global export position.
     pub fn set_billing_export_watermark(&self, seq: u64) -> Result<(), PlatformError> {
         let tx = self
             .db
@@ -285,7 +453,10 @@ impl Store {
                 .open_table(crate::tables::SCHEMA_META)
                 .map_err(PlatformError::storage_source)?;
             table
-                .insert("billing_export_watermark", seq.to_string().as_str())
+                .remove(EXPORT_CHECKPOINTS)
+                .map_err(PlatformError::storage_source)?;
+            table
+                .insert(EXPORT_WATERMARK, seq.to_string().as_str())
                 .map_err(PlatformError::storage_source)?;
         }
         tx.commit().map_err(PlatformError::storage_source)
@@ -297,26 +468,16 @@ impl Store {
         start_ms: u64,
         end_ms: u64,
     ) -> Result<Vec<BillingRecord>, PlatformError> {
-        let all_records = self.get_all_billing_records()?;
-        let filtered: Vec<BillingRecord> = all_records
-            .into_iter()
-            .filter(|r| {
-                r.tenant_id == tenant_id && r.timestamp_ms >= start_ms && r.timestamp_ms < end_ms
-            })
-            .collect();
-        Ok(filtered)
+        self.billing_records_matching(|r| {
+            r.tenant_id == tenant_id && r.timestamp_ms >= start_ms && r.timestamp_ms < end_ms
+        })
     }
 
     pub fn read_billing_records_for_app(
         &self,
         app_id: &str,
     ) -> Result<Vec<BillingRecord>, PlatformError> {
-        let all_records = self.get_all_billing_records()?;
-        let filtered: Vec<BillingRecord> = all_records
-            .into_iter()
-            .filter(|r| r.app_id == app_id)
-            .collect();
-        Ok(filtered)
+        self.billing_records_matching(|r| r.app_id == app_id)
     }
 
     pub fn read_all_billing_records(&self) -> Result<Vec<BillingRecord>, PlatformError> {

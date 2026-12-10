@@ -184,6 +184,8 @@ billing`; there are no separate `wasm_billing_*` Prometheus series. The
 `wasm_fuel_consumed_total` metric is useful for operations but does not replace
 the billing chain.
 
+The billing exporter and CLI advance a checkpoint for each node after delivering a batch. A crash between delivery and acknowledgement can deliver the same record again. Consumers can deduplicate by node ID and sequence number. Existing stores carry their legacy export watermark forward on the first export.
+
 #### eBPF metrics
 
 | Metric | Type | Description |

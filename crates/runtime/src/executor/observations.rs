@@ -49,7 +49,7 @@ pub(super) struct DeferredReport {
     sample: Arc<std::sync::Mutex<Option<HttpExecution>>>,
     status: Arc<std::sync::atomic::AtomicU16>,
     started: Instant,
-    completed: bool,
+    bridge_error: Option<&'static str>,
 }
 
 impl DeferredReport {
@@ -62,7 +62,7 @@ impl DeferredReport {
             sample: Arc::default(),
             status,
             started: Instant::now(),
-            completed: false,
+            bridge_error: Some("http_execution_cancelled"),
         }
     }
     pub fn capture(&self) -> HttpExecutionObserver {
@@ -73,8 +73,8 @@ impl DeferredReport {
             }
         })
     }
-    pub fn finish(&mut self) {
-        self.completed = true;
+    pub fn finish(&mut self, bridge_error: Option<&'static str>) {
+        self.bridge_error = bridge_error;
     }
 }
 
@@ -89,9 +89,7 @@ impl Drop for DeferredReport {
                     .as_millis()
                     .try_into()
                     .unwrap_or(u64::MAX);
-                if !self.completed && sample.error.is_none() {
-                    sample.error = Some("http_execution_cancelled");
-                }
+                sample.error = sample.error.or(self.bridge_error);
                 observer(sample);
             }
         }
