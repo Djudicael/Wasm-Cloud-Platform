@@ -391,10 +391,20 @@ pub async fn init(
                     let watchdog_metrics = metrics.clone();
                     let watchdog_dispatcher = dispatcher.clone();
                     let watchdog_config = config.clone();
-                    let watchdog_shutdown = shutdown_rx.clone();
+                    let mut watchdog_shutdown = shutdown_rx.clone();
                     let watchdog_state = runtime_state.clone();
                     let _watchdog_handle = tokio::spawn(async move {
-                        let result = consumer_handle.await;
+                        let mut consumer_handle = consumer_handle;
+                        let result = tokio::select! {
+                            biased;
+                            _ = watchdog_shutdown.wait_for(|stop| *stop) => None,
+                            result = &mut consumer_handle => Some(result),
+                        };
+                        let Some(result) = result else {
+                            consumer_handle.abort();
+                            let _ = consumer_handle.await;
+                            return;
+                        };
                         let reason = if result.is_err() {
                             "consumer_task_failed"
                         } else {

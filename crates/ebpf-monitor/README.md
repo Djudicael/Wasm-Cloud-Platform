@@ -66,6 +66,10 @@ and [local isolation validation](../../docs/local-memory-isolation.md).
 - enabled and optional: an unsupported kernel, missing privileges/BTF, rejected
   program, unavailable probe, or terminated consumer is reported as degraded
   and the supported userspace fallback starts.
+- An explicit shutdown stops ring-buffer polling without starting fallback.
+  During fallback, the monitor compares child PIDs across samples, including
+  children created by worker threads. A child born and reaped entirely between
+  samples is invisible to polling.
 - enabled and required: the same condition makes readiness fail. Production
   admission requires this mode because persistent WASI CLI connection cleanup
   relies on kernel events, while node-local mesh identity requires readable, live kernel gateway maps. A userspace monitoring fallback cannot authorize mesh callers.

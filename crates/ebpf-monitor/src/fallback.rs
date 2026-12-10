@@ -54,17 +54,20 @@ pub async fn run_fallback_monitor(
     metrics.mark_ebpf_fallback();
 
     let mut interval = time::interval(Duration::from_secs(config.sampling_period_secs));
+    interval.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+    let mut previous_children = std::collections::HashSet::new();
     let mut last_fd_count: u32 = 0;
     let mut consecutive_fd_increase: u32 = 0;
 
-    loop {
+    while !*shutdown.borrow() {
         tokio::select! {
             _ = interval.tick() => {},
-            _ = shutdown.changed() => {
-                if *shutdown.borrow() {
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() {
                     info!("eBPF fallback monitor shutting down");
                     return;
                 }
+                continue;
             }
         }
 
@@ -129,8 +132,11 @@ pub async fn run_fallback_monitor(
         // ── Child Process Monitoring ───────────────────────────────────
         // Check if any child processes have exited
         if let Ok(children) = get_child_pids(node_pid) {
-            for child_pid in children {
-                if !is_process_running(child_pid) {
+            let current: std::collections::HashSet<_> = children.into_iter().collect();
+            for &child_pid in previous_children.difference(&current) {
+                if std::fs::metadata(format!("/proc/{child_pid}/stat"))
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+                {
                     // Child process exited — dispatch event
                     // We can't determine the exit code or signal from
                     // userspace polling, so we use defaults.
@@ -150,6 +156,7 @@ pub async fn run_fallback_monitor(
                     );
                 }
             }
+            previous_children = current;
         }
 
         // ── Disk Stats (approximation) ─────────────────────────────────
@@ -157,6 +164,9 @@ pub async fn run_fallback_monitor(
         // aggregate stats from /proc/diskstats. We read them for
         // informational purposes but don't generate DiskSlowIo events
         // since we can't measure per-request latency.
+        if !tracing::enabled!(tracing::Level::DEBUG) {
+            continue;
+        }
         if let Ok(disk_stats) = read_disk_stats() {
             debug!(
                 reads = disk_stats.reads_completed,
@@ -226,31 +236,41 @@ fn count_fds(pid: u32) -> Result<u32, std::io::Error> {
     }
 }
 
-/// Check if a process is still running by checking `/proc/<pid>/stat`.
-fn is_process_running(pid: u32) -> bool {
-    let stat_path = format!("/proc/{}/stat", pid);
-    std::fs::metadata(&stat_path).is_ok()
-}
-
 /// Get child PIDs of a process by reading `/proc/<pid>/task/<tid>/children`.
 ///
 /// Falls back to scanning `/proc` for processes whose PPID matches.
 fn get_child_pids(pid: u32) -> Result<Vec<u32>, std::io::Error> {
-    // Method 1: Try /proc/<pid>/task/<pid>/children (Linux >= 3.5)
-    let children_path = format!("/proc/{}/task/{}/children", pid, pid);
-    if let Ok(content) = std::fs::read_to_string(&children_path) {
-        let pids: Vec<u32> = content
-            .split_whitespace()
-            .filter_map(|s| s.parse().ok())
-            .collect();
-        if !pids.is_empty() {
-            return Ok(pids);
+    // Each thread has its own children file. An empty successful scan is
+    // authoritative and common on a node running workloads in-process.
+    if let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) {
+        let mut children = Vec::new();
+        let mut complete = true;
+        for task in tasks {
+            let Ok(task) = task else {
+                complete = false;
+                break;
+            };
+            match std::fs::read_to_string(task.path().join("children")) {
+                Ok(content) => children.extend(
+                    content
+                        .split_whitespace()
+                        .filter_map(|s| s.parse::<u32>().ok()),
+                ),
+                Err(_) => {
+                    complete = false;
+                    break;
+                }
+            }
+        }
+        if complete {
+            return Ok(children);
         }
     }
 
     // Method 2: Scan /proc for processes whose PPID matches
     let mut children = Vec::new();
-    if let Ok(entries) = std::fs::read_dir("/proc") {
+    {
+        let entries = std::fs::read_dir("/proc")?;
         for entry in entries.flatten() {
             if let Ok(name) = entry.file_name().into_string() {
                 if let Ok(child_pid) = name.parse::<u32>() {
@@ -283,9 +303,7 @@ fn parse_ppid_from_stat(stat: &str) -> Option<u32> {
     let close_paren = stat.rfind(')')?;
     let rest = &stat[close_paren + 1..];
     // rest is: " state ppid ..."
-    let fields: Vec<&str> = rest.split_whitespace().collect();
-    // fields[0] = state, fields[1] = ppid
-    fields.get(1).and_then(|s| s.parse().ok())
+    rest.split_whitespace().nth(1)?.parse().ok()
 }
 
 /// Aggregate disk statistics parsed from `/proc/diskstats`.
@@ -398,22 +416,6 @@ mod tests {
     }
 
     #[test]
-    fn test_is_process_running_current() {
-        if cfg!(target_os = "linux") {
-            let pid = std::process::id();
-            assert!(is_process_running(pid));
-        }
-    }
-
-    #[test]
-    fn test_is_process_running_nonexistent() {
-        if cfg!(target_os = "linux") {
-            // PID 99999999 is very unlikely to exist
-            assert!(!is_process_running(99999999));
-        }
-    }
-
-    #[test]
     fn test_read_meminfo_on_linux() {
         if cfg!(target_os = "linux") {
             let result = read_meminfo();
@@ -456,17 +458,18 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
-    fn test_get_child_pids_current_process() {
-        if cfg!(target_os = "linux") {
-            let pid = std::process::id();
-            let result = get_child_pids(pid);
-            assert!(result.is_ok());
-            // The current process likely has no children in test mode
-            let children = result.unwrap();
-            // Just verify it doesn't panic and returns a valid vec
-            assert!(children.len() < 1000, "unreasonable number of children");
-        }
+    fn child_of_worker_thread_is_visible_until_reaped() {
+        let mut child = std::process::Command::new("cat")
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let observed = get_child_pids(std::process::id()).unwrap();
+        child.wait().unwrap();
+        assert!(observed.contains(&pid));
+        assert!(!get_child_pids(std::process::id()).unwrap().contains(&pid));
     }
 
     #[tokio::test]
@@ -507,8 +510,11 @@ mod tests {
         }
 
         // Signal shutdown
-        let _ = shutdown_tx.send(true);
-        handle.abort();
+        drop(shutdown_tx);
+        time::timeout(Duration::from_secs(2), handle)
+            .await
+            .unwrap()
+            .unwrap();
 
         // Verify metrics were updated (on Linux)
         if cfg!(target_os = "linux") {

@@ -671,14 +671,17 @@ impl ActionDispatcher {
             .observed_connections
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let selected: Vec<_> = rows
-            .iter()
-            .rev()
-            .filter(|v| v["app"] == app && v["timestampMs"].as_u64().is_some_and(|t| t >= since_ms))
-            .take(limit.min(128) + 1)
-            .cloned()
-            .collect();
-        serde_json::json!({"flows":selected.iter().take(limit.min(128)).collect::<Vec<_>>(),"truncated":selected.len()>limit.min(128),"retentionRecords":1024,"oldestRetainedAtMs":rows.front().and_then(|r|r["timestampMs"].as_u64()),"source":"ebpf-tcp-state-events","policyEvidence":"kernel observed an established connection; rejected pre-connect attempts have no TCP state event"})
+        let limit = limit.min(128);
+        let mut matches = rows.iter().rev().filter(|v| {
+            v["app"] == app && v["timestampMs"].as_u64().is_some_and(|t| t >= since_ms)
+        });
+        let flows = matches.by_ref().take(limit).cloned().collect();
+        let truncated = matches.next().is_some();
+        let oldest = rows.front().and_then(|r| r["timestampMs"].as_u64());
+        drop(rows);
+        let mut response = serde_json::json!({"truncated":truncated,"retentionRecords":1024,"oldestRetainedAtMs":oldest,"source":"ebpf-tcp-state-events","policyEvidence":"kernel observed an established connection; rejected pre-connect attempts have no TCP state event"});
+        response["flows"] = serde_json::Value::Array(flows);
+        response
     }
 
     /// Confirm the TID is still actively registered (and, if provided, still belongs to the

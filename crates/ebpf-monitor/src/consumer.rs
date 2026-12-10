@@ -390,13 +390,17 @@ mod ebpf_consumer {
         );
 
         let mut interval = tokio::time::interval(poll_interval);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut consecutive_errors = 0u32;
         let queue_capacity = action_tx.max_capacity();
         let mut queue_was_full = false;
         metrics.dispatch_queue_capacity.set(queue_capacity as i64);
 
         loop {
-            interval.tick().await;
+            tokio::select! {
+                _ = action_tx.closed() => return,
+                _ = interval.tick() => {}
+            }
 
             let mut events_this_tick = 0u32;
 
@@ -436,10 +440,11 @@ mod ebpf_consumer {
                 }
 
                 while let Some(item) = source.ring_buf.next() {
-                    let raw_bytes = item.as_ref();
-
-                    match parse_event(raw_bytes) {
+                    let parsed = parse_event(item.as_ref());
+                    drop(item);
+                    match parsed {
                         Ok(event) => {
+                            consecutive_errors = 0;
                             events_this_tick += 1;
                             let queue_depth = queue_capacity.saturating_sub(action_tx.capacity());
                             metrics.dispatch_queue_depth.set(queue_depth as i64);
@@ -488,11 +493,6 @@ mod ebpf_consumer {
                         }
                     }
                 }
-            }
-
-            // Reset error counter on successful ticks
-            if events_this_tick > 0 {
-                consecutive_errors = 0;
             }
 
             if events_this_tick > 0 {
