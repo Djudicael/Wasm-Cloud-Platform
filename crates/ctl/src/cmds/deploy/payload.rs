@@ -164,7 +164,11 @@ pub(super) fn build_policy_config(
         || args.policy_network_allowed_cidrs.is_some()
         || args.policy_network_denied_cidrs.is_some()
         || args.policy_network_max_outbound_connections.is_some()
-        || args.policy_network_max_egress_bytes.is_some();
+        || args.policy_network_max_egress_bytes.is_some()
+        || args.policy_network_max_egress_bytes_per_request.is_some()
+        || args.policy_network_egress_window_secs.is_some()
+        || args.policy_network_egress_drain_threshold_percent.is_some()
+        || args.policy_network_egress_drain_timeout_secs.is_some();
 
     let has_fs_overrides = args.policy_fs_max_open_fds.is_some()
         || args.policy_fs_max_write_bytes.is_some()
@@ -198,6 +202,18 @@ pub(super) fn build_policy_config(
             }
             if let Some(v) = args.policy_network_max_egress_bytes {
                 net.max_egress_bytes = Some(v);
+            }
+            if let Some(v) = args.policy_network_max_egress_bytes_per_request {
+                net.max_egress_bytes_per_request = Some(v);
+            }
+            if let Some(v) = args.policy_network_egress_window_secs {
+                net.egress_window_secs = Some(v);
+            }
+            if let Some(v) = args.policy_network_egress_drain_threshold_percent {
+                net.egress_drain_threshold_percent = Some(v);
+            }
+            if let Some(v) = args.policy_network_egress_drain_timeout_secs {
+                net.egress_drain_timeout_secs = Some(v);
             }
         }
 

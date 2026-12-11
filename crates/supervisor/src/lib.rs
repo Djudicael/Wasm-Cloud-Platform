@@ -109,6 +109,20 @@ pub enum SupervisorCommand {
         src_port: u16,
         dst_port: u16,
     },
+
+    /// Gracefully fence, hot-replace, and drain an instance approaching its
+    /// lifetime egress quota watermark.
+    DrainEgressInstance {
+        app_id: AppId,
+        instance_id: InstanceId,
+    },
+}
+
+pub(crate) struct EgressDrainHandle {
+    pub(crate) cancelled: Arc<std::sync::atomic::AtomicBool>,
+    pub(crate) cancel: Arc<tokio::sync::Notify>,
+    pub(crate) done: Arc<tokio::sync::Notify>,
+    pub(crate) finished: Arc<std::sync::atomic::AtomicBool>,
 }
 
 #[allow(clippy::type_complexity, clippy::too_many_arguments)]
@@ -167,6 +181,9 @@ pub struct Supervisor {
     /// eBPF namespace map for TID registration and identity resolution.
     /// Shared with the internal gateway.
     namespace_map: std::sync::RwLock<Option<Arc<ebpf_monitor::NamespaceMap>>>,
+
+    /// Active background graceful egress drains, indexed by app_id -> instance_id.
+    egress_drains: tokio::sync::Mutex<HashMap<String, HashMap<InstanceId, EgressDrainHandle>>>,
 }
 
 impl Supervisor {
@@ -233,6 +250,7 @@ impl Supervisor {
             command_tx,
             health_interval_rx: None,
             namespace_map: std::sync::RwLock::new(None),
+            egress_drains: tokio::sync::Mutex::new(HashMap::new()),
         })
     }
 

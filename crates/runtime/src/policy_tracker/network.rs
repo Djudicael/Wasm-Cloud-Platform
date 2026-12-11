@@ -160,70 +160,41 @@ impl PolicyEnforcer {
             .fetch_add(bytes, Ordering::Relaxed);
     }
 
-    /// Atomically check if egress data is allowed and record the bytes.
-    pub fn check_and_record_egress(&self, bytes: u64) -> Result<(), PolicyDenied> {
-        let limit = self.policy.network.max_egress_bytes;
-        if limit == 0 {
-            self.counters
-                .egress_bytes
-                .fetch_add(bytes, Ordering::Relaxed);
-            return Ok(());
-        }
-
-        loop {
-            let current = self.counters.egress_bytes.load(Ordering::Acquire);
-            if bytes > limit.saturating_sub(current) {
-                self.counters
-                    .egress_denied_total
-                    .fetch_add(1, Ordering::Relaxed);
-                return Err(PolicyDenied::EgressLimitExceeded {
-                    current,
-                    requested: bytes,
-                    limit,
-                });
-            }
-            let new_val = current + bytes;
-            if self
-                .counters
-                .egress_bytes
-                .compare_exchange(current, new_val, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-            {
-                break;
-            }
-        }
-
-        Ok(())
-    }
-
-    pub fn try_reserve_egress_up_to(&self, requested: u64) -> Result<u64, PolicyDenied> {
-        if requested == 0 {
-            return Ok(0);
-        }
-        let limit = self.policy.network.max_egress_bytes;
-        if limit == 0 {
-            self.counters
-                .egress_bytes
-                .fetch_add(requested, Ordering::AcqRel);
+    fn reserve_local_egress(&self, requested: u64, allow_partial: bool) -> Result<u64, PolicyDenied> {
+        let per_request_limit = self.policy.network.max_egress_bytes_per_request;
+        if per_request_limit == 0 {
             return Ok(requested);
         }
         loop {
-            let current = self.counters.egress_bytes.load(Ordering::Acquire);
-            let remaining = limit.saturating_sub(current);
-            if remaining == 0 {
-                self.counters
-                    .egress_denied_total
-                    .fetch_add(1, Ordering::Relaxed);
-                return Err(PolicyDenied::EgressLimitExceeded {
-                    current,
-                    requested,
-                    limit,
-                });
-            }
-            let grant = requested.min(remaining);
+            let current = self.local_egress_bytes.load(Ordering::Acquire);
+            let remaining = per_request_limit.saturating_sub(current);
+            let grant = if allow_partial {
+                if remaining == 0 {
+                    self.counters
+                        .egress_denied_total
+                        .fetch_add(1, Ordering::Relaxed);
+                    return Err(PolicyDenied::EgressLimitExceeded {
+                        current,
+                        requested,
+                        limit: per_request_limit,
+                    });
+                }
+                requested.min(remaining)
+            } else {
+                if requested > remaining {
+                    self.counters
+                        .egress_denied_total
+                        .fetch_add(1, Ordering::Relaxed);
+                    return Err(PolicyDenied::EgressLimitExceeded {
+                        current,
+                        requested,
+                        limit: per_request_limit,
+                    });
+                }
+                requested
+            };
             if self
-                .counters
-                .egress_bytes
+                .local_egress_bytes
                 .compare_exchange(
                     current,
                     current + grant,
@@ -233,6 +204,115 @@ impl PolicyEnforcer {
                 .is_ok()
             {
                 return Ok(grant);
+            }
+        }
+    }
+
+    fn release_local_egress(&self, bytes: u64) {
+        if bytes > 0 && self.policy.network.max_egress_bytes_per_request > 0 {
+            self.local_egress_bytes.fetch_sub(bytes, Ordering::AcqRel);
+        }
+    }
+
+    fn reserve_instance_egress(
+        &self,
+        requested: u64,
+        allow_partial: bool,
+    ) -> Result<u64, PolicyDenied> {
+        let limit = self.policy.network.max_egress_bytes;
+        if limit == 0 {
+            self.counters
+                .egress_bytes
+                .fetch_add(requested, Ordering::AcqRel);
+            return Ok(requested);
+        }
+
+        let window_secs = self.policy.network.egress_window_secs;
+        if window_secs > 0 {
+            return self
+                .counters
+                .reserve_window_egress(window_secs, limit, requested, allow_partial)
+                .map_err(|current| {
+                    self.counters
+                        .egress_denied_total
+                        .fetch_add(1, Ordering::Relaxed);
+                    PolicyDenied::EgressLimitExceeded {
+                        current,
+                        requested,
+                        limit,
+                    }
+                });
+        }
+
+        loop {
+            let current = self.counters.egress_bytes.load(Ordering::Acquire);
+            let remaining = limit.saturating_sub(current);
+            let grant = if allow_partial {
+                if remaining == 0 {
+                    self.counters
+                        .egress_denied_total
+                        .fetch_add(1, Ordering::Relaxed);
+                    return Err(PolicyDenied::EgressLimitExceeded {
+                        current,
+                        requested,
+                        limit,
+                    });
+                }
+                requested.min(remaining)
+            } else {
+                if requested > remaining {
+                    self.counters
+                        .egress_denied_total
+                        .fetch_add(1, Ordering::Relaxed);
+                    return Err(PolicyDenied::EgressLimitExceeded {
+                        current,
+                        requested,
+                        limit,
+                    });
+                }
+                requested
+            };
+            let new_val = current + grant;
+            if self
+                .counters
+                .egress_bytes
+                .compare_exchange(current, new_val, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                self.counters.maybe_trigger_egress_drain(new_val);
+                return Ok(grant);
+            }
+        }
+    }
+
+    /// Atomically check if egress data is allowed and record the bytes.
+    pub fn check_and_record_egress(&self, bytes: u64) -> Result<(), PolicyDenied> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        self.reserve_local_egress(bytes, false)?;
+        if let Err(denied) = self.reserve_instance_egress(bytes, false) {
+            self.release_local_egress(bytes);
+            return Err(denied);
+        }
+        Ok(())
+    }
+
+    pub fn try_reserve_egress_up_to(&self, requested: u64) -> Result<u64, PolicyDenied> {
+        if requested == 0 {
+            return Ok(0);
+        }
+        let local_grant = self.reserve_local_egress(requested, true)?;
+        match self.reserve_instance_egress(local_grant, true) {
+            Ok(instance_grant) => {
+                if instance_grant < local_grant {
+                    self.release_local_egress(local_grant - instance_grant);
+                }
+                Ok(instance_grant)
+            }
+            Err(denied) => {
+                self.release_local_egress(local_grant);
+                Err(denied)
             }
         }
     }

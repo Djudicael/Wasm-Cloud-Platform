@@ -1,6 +1,7 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 #[derive(Debug, Default)]
 struct HostManagedTcpCloses {
@@ -11,6 +12,66 @@ struct HostManagedTcpCloses {
 
 // Bound retained close-event ownership even when the kernel consumer stalls.
 const MAX_PENDING_HOST_TCP_CLOSES: usize = 65_536;
+
+#[derive(Debug, Default)]
+struct EgressWindow {
+    buckets: VecDeque<(u64, u64)>,
+    total: u64,
+}
+
+impl EgressWindow {
+    fn bucket_ms(window_secs: u64) -> u64 {
+        if window_secs <= 10 {
+            50
+        } else if window_secs <= 600 {
+            500
+        } else {
+            1_000
+        }
+    }
+
+    fn prune(&mut self, now_ms: u64, window_ms: u64) {
+        while let Some(&(ts_ms, bytes)) = self.buckets.front() {
+            if ts_ms.saturating_add(window_ms) <= now_ms {
+                self.buckets.pop_front();
+                self.total = self.total.saturating_sub(bytes);
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn record(&mut self, now_ms: u64, bucket_ms: u64, bytes: u64) {
+        if bytes == 0 {
+            return;
+        }
+        let slot = (now_ms / bucket_ms) * bucket_ms;
+        if let Some((last_slot, last_bytes)) = self.buckets.back_mut() {
+            if *last_slot == slot {
+                *last_bytes = last_bytes.saturating_add(bytes);
+                self.total = self.total.saturating_add(bytes);
+                return;
+            }
+        }
+        self.buckets.push_back((slot, bytes));
+        self.total = self.total.saturating_add(bytes);
+    }
+}
+
+struct EgressDrainHook(Mutex<Option<Arc<dyn Fn() + Send + Sync>>>);
+
+impl Default for EgressDrainHook {
+    fn default() -> Self {
+        Self(Mutex::new(None))
+    }
+}
+
+impl std::fmt::Debug for EgressDrainHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let installed = self.0.lock().map(|g| g.is_some()).unwrap_or(false);
+        f.debug_tuple("EgressDrainHook").field(&installed).finish()
+    }
+}
 
 /// Atomic counters for a single instance's policy enforcement.
 /// Shared between the WASI host functions and the metrics exporter.
@@ -25,6 +86,11 @@ pub struct PolicyCounters {
     pub outbound_connections_active: AtomicU32,
     pub outbound_connections_total: AtomicU64,
     pub egress_bytes: AtomicU64,
+    egress_origin: Instant,
+    egress_window: Mutex<EgressWindow>,
+    egress_drain_threshold: AtomicU64,
+    egress_drain_triggered: AtomicBool,
+    egress_drain_hook: EgressDrainHook,
     pub io_connect_timeouts: AtomicU64,
     pub io_read_timeouts: AtomicU64,
     pub io_write_timeouts: AtomicU64,
@@ -74,6 +140,11 @@ impl PolicyCounters {
             outbound_connections_active: AtomicU32::new(0),
             outbound_connections_total: AtomicU64::new(0),
             egress_bytes: AtomicU64::new(0),
+            egress_origin: Instant::now(),
+            egress_window: Mutex::new(EgressWindow::default()),
+            egress_drain_threshold: AtomicU64::new(0),
+            egress_drain_triggered: AtomicBool::new(false),
+            egress_drain_hook: EgressDrainHook::default(),
             io_connect_timeouts: AtomicU64::new(0),
             io_read_timeouts: AtomicU64::new(0),
             io_write_timeouts: AtomicU64::new(0),
@@ -169,6 +240,101 @@ impl PolicyCounters {
         }
         state.pending -= 1;
         true
+    }
+
+    /// Install a one-shot callback invoked the first time cumulative lifetime
+    /// `egress_bytes` reaches or exceeds `threshold_bytes`.
+    pub fn set_egress_drain_hook<F>(&self, threshold_bytes: u64, hook: F)
+    where
+        F: Fn() + Send + Sync + 'static,
+    {
+        if threshold_bytes == 0 {
+            return;
+        }
+        if let Ok(mut slot) = self.egress_drain_hook.0.lock() {
+            *slot = Some(Arc::new(hook));
+        }
+        self.egress_drain_threshold
+            .store(threshold_bytes, Ordering::Release);
+        let current = self.egress_bytes.load(Ordering::Acquire);
+        if current >= threshold_bytes {
+            self.maybe_trigger_egress_drain(current);
+        }
+    }
+
+    pub fn egress_drain_triggered(&self) -> bool {
+        self.egress_drain_triggered.load(Ordering::Acquire)
+    }
+
+    pub(super) fn maybe_trigger_egress_drain(&self, current_egress_bytes: u64) {
+        let threshold = self.egress_drain_threshold.load(Ordering::Acquire);
+        if threshold == 0 || current_egress_bytes < threshold {
+            return;
+        }
+        if self.egress_drain_triggered.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let hook = self
+            .egress_drain_hook
+            .0
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone());
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
+    /// Current bytes recorded within the rolling `window_secs` window.
+    pub fn window_egress_bytes(&self, window_secs: u64) -> u64 {
+        if window_secs == 0 {
+            return self.egress_bytes.load(Ordering::Acquire);
+        }
+        let now_ms = self.egress_origin.elapsed().as_millis() as u64;
+        let window_ms = window_secs.saturating_mul(1_000);
+        if let Ok(mut window) = self.egress_window.lock() {
+            window.prune(now_ms, window_ms);
+            window.total
+        } else {
+            0
+        }
+    }
+
+    /// Reserve egress bytes within a rolling time window.
+    /// Always increments cumulative `egress_bytes` on success so lifetime metrics
+    /// stay monotonic.
+    pub(super) fn reserve_window_egress(
+        &self,
+        window_secs: u64,
+        limit: u64,
+        requested: u64,
+        allow_partial: bool,
+    ) -> Result<u64, u64> {
+        let now_ms = self.egress_origin.elapsed().as_millis() as u64;
+        let window_ms = window_secs.saturating_mul(1_000);
+        let bucket_ms = EgressWindow::bucket_ms(window_secs);
+        let mut window = self
+            .egress_window
+            .lock()
+            .expect("egress sliding window lock");
+        window.prune(now_ms, window_ms);
+        let current = window.total;
+        let remaining = limit.saturating_sub(current);
+        let grant = if allow_partial {
+            if remaining == 0 {
+                return Err(current);
+            }
+            requested.min(remaining)
+        } else {
+            if requested > remaining {
+                return Err(current);
+            }
+            requested
+        };
+        window.record(now_ms, bucket_ms, grant);
+        drop(window);
+        self.egress_bytes.fetch_add(grant, Ordering::AcqRel);
+        Ok(grant)
     }
 }
 

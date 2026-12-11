@@ -437,3 +437,55 @@ fn extended_limits_survive_manifest_config_and_export_round_trip() {
         10000
     );
 }
+
+#[test]
+fn egress_window_and_drain_policy_round_trip_through_manifest() {
+    let window_toml = r#"
+[app]
+name = "worker"
+version = "v1"
+namespace = "agents"
+
+[policy.network]
+profile = "mesh-only"
+max_egress_bytes = 67108864
+max_egress_bytes_per_request = 8388608
+egress_window_secs = 60
+"#;
+    let manifest: DeployManifest = toml::from_str(window_toml).unwrap();
+    let cfg = manifest.to_app_config();
+    let resolved = cfg.policy.as_ref().unwrap().resolve(8080).unwrap();
+    assert_eq!(resolved.network.max_egress_bytes, 67_108_864);
+    assert_eq!(resolved.network.max_egress_bytes_per_request, 8_388_608);
+    assert_eq!(resolved.network.egress_window_secs, 60);
+    let exported = super::conversion::manifest_from_config(&cfg, None, &[]);
+    let encoded = toml::to_string(&exported).unwrap();
+    let decoded: DeployManifest = toml::from_str(&encoded).unwrap();
+    assert_eq!(decoded.to_app_config().policy, cfg.policy);
+
+    let drain_toml = r#"
+[app]
+name = "worker"
+version = "v1"
+namespace = "agents"
+
+[policy.network]
+profile = "mesh-only"
+max_egress_bytes = 67108864
+egress_drain_threshold_percent = 75
+egress_drain_timeout_secs = 45
+"#;
+    let manifest: DeployManifest = toml::from_str(drain_toml).unwrap();
+    let cfg = manifest.to_app_config();
+    let resolved = cfg.policy.as_ref().unwrap().resolve(8080).unwrap();
+    assert_eq!(resolved.network.egress_drain_threshold_percent, Some(75));
+    assert_eq!(resolved.network.egress_drain_timeout_secs, Some(45));
+    assert_eq!(
+        resolved.network.egress_drain_threshold_bytes(),
+        Some(50_331_648)
+    );
+    let exported = super::conversion::manifest_from_config(&cfg, None, &[]);
+    let encoded = toml::to_string(&exported).unwrap();
+    let decoded: DeployManifest = toml::from_str(&encoded).unwrap();
+    assert_eq!(decoded.to_app_config().policy, cfg.policy);
+}

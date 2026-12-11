@@ -73,6 +73,22 @@ pub(crate) fn start_command_loop(supervisor: Arc<Supervisor>) {
                 } => {
                     release_outbound_connection(&supervisor, tid, src_port, dst_port).await;
                 }
+                SupervisorCommand::DrainEgressInstance {
+                    app_id,
+                    instance_id,
+                } => {
+                    let sup = supervisor.clone();
+                    tokio::spawn(async move {
+                        if let Err(e) = sup.drain_egress_instance(&app_id, &instance_id).await {
+                            warn!(
+                                app = %app_id.0,
+                                instance = %instance_id.0,
+                                error = %e,
+                                "automatic egress drain failed"
+                            );
+                        }
+                    });
+                }
             }
         }
         warn!("supervisor command loop exited - no more senders");
@@ -236,6 +252,7 @@ pub(crate) async fn prune_idle_instances(supervisor: &Supervisor, idle_threshold
 
 pub(crate) async fn shutdown_all(supervisor: &Supervisor, timeout: Duration) {
     tracing::info!("shutting down all instances");
+    supervisor.cancel_and_await_egress_drains(None).await;
 
     let app_ids = supervisor.list_app_ids().await;
     for app_id in app_ids {

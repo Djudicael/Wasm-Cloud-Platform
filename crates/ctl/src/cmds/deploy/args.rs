@@ -139,6 +139,22 @@ pub struct DeployArgs {
     #[arg(long)]
     pub policy_network_max_egress_bytes: Option<u64>,
 
+    /// Max egress bytes per single incoming request (0 = unlimited)
+    #[arg(long)]
+    pub policy_network_max_egress_bytes_per_request: Option<u64>,
+
+    /// Sliding window duration in seconds for max_egress_bytes (0 = instance lifetime)
+    #[arg(long)]
+    pub policy_network_egress_window_secs: Option<u64>,
+
+    /// Soft watermark percentage (1..=99) of lifetime max_egress_bytes for automatic graceful drain
+    #[arg(long)]
+    pub policy_network_egress_drain_threshold_percent: Option<u8>,
+
+    /// Max seconds to wait for in-flight requests during automatic egress drain
+    #[arg(long)]
+    pub policy_network_egress_drain_timeout_secs: Option<u64>,
+
     /// Max open file descriptors
     #[arg(long)]
     pub policy_fs_max_open_fds: Option<u32>,

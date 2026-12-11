@@ -1339,3 +1339,249 @@ async fn restore_from_storage_recompiles_verified_raw_wasm_after_hmac_key_rotati
     );
     assert!(supervisor_tampered.restore_from_storage().await.is_err());
 }
+
+#[tokio::test]
+async fn test_drain_egress_instance_fences_routing_preserves_inflight_and_shuts_down_on_completion()
+{
+    let bind_ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let port = 32131;
+    let addr = std::net::SocketAddr::new(bind_ip, port);
+    let app_id = AppId::new("egress-drain-app", "v1");
+    let instance_id = common::types::InstanceId::new();
+
+    let (supervisor, port_alloc, upstream_registry, service_registry) =
+        make_test_supervisor(bind_ip, port, port).await;
+
+    let runtime = runtime::WasmRuntime::new().unwrap();
+    let prepared = minimal_prepared_module(&runtime, &app_id);
+
+    let listener = TcpListener::bind(addr).await.unwrap();
+    let allocated_port = port_alloc.allocate().unwrap();
+    assert_eq!(allocated_port, port);
+
+    let (shutdown_tx, mut shutdown_rx) = oneshot::channel();
+    let task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = &mut shutdown_rx => break,
+                accepted = listener.accept() => {
+                    if let Ok((mut sock, _)) = accepted {
+                        use tokio::io::AsyncWriteExt;
+                        let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n").await;
+                    }
+                }
+            }
+        }
+        dummy_stats()
+    });
+
+    let counters = Arc::new(runtime::policy_tracker::PolicyCounters::new());
+    counters.http_activity.enable_http_serving();
+    let inflight_guard = counters.http_activity.begin().unwrap();
+    counters
+        .egress_bytes
+        .store(750, std::sync::atomic::Ordering::Release);
+
+    upstream_registry
+        .add(
+            &app_id,
+            proxy::upstream::UpstreamEndpoint { addr, h2c: false },
+        )
+        .await;
+    service_registry.register(&app_id, addr).await;
+    service_registry
+        .bind_source_port(port, app_id.clone())
+        .await;
+
+    let mut cfg = common::types::AppConfig::default_for(app_id.clone());
+    cfg.max_instances = 1;
+    cfg.policy = Some(common::policy::PolicyConfig {
+        network: Some(common::policy::NetworkPolicyConfig {
+            max_egress_bytes: Some(1000),
+            egress_drain_threshold_percent: Some(75),
+            egress_drain_timeout_secs: Some(10),
+            ..common::policy::NetworkPolicyConfig::default()
+        }),
+        filesystem: None,
+    });
+    supervisor
+        .store
+        .save_meta(&format!("control-desired-instances:{}", app_id.0), "0")
+        .unwrap();
+
+    {
+        let mut pools = supervisor.pools.write().await;
+        pools.insert(
+            app_id.0.clone(),
+            InstancePool {
+                config: cfg,
+                prepared,
+                instances: vec![ManagedInstance {
+                    id: instance_id.clone(),
+                    app_id: app_id.clone(),
+                    addr,
+                    state: common::types::InstanceState::Ready { addr },
+                    spawned_at: Instant::now(),
+                    last_request_at: Instant::now(),
+                    request_count: 1,
+                    task: Some(task),
+                    shutdown_tx: Some(shutdown_tx),
+                    billing_info: BillingInfo {
+                        tenant_id: "tenant-a".to_string(),
+                        fuel_quota: 100,
+                        ram_bytes: 2048,
+                    },
+                    tid: None,
+                    policy_counters: Some(counters.clone()),
+                    last_policy_export: PolicyCounterSnapshot::default(),
+                    trigger_handle: None,
+                }],
+            },
+        );
+    }
+
+    assert!(supervisor
+        .drain_egress_instance(&app_id, &instance_id)
+        .await
+        .unwrap());
+    assert!(!supervisor
+        .drain_egress_instance(&app_id, &instance_id)
+        .await
+        .unwrap());
+
+    assert_eq!(upstream_registry.count(&app_id).await, 0);
+    assert!(service_registry
+        .resolve("default", "egress-drain-app")
+        .await
+        .is_none());
+    assert!(counters.http_activity.begin().is_none());
+
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert!(
+        tokio::net::TcpStream::connect(addr).await.is_ok(),
+        "draining instance must stay alive while in-flight HTTP request is active"
+    );
+    assert!(port_alloc.allocate().is_err());
+
+    drop(inflight_guard);
+    let mut released = false;
+    for _ in 0..40 {
+        if port_alloc.allocate().is_ok() {
+            released = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        released,
+        "draining instance should shut down promptly and release its port once in-flight work finishes"
+    );
+}
+
+#[tokio::test]
+async fn test_undeploy_app_cancels_and_awaits_active_egress_drain() {
+    let bind_ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let port = 32132;
+    let addr = std::net::SocketAddr::new(bind_ip, port);
+    let app_id = AppId::new("egress-undeploy-app", "v1");
+    let instance_id = common::types::InstanceId::new();
+
+    let (supervisor, port_alloc, upstream_registry, service_registry) =
+        make_test_supervisor(bind_ip, port, port).await;
+
+    let runtime = runtime::WasmRuntime::new().unwrap();
+    let prepared = minimal_prepared_module(&runtime, &app_id);
+
+    let listener = TcpListener::bind(addr).await.unwrap();
+    let allocated_port = port_alloc.allocate().unwrap();
+    assert_eq!(allocated_port, port);
+
+    let (shutdown_tx, mut shutdown_rx) = oneshot::channel();
+    let task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = &mut shutdown_rx => break,
+                accepted = listener.accept() => {
+                    if let Ok((mut sock, _)) = accepted {
+                        use tokio::io::AsyncWriteExt;
+                        let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n").await;
+                    }
+                }
+            }
+        }
+        dummy_stats()
+    });
+
+    let counters = Arc::new(runtime::policy_tracker::PolicyCounters::new());
+    counters.http_activity.enable_http_serving();
+    let _held_inflight = counters.http_activity.begin().unwrap();
+    counters
+        .egress_bytes
+        .store(800, std::sync::atomic::Ordering::Release);
+
+    upstream_registry
+        .add(
+            &app_id,
+            proxy::upstream::UpstreamEndpoint { addr, h2c: false },
+        )
+        .await;
+    service_registry.register(&app_id, addr).await;
+
+    let mut cfg = common::types::AppConfig::default_for(app_id.clone());
+    cfg.max_instances = 1;
+    cfg.policy = Some(common::policy::PolicyConfig {
+        network: Some(common::policy::NetworkPolicyConfig {
+            max_egress_bytes: Some(1000),
+            egress_drain_threshold_percent: Some(75),
+            egress_drain_timeout_secs: Some(60),
+            ..common::policy::NetworkPolicyConfig::default()
+        }),
+        filesystem: None,
+    });
+    supervisor
+        .store
+        .save_meta(&format!("control-desired-instances:{}", app_id.0), "0")
+        .unwrap();
+
+    {
+        let mut pools = supervisor.pools.write().await;
+        pools.insert(
+            app_id.0.clone(),
+            InstancePool {
+                config: cfg,
+                prepared,
+                instances: vec![ManagedInstance {
+                    id: instance_id.clone(),
+                    app_id: app_id.clone(),
+                    addr,
+                    state: common::types::InstanceState::Ready { addr },
+                    spawned_at: Instant::now(),
+                    last_request_at: Instant::now(),
+                    request_count: 1,
+                    task: Some(task),
+                    shutdown_tx: Some(shutdown_tx),
+                    billing_info: BillingInfo {
+                        tenant_id: "tenant-a".to_string(),
+                        fuel_quota: 100,
+                        ram_bytes: 2048,
+                    },
+                    tid: None,
+                    policy_counters: Some(counters),
+                    last_policy_export: PolicyCounterSnapshot::default(),
+                    trigger_handle: None,
+                }],
+            },
+        );
+    }
+
+    assert!(supervisor
+        .drain_egress_instance(&app_id, &instance_id)
+        .await
+        .unwrap());
+
+    tokio::time::timeout(Duration::from_secs(3), supervisor.undeploy_app(&app_id))
+        .await
+        .expect("undeploy should cancel active egress drain promptly")
+        .unwrap();
+    assert!(port_alloc.allocate().is_ok());
+}

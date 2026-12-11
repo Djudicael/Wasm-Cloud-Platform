@@ -47,7 +47,7 @@ impl Supervisor {
         });
     }
 
-    async fn health_tick(&self) -> Result<(), PlatformError> {
+    async fn health_tick(self: &Arc<Self>) -> Result<(), PlatformError> {
         if let Some(policy_metrics) = self
             .policy_metrics
             .read()
@@ -133,6 +133,7 @@ impl Supervisor {
             }
         }
 
+        self.sweep_egress_drain_candidates().await;
         self.reap_finished_shutdowns().await;
         for app in self.store.list_deployed_apps()? {
             if let Some(desired) = self

@@ -11,6 +11,10 @@ pub use network_profiles::{
     NetworkAdmissionConfig, NetworkProfile,
 };
 
+fn is_zero_u64(value: &u64) -> bool {
+    *value == 0
+}
+
 /// Network policy for a single Wasm app instance.
 /// Enforced at the WASI host layer before any network operation.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -44,7 +48,27 @@ pub struct NetworkPolicy {
     pub max_outbound_connections: u32,
 
     /// Maximum total egress bytes (0 = unlimited).
+    /// When `egress_window_secs > 0`, this cap applies per rolling window;
+    /// otherwise it applies to the cumulative lifetime of the instance.
     pub max_egress_bytes: u64,
+
+    /// Maximum egress bytes per single incoming request / store execution (0 = unlimited).
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub max_egress_bytes_per_request: u64,
+
+    /// Sliding window duration in seconds for `max_egress_bytes` (0 = cumulative instance lifetime).
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub egress_window_secs: u64,
+
+    /// Optional soft watermark percentage (1..=99) of lifetime `max_egress_bytes`
+    /// that triggers automatic graceful instance drain and hot-replacement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub egress_drain_threshold_percent: Option<u8>,
+
+    /// Optional maximum seconds to wait for in-flight requests to drain during
+    /// automatic egress drain (requires `egress_drain_threshold_percent`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub egress_drain_timeout_secs: Option<u64>,
 
     /// Ports the app is allowed to bind to.
     /// Normally just one: the pre-bound port from the Supervisor.
@@ -68,9 +92,80 @@ impl Default for NetworkPolicy {
             denied_cidrs: Vec::new(),
             max_outbound_connections: 100,
             max_egress_bytes: 0,            // unlimited by default
+            max_egress_bytes_per_request: 0,
+            egress_window_secs: 0,
+            egress_drain_threshold_percent: None,
+            egress_drain_timeout_secs: None,
             allowed_bind_ports: Vec::new(), // populated at spawn time
             allow_inbound: true,
         }
+    }
+}
+
+impl NetworkPolicy {
+    pub const MAX_EGRESS_WINDOW_SECS: u64 = 86_400;
+    pub const MAX_EGRESS_DRAIN_TIMEOUT_SECS: u64 = 3_600;
+
+    /// Soft byte watermark for automatic graceful drain on lifetime egress budgets.
+    pub fn egress_drain_threshold_bytes(&self) -> Option<u64> {
+        if self.max_egress_bytes == 0 || self.egress_window_secs > 0 {
+            return None;
+        }
+        let pct = self.egress_drain_threshold_percent?;
+        if !(1..=99).contains(&pct) {
+            return None;
+        }
+        let threshold = ((u128::from(self.max_egress_bytes) * u128::from(pct)) / 100).max(1) as u64;
+        Some(threshold)
+    }
+
+    pub(crate) fn validate_egress_policy(&self) -> Result<(), String> {
+        if self.egress_window_secs > Self::MAX_EGRESS_WINDOW_SECS {
+            return Err(format!(
+                "egress_window_secs must be <= {}",
+                Self::MAX_EGRESS_WINDOW_SECS
+            ));
+        }
+        if self.egress_window_secs > 0 && self.max_egress_bytes == 0 {
+            return Err("egress_window_secs requires a positive max_egress_bytes budget".into());
+        }
+        if self.max_egress_bytes_per_request > 0
+            && self.max_egress_bytes > 0
+            && self.max_egress_bytes_per_request > self.max_egress_bytes
+        {
+            return Err("max_egress_bytes_per_request cannot exceed max_egress_bytes".into());
+        }
+        if let Some(pct) = self.egress_drain_threshold_percent {
+            if !(1..=99).contains(&pct) {
+                return Err("egress_drain_threshold_percent must be between 1 and 99".into());
+            }
+            if self.max_egress_bytes == 0 {
+                return Err(
+                    "egress_drain_threshold_percent requires a positive max_egress_bytes budget"
+                        .into(),
+                );
+            }
+            if self.egress_window_secs > 0 {
+                return Err(
+                    "egress_drain_threshold_percent cannot be combined with egress_window_secs"
+                        .into(),
+                );
+            }
+        }
+        if let Some(timeout_secs) = self.egress_drain_timeout_secs {
+            if self.egress_drain_threshold_percent.is_none() {
+                return Err(
+                    "egress_drain_timeout_secs requires egress_drain_threshold_percent".into(),
+                );
+            }
+            if timeout_secs == 0 || timeout_secs > Self::MAX_EGRESS_DRAIN_TIMEOUT_SECS {
+                return Err(format!(
+                    "egress_drain_timeout_secs must be between 1 and {}",
+                    Self::MAX_EGRESS_DRAIN_TIMEOUT_SECS
+                ));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -144,6 +239,14 @@ pub struct NetworkPolicyConfig {
     pub denied_cidrs: Option<Vec<String>>,
     pub max_outbound_connections: Option<u32>,
     pub max_egress_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_egress_bytes_per_request: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub egress_window_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub egress_drain_threshold_percent: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub egress_drain_timeout_secs: Option<u64>,
     pub allow_inbound: Option<bool>,
 }
 
@@ -229,6 +332,18 @@ impl PolicyConfig {
                         .max_outbound_connections
                         .unwrap_or(net_default.max_outbound_connections),
                     max_egress_bytes: cfg.max_egress_bytes.unwrap_or(net_default.max_egress_bytes),
+                    max_egress_bytes_per_request: cfg
+                        .max_egress_bytes_per_request
+                        .unwrap_or(net_default.max_egress_bytes_per_request),
+                    egress_window_secs: cfg
+                        .egress_window_secs
+                        .unwrap_or(net_default.egress_window_secs),
+                    egress_drain_threshold_percent: cfg
+                        .egress_drain_threshold_percent
+                        .or(net_default.egress_drain_threshold_percent),
+                    egress_drain_timeout_secs: cfg
+                        .egress_drain_timeout_secs
+                        .or(net_default.egress_drain_timeout_secs),
                     allowed_bind_ports: vec![assigned_port],
                     allow_inbound: cfg.allow_inbound.unwrap_or(net_default.allow_inbound),
                 }
@@ -238,6 +353,7 @@ impl PolicyConfig {
                 ..net_default
             },
         };
+        network.validate_egress_policy()?;
         network.validate_profile()?;
 
         let filesystem = match &self.filesystem {
@@ -445,6 +561,7 @@ impl PolicyProfile {
                     max_outbound_connections: Some(100),
                     max_egress_bytes: Some(0),
                     allow_inbound: Some(true),
+                    ..NetworkPolicyConfig::default()
                 }),
                 filesystem: Some(FilesystemPolicyConfig {
                     max_open_fds: Some(64),
@@ -468,6 +585,7 @@ impl PolicyProfile {
                     max_outbound_connections: Some(50),
                     max_egress_bytes: Some(0),
                     allow_inbound: Some(false),
+                    ..NetworkPolicyConfig::default()
                 }),
                 filesystem: Some(FilesystemPolicyConfig {
                     max_open_fds: Some(32),
@@ -491,6 +609,7 @@ impl PolicyProfile {
                     max_outbound_connections: Some(1),
                     max_egress_bytes: Some(0),
                     allow_inbound: Some(true),
+                    ..NetworkPolicyConfig::default()
                 }),
                 filesystem: Some(FilesystemPolicyConfig {
                     max_open_fds: Some(32),
@@ -518,6 +637,7 @@ impl PolicyProfile {
                     max_outbound_connections: Some(200),
                     max_egress_bytes: Some(0),
                     allow_inbound: Some(true),
+                    ..NetworkPolicyConfig::default()
                 }),
                 filesystem: Some(FilesystemPolicyConfig {
                     max_open_fds: Some(128),
@@ -541,6 +661,7 @@ impl PolicyProfile {
                     max_outbound_connections: None,
                     max_egress_bytes: Some(0),
                     allow_inbound: Some(true),
+                    ..NetworkPolicyConfig::default()
                 }),
                 filesystem: Some(FilesystemPolicyConfig {
                     max_open_fds: None,
@@ -603,6 +724,7 @@ mod tests {
                 max_outbound_connections: Some(0),
                 max_egress_bytes: None,
                 allow_inbound: None,
+                ..NetworkPolicyConfig::default()
             }),
             filesystem: None,
         };
@@ -646,6 +768,7 @@ mod tests {
                 max_outbound_connections: None,
                 max_egress_bytes: None,
                 allow_inbound: None,
+                ..NetworkPolicyConfig::default()
             }),
             filesystem: None,
         };
@@ -706,6 +829,7 @@ mod tests {
                 max_outbound_connections: Some(50),
                 max_egress_bytes: Some(1024 * 1024),
                 allow_inbound: Some(false),
+                ..NetworkPolicyConfig::default()
             }),
             filesystem: Some(FilesystemPolicyConfig {
                 max_open_fds: Some(128),
@@ -915,5 +1039,120 @@ mod tests {
         assert_eq!(filesystem.allow_file_create, Some(true));
         assert_eq!(filesystem.allow_file_delete, Some(true));
         assert_eq!(filesystem.allowed_paths, Some(Vec::new()));
+    }
+
+    #[test]
+    fn test_egress_policy_validation_and_backwards_compat_serialization() {
+        // Unset new fields must omit themselves from JSON for strict backwards compatibility.
+        let default_net = NetworkPolicy::default();
+        let json = serde_json::to_value(&default_net).unwrap();
+        let obj = json.as_object().unwrap();
+        assert!(!obj.contains_key("max_egress_bytes_per_request"));
+        assert!(!obj.contains_key("egress_window_secs"));
+        assert!(!obj.contains_key("egress_drain_threshold_percent"));
+        assert!(!obj.contains_key("egress_drain_timeout_secs"));
+
+        // Sliding window + per-request cap resolves cleanly.
+        let cfg = PolicyConfig {
+            network: Some(NetworkPolicyConfig {
+                max_egress_bytes: Some(64 * 1024 * 1024),
+                max_egress_bytes_per_request: Some(4 * 1024 * 1024),
+                egress_window_secs: Some(60),
+                ..NetworkPolicyConfig::default()
+            }),
+            filesystem: None,
+        };
+        let resolved = cfg.resolve(8080).unwrap();
+        assert_eq!(resolved.network.max_egress_bytes, 64 * 1024 * 1024);
+        assert_eq!(
+            resolved.network.max_egress_bytes_per_request,
+            4 * 1024 * 1024
+        );
+        assert_eq!(resolved.network.egress_window_secs, 60);
+        assert_eq!(resolved.network.egress_drain_threshold_bytes(), None);
+
+        // Lifetime budget + graceful drain threshold resolves cleanly.
+        let drain_cfg = PolicyConfig {
+            network: Some(NetworkPolicyConfig {
+                max_egress_bytes: Some(1000),
+                max_egress_bytes_per_request: Some(250),
+                egress_drain_threshold_percent: Some(75),
+                egress_drain_timeout_secs: Some(45),
+                ..NetworkPolicyConfig::default()
+            }),
+            filesystem: None,
+        };
+        let drain_resolved = drain_cfg.resolve(8080).unwrap();
+        assert_eq!(drain_resolved.network.egress_drain_threshold_bytes(), Some(750));
+        assert_eq!(drain_resolved.network.egress_drain_timeout_secs, Some(45));
+
+        // Reject window without positive max_egress_bytes.
+        let bad_window = PolicyConfig {
+            network: Some(NetworkPolicyConfig {
+                max_egress_bytes: Some(0),
+                egress_window_secs: Some(60),
+                ..NetworkPolicyConfig::default()
+            }),
+            filesystem: None,
+        };
+        assert!(bad_window.resolve(8080).is_err());
+
+        // Reject per-request cap larger than instance/window cap.
+        let bad_per_req = PolicyConfig {
+            network: Some(NetworkPolicyConfig {
+                max_egress_bytes: Some(1024),
+                max_egress_bytes_per_request: Some(2048),
+                ..NetworkPolicyConfig::default()
+            }),
+            filesystem: None,
+        };
+        assert!(bad_per_req.resolve(8080).is_err());
+
+        // Reject drain threshold out of range (0 or 100).
+        for pct in [0, 100] {
+            let bad_pct = PolicyConfig {
+                network: Some(NetworkPolicyConfig {
+                    max_egress_bytes: Some(1024),
+                    egress_drain_threshold_percent: Some(pct),
+                    ..NetworkPolicyConfig::default()
+                }),
+                filesystem: None,
+            };
+            assert!(bad_pct.resolve(8080).is_err());
+        }
+
+        // Reject combining drain threshold with sliding window.
+        let bad_combo = PolicyConfig {
+            network: Some(NetworkPolicyConfig {
+                max_egress_bytes: Some(1024),
+                egress_window_secs: Some(60),
+                egress_drain_threshold_percent: Some(80),
+                ..NetworkPolicyConfig::default()
+            }),
+            filesystem: None,
+        };
+        assert!(bad_combo.resolve(8080).is_err());
+
+        // Reject drain timeout without drain threshold or zero timeout.
+        let bad_timeout_no_pct = PolicyConfig {
+            network: Some(NetworkPolicyConfig {
+                max_egress_bytes: Some(1024),
+                egress_drain_timeout_secs: Some(30),
+                ..NetworkPolicyConfig::default()
+            }),
+            filesystem: None,
+        };
+        assert!(bad_timeout_no_pct.resolve(8080).is_err());
+
+        let bad_timeout_zero = PolicyConfig {
+            network: Some(NetworkPolicyConfig {
+                max_egress_bytes: Some(1024),
+                egress_drain_threshold_percent: Some(80),
+                egress_drain_timeout_secs: Some(0),
+                ..NetworkPolicyConfig::default()
+            }),
+            filesystem: None,
+        };
+        assert!(bad_timeout_zero.resolve(8080).is_err());
     }
 }

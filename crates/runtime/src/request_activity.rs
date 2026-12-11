@@ -16,6 +16,7 @@ struct State {
 #[derive(Debug)]
 pub struct RequestActivity {
     state: Mutex<State>,
+    drained: tokio::sync::Notify,
 }
 
 impl Default for RequestActivity {
@@ -27,6 +28,7 @@ impl Default for RequestActivity {
                 retiring: false,
                 http_serving: false,
             }),
+            drained: tokio::sync::Notify::new(),
         }
     }
 }
@@ -73,10 +75,95 @@ impl RequestActivity {
         true
     }
 
+    pub fn active_count(&self) -> usize {
+        self.state.lock().map(|state| state.active).unwrap_or(0)
+    }
+
+    pub fn is_retiring(&self) -> bool {
+        self.state
+            .lock()
+            .map(|state| state.retiring)
+            .unwrap_or(true)
+    }
+
     /// Explicit operator/quota shutdown remains able to stop active work.
     pub fn retire(&self) {
-        if let Ok(mut state) = self.state.lock() {
+        let notify = if let Ok(mut state) = self.state.lock() {
             state.retiring = true;
+            state.active == 0
+        } else {
+            false
+        };
+        if notify {
+            self.drained.notify_waiters();
+        }
+    }
+
+    /// Wait until all in-flight HTTP requests (including streaming response bodies)
+    /// finish, or until `timeout` elapses. Returns `true` if fully drained.
+    pub async fn wait_drained(&self, timeout: Duration) -> bool {
+        if self.active_count() == 0 {
+            return true;
+        }
+        if timeout.is_zero() {
+            return false;
+        }
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let notified = self.drained.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.active_count() == 0 {
+                return true;
+            }
+            match tokio::time::timeout_at(deadline, notified).await {
+                Ok(()) => continue,
+                Err(_) => return self.active_count() == 0,
+            }
+        }
+    }
+
+    /// Wait until all in-flight HTTP requests finish, `timeout` elapses, or
+    /// `cancelled` is set and `cancel` is notified. Returns `true` if fully drained.
+    pub async fn wait_drained_or_cancelled(
+        &self,
+        timeout: Duration,
+        cancelled_flag: &std::sync::atomic::AtomicBool,
+        cancel: &tokio::sync::Notify,
+    ) -> bool {
+        use std::sync::atomic::Ordering;
+
+        if self.active_count() == 0 {
+            return true;
+        }
+        if timeout.is_zero() || cancelled_flag.load(Ordering::Acquire) {
+            return false;
+        }
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let drained = self.drained.notified();
+            tokio::pin!(drained);
+            drained.as_mut().enable();
+            let cancelled = cancel.notified();
+            tokio::pin!(cancelled);
+            cancelled.as_mut().enable();
+            if self.active_count() == 0 {
+                return true;
+            }
+            if cancelled_flag.load(Ordering::Acquire) {
+                return false;
+            }
+            let wait = async {
+                tokio::select! {
+                    _ = drained => false,
+                    _ = cancelled => true,
+                }
+            };
+            match tokio::time::timeout_at(deadline, wait).await {
+                Ok(true) => return self.active_count() == 0,
+                Ok(false) => continue,
+                Err(_) => return self.active_count() == 0,
+            }
         }
     }
 }
@@ -87,9 +174,15 @@ struct Lease {
 }
 impl Drop for Lease {
     fn drop(&mut self) {
-        if let Ok(mut state) = self.activity.state.lock() {
+        let notify = if let Ok(mut state) = self.activity.state.lock() {
             state.active -= 1;
             state.last_completed = Instant::now();
+            state.retiring && state.active == 0
+        } else {
+            false
+        };
+        if notify {
+            self.activity.drained.notify_waiters();
         }
     }
 }
@@ -195,5 +288,64 @@ mod tests {
             let guard = thread.join().unwrap();
             assert_ne!(retired, guard.is_some());
         }
+    }
+
+    #[tokio::test]
+    async fn wait_drained_wakes_immediately_when_last_guard_drops() {
+        let activity = Arc::new(RequestActivity::default());
+        let g1 = activity.begin().unwrap();
+        let g2 = activity.begin().unwrap();
+        activity.retire();
+        assert!(activity.begin().is_none());
+        assert_eq!(activity.active_count(), 2);
+
+        let waiter = {
+            let activity = activity.clone();
+            tokio::spawn(async move { activity.wait_drained(Duration::from_secs(5)).await })
+        };
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        drop(g1);
+        assert_eq!(activity.active_count(), 1);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        drop(g2);
+
+        let drained = tokio::time::timeout(Duration::from_secs(1), waiter)
+            .await
+            .expect("wait_drained should wake promptly")
+            .unwrap();
+        assert!(drained);
+    }
+
+    #[tokio::test]
+    async fn wait_drained_or_cancelled_stops_on_cancel_and_timeout() {
+        let activity = Arc::new(RequestActivity::default());
+        let _guard = activity.begin().unwrap();
+        activity.retire();
+
+        assert!(!activity.wait_drained(Duration::from_millis(30)).await);
+
+        let cancel_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cancel = Arc::new(tokio::sync::Notify::new());
+        let cancel_flag_clone = cancel_flag.clone();
+        let cancel_clone = cancel.clone();
+        let activity_clone = activity.clone();
+        let waiter = tokio::spawn(async move {
+            activity_clone
+                .wait_drained_or_cancelled(
+                    Duration::from_secs(5),
+                    &cancel_flag_clone,
+                    &cancel_clone,
+                )
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        cancel_flag.store(true, std::sync::atomic::Ordering::Release);
+        cancel.notify_waiters();
+        let drained = tokio::time::timeout(Duration::from_secs(1), waiter)
+            .await
+            .expect("cancel should wake promptly")
+            .unwrap();
+        assert!(!drained);
     }
 }

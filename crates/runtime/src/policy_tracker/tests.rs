@@ -649,3 +649,116 @@ fn observed_socket_teardown_does_not_release_another_transports_slot() {
     );
     other.record_outbound_disconnect();
 }
+
+#[test]
+fn test_per_request_egress_isolated_across_requests_sharing_instance_counters() {
+    let policy = InstancePolicy {
+        network: NetworkPolicy {
+            max_egress_bytes: 1000,
+            max_egress_bytes_per_request: 300,
+            ..NetworkPolicy::default()
+        },
+        filesystem: FilesystemPolicy::default(),
+    };
+    let shared = Arc::new(PolicyCounters::new());
+    let req1 = PolicyEnforcer::with_counters(policy.clone(), shared.clone());
+    let req2 = PolicyEnforcer::with_counters(policy, shared.clone());
+
+    assert!(req1.check_and_record_egress(200).is_ok());
+    assert_eq!(req1.try_reserve_egress_up_to(200).unwrap(), 100);
+    // Request 1 hit its 300-byte per-request cap.
+    assert!(req1.check_and_record_egress(1).is_err());
+    assert_eq!(req1.local_egress_bytes(), 300);
+
+    // Request 2 has its own fresh 300-byte per-request allowance on the same instance.
+    assert!(req2.check_and_record_egress(300).is_ok());
+    assert_eq!(req2.local_egress_bytes(), 300);
+    assert_eq!(shared.egress_bytes.load(Ordering::Acquire), 600);
+}
+
+#[test]
+fn test_per_request_rollback_when_instance_cap_denies_or_clamps() {
+    let policy = InstancePolicy {
+        network: NetworkPolicy {
+            max_egress_bytes: 500,
+            max_egress_bytes_per_request: 400,
+            ..NetworkPolicy::default()
+        },
+        filesystem: FilesystemPolicy::default(),
+    };
+    let shared = Arc::new(PolicyCounters::new());
+    let req1 = PolicyEnforcer::with_counters(policy.clone(), shared.clone());
+    let req2 = PolicyEnforcer::with_counters(policy, shared.clone());
+
+    assert!(req1.check_and_record_egress(400).is_ok());
+    // Only 100 bytes remain on the instance cap.
+    assert!(req2.check_and_record_egress(200).is_err());
+    // Rollback must leave req2's local counter at 0.
+    assert_eq!(req2.local_egress_bytes(), 0);
+    // Partial reservation grants 100 and refunds the unused 100 back to req2's local cap.
+    assert_eq!(req2.try_reserve_egress_up_to(200).unwrap(), 100);
+    assert_eq!(req2.local_egress_bytes(), 100);
+    assert_eq!(shared.egress_bytes.load(Ordering::Acquire), 500);
+}
+
+#[test]
+fn test_sliding_window_egress_recovers_after_window_and_keeps_lifetime_monotonic() {
+    let policy = InstancePolicy {
+        network: NetworkPolicy {
+            max_egress_bytes: 1000,
+            egress_window_secs: 1,
+            ..NetworkPolicy::default()
+        },
+        filesystem: FilesystemPolicy::default(),
+    };
+    let enforcer = PolicyEnforcer::new(policy);
+
+    assert!(enforcer.check_and_record_egress(700).is_ok());
+    assert_eq!(enforcer.try_reserve_egress_up_to(500).unwrap(), 300);
+    assert!(enforcer.check_and_record_egress(1).is_err());
+    assert_eq!(enforcer.counters.egress_bytes.load(Ordering::Acquire), 1000);
+    assert_eq!(enforcer.counters.window_egress_bytes(1), 1000);
+
+    std::thread::sleep(std::time::Duration::from_millis(1150));
+
+    assert_eq!(enforcer.counters.window_egress_bytes(1), 0);
+    assert!(enforcer.check_and_record_egress(600).is_ok());
+    // Lifetime counter stays monotonic (1000 + 600 = 1600) while rolling window holds 600.
+    assert_eq!(enforcer.counters.egress_bytes.load(Ordering::Acquire), 1600);
+    assert_eq!(enforcer.counters.window_egress_bytes(1), 600);
+}
+
+#[test]
+fn test_egress_drain_hook_fires_once_at_soft_watermark() {
+    use std::sync::atomic::AtomicUsize;
+
+    let policy = InstancePolicy {
+        network: NetworkPolicy {
+            max_egress_bytes: 1000,
+            egress_drain_threshold_percent: Some(75),
+            ..NetworkPolicy::default()
+        },
+        filesystem: FilesystemPolicy::default(),
+    };
+    let threshold = policy.network.egress_drain_threshold_bytes().unwrap();
+    assert_eq!(threshold, 750);
+
+    let fired = Arc::new(AtomicUsize::new(0));
+    let fired_clone = fired.clone();
+    let enforcer = PolicyEnforcer::new(policy);
+    enforcer.counters.set_egress_drain_hook(threshold, move || {
+        fired_clone.fetch_add(1, Ordering::AcqRel);
+    });
+
+    assert!(enforcer.check_and_record_egress(749).is_ok());
+    assert_eq!(fired.load(Ordering::Acquire), 0);
+    assert!(!enforcer.counters.egress_drain_triggered());
+
+    assert!(enforcer.check_and_record_egress(1).is_ok());
+    assert_eq!(fired.load(Ordering::Acquire), 1);
+    assert!(enforcer.counters.egress_drain_triggered());
+
+    // Subsequent writes within remaining headroom must not fire again.
+    assert!(enforcer.check_and_record_egress(200).is_ok());
+    assert_eq!(fired.load(Ordering::Acquire), 1);
+}

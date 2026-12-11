@@ -16,6 +16,8 @@ pub struct PolicyEnforcer {
     /// many short-lived WASI HTTP stores, so store teardown must release only
     /// the reservations owned by that store.
     pub(super) local_outbound_connections_active: Arc<AtomicU32>,
+    /// Egress bytes reserved by this store (one WASI HTTP request / trigger invocation).
+    pub(super) local_egress_bytes: Arc<AtomicU64>,
     /// Pre-parsed allowed CIDRs, parsed once at construction.
     pub(super) allowed_cidrs_parsed: Vec<ipnet::IpNet>,
     /// Pre-parsed denied CIDRs, parsed once at construction.
@@ -44,6 +46,7 @@ impl PolicyEnforcer {
             policy,
             counters,
             local_outbound_connections_active: Arc::new(AtomicU32::new(0)),
+            local_egress_bytes: Arc::new(AtomicU64::new(0)),
             allowed_cidrs_parsed,
             denied_cidrs_parsed,
         }
@@ -90,6 +93,10 @@ impl PolicyEnforcer {
                 return;
             }
         }
+    }
+
+    pub fn local_egress_bytes(&self) -> u64 {
+        self.local_egress_bytes.load(Ordering::Acquire)
     }
 
     pub fn reset_active_counters(&self) {

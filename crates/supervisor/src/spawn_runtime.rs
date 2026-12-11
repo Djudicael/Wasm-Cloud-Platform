@@ -211,7 +211,7 @@ impl Supervisor {
         Ok(())
     }
 
-    async fn spawn_inner(&self, app_id: &AppId) -> Result<SocketAddr, PlatformError> {
+    pub(crate) async fn spawn_inner(&self, app_id: &AppId) -> Result<SocketAddr, PlatformError> {
         for key in ["control-node-cordoned", "control-node-draining"] {
             if self
                 .store
@@ -744,6 +744,26 @@ impl Supervisor {
         if let Err(e) = crate::instance::wait_for_ready(addr, Duration::from_millis(500)).await {
             self.port_alloc.release(host_port);
             return Err(e);
+        }
+
+        if let Some(counters) = &instance_policy_counters {
+            let threshold_bytes = self
+                .network_admission
+                .effective_policy(&config)
+                .or_else(|_| config.resolve_instance_policy(config.wasm_bind_port))
+                .ok()
+                .and_then(|policy| policy.network.egress_drain_threshold_bytes());
+            if let Some(threshold_bytes) = threshold_bytes {
+                let tx = self.command_tx.clone();
+                let drain_app = app_id.clone();
+                let drain_instance = instance_id.clone();
+                counters.set_egress_drain_hook(threshold_bytes, move || {
+                    let _ = tx.try_send(crate::SupervisorCommand::DrainEgressInstance {
+                        app_id: drain_app.clone(),
+                        instance_id: drain_instance.clone(),
+                    });
+                });
+            }
         }
 
         self.upstream_registry

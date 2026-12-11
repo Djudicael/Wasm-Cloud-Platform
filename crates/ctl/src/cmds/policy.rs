@@ -191,6 +191,33 @@ fn display_network_policy(policy: &serde_json::Value) {
         .unwrap_or_else(|| "unlimited (default)".to_string());
     println!("  max_egress_bytes: {}", max_egress);
 
+    if let Some(per_req) = policy
+        .get("max_egress_bytes_per_request")
+        .and_then(|v| v.as_u64())
+        .filter(|&n| n > 0)
+    {
+        println!("  max_egress_bytes_per_request: {}", format_bytes(per_req));
+    }
+    if let Some(window_secs) = policy
+        .get("egress_window_secs")
+        .and_then(|v| v.as_u64())
+        .filter(|&n| n > 0)
+    {
+        println!("  egress_window_secs: {}s (sliding window)", window_secs);
+    }
+    if let Some(pct) = policy
+        .get("egress_drain_threshold_percent")
+        .and_then(|v| v.as_u64())
+    {
+        println!("  egress_drain_threshold_percent: {}%", pct);
+    }
+    if let Some(timeout_secs) = policy
+        .get("egress_drain_timeout_secs")
+        .and_then(|v| v.as_u64())
+    {
+        println!("  egress_drain_timeout_secs: {}s", timeout_secs);
+    }
+
     let inbound = policy
         .get("allow_inbound")
         .and_then(|v| v.as_bool())
@@ -225,6 +252,7 @@ fn display_network_policy_defaults() {
         max_outbound_connections: None,
         max_egress_bytes: None,
         allow_inbound: None,
+        ..NetworkPolicyConfig::default()
     };
     println!("  outbound_tcp: {}", "allowed".green());
     println!("  outbound_udp: {}", "denied".red());

@@ -418,6 +418,9 @@ impl AppConfig {
                 } else {
                     policy.network.max_egress_bytes.min(bytes)
                 };
+                if policy.network.max_egress_bytes_per_request > policy.network.max_egress_bytes {
+                    policy.network.max_egress_bytes_per_request = policy.network.max_egress_bytes;
+                }
             }
         }
         Ok(policy)
