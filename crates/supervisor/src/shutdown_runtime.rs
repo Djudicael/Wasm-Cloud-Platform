@@ -462,7 +462,10 @@ impl Supervisor {
                     let threshold = self
                         .network_admission
                         .effective_policy(&pool.config)
-                        .or_else(|_| pool.config.resolve_instance_policy(pool.config.wasm_bind_port))
+                        .or_else(|_| {
+                            pool.config
+                                .resolve_instance_policy(pool.config.wasm_bind_port)
+                        })
                         .ok()
                         .and_then(|policy| policy.network.egress_drain_threshold_bytes());
                     let Some(threshold) = threshold else {
@@ -528,7 +531,10 @@ impl Supervisor {
             let policy = self
                 .network_admission
                 .effective_policy(&pool.config)
-                .or_else(|_| pool.config.resolve_instance_policy(pool.config.wasm_bind_port))
+                .or_else(|_| {
+                    pool.config
+                        .resolve_instance_policy(pool.config.wasm_bind_port)
+                })
                 .map_err(PlatformError::runtime)?;
             let Some(threshold) = policy.network.egress_drain_threshold_bytes() else {
                 return Ok(false);
@@ -660,18 +666,15 @@ impl Supervisor {
         let finished = Arc::new(AtomicBool::new(false));
         {
             let mut drains = self.egress_drains.lock().await;
-            drains
-                .entry(app_id.0.clone())
-                .or_default()
-                .insert(
-                    id.clone(),
-                    crate::EgressDrainHandle {
-                        cancelled: cancelled.clone(),
-                        cancel: cancel.clone(),
-                        done: done.clone(),
-                        finished: finished.clone(),
-                    },
-                );
+            drains.entry(app_id.0.clone()).or_default().insert(
+                id.clone(),
+                crate::EgressDrainHandle {
+                    cancelled: cancelled.clone(),
+                    cancel: cancel.clone(),
+                    done: done.clone(),
+                    finished: finished.clone(),
+                },
+            );
         }
 
         tracing::info!(

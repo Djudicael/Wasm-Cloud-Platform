@@ -91,7 +91,7 @@ impl Default for NetworkPolicy {
             allowed_cidrs: Vec::new(),
             denied_cidrs: Vec::new(),
             max_outbound_connections: 100,
-            max_egress_bytes: 0,            // unlimited by default
+            max_egress_bytes: 0, // unlimited by default
             max_egress_bytes_per_request: 0,
             egress_window_secs: 0,
             egress_drain_threshold_percent: None,
@@ -1083,7 +1083,10 @@ mod tests {
             filesystem: None,
         };
         let drain_resolved = drain_cfg.resolve(8080).unwrap();
-        assert_eq!(drain_resolved.network.egress_drain_threshold_bytes(), Some(750));
+        assert_eq!(
+            drain_resolved.network.egress_drain_threshold_bytes(),
+            Some(750)
+        );
         assert_eq!(drain_resolved.network.egress_drain_timeout_secs, Some(45));
 
         // Reject window without positive max_egress_bytes.

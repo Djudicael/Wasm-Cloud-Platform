@@ -160,7 +160,11 @@ impl PolicyEnforcer {
             .fetch_add(bytes, Ordering::Relaxed);
     }
 
-    fn reserve_local_egress(&self, requested: u64, allow_partial: bool) -> Result<u64, PolicyDenied> {
+    fn reserve_local_egress(
+        &self,
+        requested: u64,
+        allow_partial: bool,
+    ) -> Result<u64, PolicyDenied> {
         let per_request_limit = self.policy.network.max_egress_bytes_per_request;
         if per_request_limit == 0 {
             return Ok(requested);
