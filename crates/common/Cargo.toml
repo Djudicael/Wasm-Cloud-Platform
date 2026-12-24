@@ -15,15 +15,15 @@ hmac = { workspace = true }
 subtle = { workspace = true }
 hex = { workspace = true }
 ed25519-dalek = "3.0.0"
-ipnet = "2.12.1"
-rand = "0.10.2"
+ipnet = "2.12.3"
+rand = "0.10.5"
 tracing = { workspace = true }
-tracing-core = "0.1.36"
+tracing-core = "0.1.37"
 tracing-subscriber = { workspace = true }
 tokio = { workspace = true }
 async-nats = { workspace = true }
 url = { workspace = true }
-flate2 = "1.1.9"
+flate2 = "1.1.11"
 
 [dev-dependencies]
 tempfile = "3.27.0"

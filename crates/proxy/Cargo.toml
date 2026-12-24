@@ -24,12 +24,12 @@ reqwest = { workspace = true }
 serde = { workspace = true }
 messaging = { version = "0.1.0", path = "../messaging" }
 dashmap = { workspace = true }
-rand = "0.10.2"
+rand = "0.10.5"
 hex = { workspace = true }
 jiff = { workspace = true }
 jsonwebtoken = { workspace = true }
 async-nats = { workspace = true }
-http = "1.5.0"
+http = "1.6.0"
 sha2 = { workspace = true }
 rustls = { workspace = true }
 

@@ -13,7 +13,7 @@ ignore = [
 
     # Unmaintained transitive/ecosystem crates without compatible drop-in replacements
     # in the current upstream dependency graph.
-    "RUSTSEC-2026-0543", # chrono 0.4.45 (transitive-only via pingora-core 0.9.1; workspace migrated to jiff 1.1.0)
+    "RUSTSEC-2026-0543", # chrono 0.4.46 (transitive-only via pingora-core 0.9.1; workspace migrated to jiff 1.1.1)
     "RUSTSEC-2024-0449", # unsafe-libyaml via serde_yaml <- pingora-core 0.9.1
     "RUSTSEC-2024-0388", # derivative via pingora-core 0.9.1
     "RUSTSEC-2025-0134", # rustls-pemfile via pingora-rustls 0.9.1

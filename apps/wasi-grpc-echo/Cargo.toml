@@ -9,9 +9,9 @@ build = "build.rs"
 crate-type = ["cdylib"]
 
 [dependencies]
-prost = "0.14.4"
-wit-bindgen = "0.64.0"
+prost = "0.14.6"
+wit-bindgen = "0.64.1"
 
 [build-dependencies]
-prost-build = "0.14.4"
-protoc-bin-vendored = "3.2.0"
+prost-build = "0.14.6"
+protoc-bin-vendored = "3.3.0"

@@ -1,6 +1,6 @@
 # Dependency security exception register
 
-Reviewed: `2026-12-07`
+Reviewed: `2026-12-24`
 
 Owner: platform maintainers
 
@@ -17,10 +17,20 @@ when its dependency disappears or a compatible upstream fix is available.
 | Advisory | Locked path and classification | Reachability and temporary control | Removal condition |
 |---|---|---|---|
 | `RUSTSEC-2026-0620` | `curve25519-dalek 4.1.3` through `async-nats 0.53.0 -> nkeys 0.4.5 -> ed25519-dalek 2.0`; AVX-512 backend arithmetic bug under nightly Rust. | Advisory applies only when compiled with nightly Rust on AVX-512 CPUs; its documented workaround is compiling on stable Rust. The workspace toolchain is pinned to stable `1.100.1` in `rust-toolchain.toml`, and direct workspace `ed25519-dalek 3.0.0` / `x25519-dalek 3.0.0` already resolve to `curve25519-dalek 5.1.0`. The `async-nats` `"nkeys"` feature is retained solely for NATS `.creds` file authentication (`ConnectOptions::with_credentials_file`). | Upgrade `async-nats` once it adopts `nkeys >= 0.6` (which uses `ed25519-dalek 3.0.0` / `curve25519-dalek 5.x`), then remove this exception and rerun NATS auth tests. |
-| `RUSTSEC-2026-0543` | `chrono 0.4.45` (transitive-only via `pingora-core 0.9.1`; all direct workspace crates migrated to `jiff 1.1.0`); unmaintained. | Maintenance/supply-chain debt, not a published vulnerability. Pinned by `Cargo.lock` and covered by source/build attestations. | Upgrade Pingora once `pingora-core` removes its `chrono` dependency. |
+| `RUSTSEC-2026-0543` | `chrono 0.4.46` (transitive-only via `pingora-core 0.9.1`; all direct workspace crates migrated to `jiff 1.1.1`); unmaintained. | Maintenance/supply-chain debt, not a published vulnerability. Pinned by `Cargo.lock` and covered by source/build attestations. | Upgrade Pingora once `pingora-core` removes its `chrono` dependency. |
 | `RUSTSEC-2024-0449` | `unsafe-libyaml 0.2.11` through `pingora-core 0.9.1 -> serde_yaml 0.9.34+deprecated`; unmaintained. | Maintenance/supply-chain debt, not a published vulnerability. The platform constructs Pingora configuration programmatically in Rust rather than parsing untrusted YAML through `serde_yaml`. | Upgrade Pingora once `pingora-core` removes `serde_yaml` / `unsafe-libyaml`. |
 | `RUSTSEC-2024-0388` | `derivative 2.2.0` through `pingora-core 0.9.1` / `pingora-load-balancing 0.9.1`; unmaintained. | Maintenance/supply-chain debt; pinned by `Cargo.lock` and covered by source/build attestations. | Upgrade Pingora once it replaces `derivative`. |
 | `RUSTSEC-2025-0134` | `rustls-pemfile 2.2.0` through `pingora-rustls 0.9.1`; unmaintained. | Maintenance/supply-chain debt. Production TLS material remains validated by fail-closed TLS configuration and integration tests. | Upgrade Pingora once `pingora-rustls` migrates to `rustls-pki-types` PEM parsing. |
+
+## Recently resolved vulnerabilities (2026-12-24)
+
+The following Wasmtime advisories published on `2026-12-17` were eliminated by
+upgrading `wasmtime`, `wasmtime-wasi`, and `wasmtime-wasi-http` from `51.0.1`
+to `52.0.1`:
+
+- `RUSTSEC-2026-0691` (async fiber nested Wasm entry stack limit)
+- `RUSTSEC-2026-0692` (Winch `table.copy`/`table.fill`/`table.init` stack pointer desync)
+- `RUSTSEC-2026-0693` (cross-thread GC stack root handling)
 
 ## Recently resolved exceptions (removed 2026-12-07)
 

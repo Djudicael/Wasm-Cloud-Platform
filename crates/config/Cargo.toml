@@ -7,7 +7,7 @@ edition = "2021"
 [dependencies]
 serde = { workspace = true }
 serde_json = { workspace = true }
-toml = "1.1.4"
+toml = "1.2.3"
 tracing = { workspace = true }
 async-nats = { workspace = true }
 common = { version = "0.1.0", path = "../common" }

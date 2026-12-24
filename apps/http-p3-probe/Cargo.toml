@@ -8,13 +8,13 @@ license.workspace = true
 crate-type = ["cdylib"]
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-wasip3 = { version = "0.11.0", features = ["http-compat"] }
-bytes = "1.12.1"
+wasip3 = { version = "0.12.0", features = ["http-compat"] }
+bytes = "1.12.2"
 http-body-util = "0.1.5"
-wasi-pg-client = { version = "0.3.0", default-features = false, features = [
+wasi-pg-client = { version = "0.4.0", default-features = false, features = [
     "tls",
     "tls-pure",
     "scram",
     "tracing",
 ] }
-http = "1.5"
+http = "1.6"

@@ -32,7 +32,7 @@ license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
 # Async
-tokio = { version = "1.54.1", features = ["full"] }
+tokio = { version = "1.55.0", features = ["full"] }
 
 # Serialization
 serde = { version = "1.0", features = ["derive"] }
@@ -48,9 +48,9 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 
 # Wasm runtime
-wasmtime = "51.0.1"
-wasmtime-wasi = "51.0.1"
-wasmtime-wasi-http = "51.0.1"
+wasmtime = "52.0.1"
+wasmtime-wasi = "52.0.1"
+wasmtime-wasi-http = "52.0.1"
 
 # Proxy
 pingora = { version = "0.9.1", features = ["rustls"] }
@@ -92,20 +92,20 @@ clap = { version = "4.6.10", features = ["derive", "env"] }
 
 # Utils
 uuid = { version = "1", features = ["v4", "serde"] }
-jiff = { version = "1.1.0", features = ["serde"] }
+jiff = { version = "1.1.1", features = ["serde"] }
 
 # Testing / HTTP client (rustls + aws-lc-rs + prefer-post-quantum)
 reqwest = { version = "0.13.5", features = ["json"] }
 
 # TLS & Crypto (Post-Quantum X25519MLKEM768 via aws-lc-rs, no ring)
-rustls = { version = "0.23.48", default-features = false, features = [
+rustls = { version = "0.23.49", default-features = false, features = [
     "aws_lc_rs",
     "prefer-post-quantum",
     "logging",
     "std",
     "tls12",
 ] }
-aws-lc-rs = "1.19.0"
+aws-lc-rs = "1.20.0"
 sha2 = "0.11.3"
 hmac = "0.13.0"
 hkdf = "0.13.0"

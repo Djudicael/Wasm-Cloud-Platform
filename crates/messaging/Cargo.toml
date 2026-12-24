@@ -18,4 +18,4 @@ jiff = { workspace = true }
 
 [dev-dependencies]
 uuid.workspace = true
-libc = "0.2.189"
+libc = "0.2.192"
