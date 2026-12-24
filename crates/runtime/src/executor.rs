@@ -288,12 +288,44 @@ pub struct ExecutionStats {
     pub io_stats: IoStats,
 }
 
+/// Configuration for warm WASI P3 `(Store, Service)` reuse per HTTP server instance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct P3WarmPoolConfig {
+    /// Maximum warm `(Store, Service)` slots retained per HTTP server instance (0 disables reuse).
+    pub max_warm_instances: usize,
+    /// Maximum requests handled by a warm slot before automatic recycling (0 disables limit).
+    pub max_requests: u64,
+    /// Maximum lifetime of a warm slot before automatic recycling (`Duration::ZERO` disables limit).
+    pub max_age: std::time::Duration,
+}
+
+impl Default for P3WarmPoolConfig {
+    fn default() -> Self {
+        Self {
+            max_warm_instances: 4,
+            max_requests: 10_000,
+            max_age: std::time::Duration::from_secs(900),
+        }
+    }
+}
+
+impl P3WarmPoolConfig {
+    pub fn from_runtime_section(runtime: &common::config::RuntimeSection) -> Self {
+        Self {
+            max_warm_instances: runtime.p3_warm_instance_pool_size as usize,
+            max_requests: runtime.p3_warm_instance_max_requests,
+            max_age: std::time::Duration::from_secs(runtime.p3_warm_instance_max_age_secs),
+        }
+    }
+}
+
 /// A prepared, AOT-compiled module ready for repeated instantiation.
 pub struct PreparedModule {
     pub engine: Arc<Engine>,
     pub module: Component,
     pub config: AppConfig,
     pub execution_model: ComponentExecutionModel,
+    pub p3_warm_pool: P3WarmPoolConfig,
 }
 
 struct ManagedOutgoingBody {
@@ -461,7 +493,13 @@ impl PreparedModule {
             module,
             config,
             execution_model,
+            p3_warm_pool: P3WarmPoolConfig::default(),
         })
+    }
+
+    pub fn with_p3_warm_pool(mut self, p3_warm_pool: P3WarmPoolConfig) -> Self {
+        self.p3_warm_pool = p3_warm_pool;
+        self
     }
 
     /// Instantiate and run the module.

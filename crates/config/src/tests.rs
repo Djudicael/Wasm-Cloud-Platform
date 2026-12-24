@@ -530,10 +530,14 @@ fn test_validation_rejects_zero_pooling_component_caps_when_enabled() {
     let mut config = NodeConfig::default();
     config.runtime.pooling_allocator = true;
     config.runtime.pooling_max_tables_per_component = Some(0);
+    config.runtime.pooling_max_memory_size_bytes = Some(1024);
+    config.runtime.pooling_table_elements = Some(0);
     let result = validate_config(&config);
     assert!(result.is_err());
     let msg = result.unwrap_err().to_string();
     assert!(msg.contains("runtime.pooling_max_tables_per_component must be > 0"));
+    assert!(msg.contains("runtime.pooling_max_memory_size_bytes must be >= 65536"));
+    assert!(msg.contains("runtime.pooling_table_elements must be > 0"));
 }
 
 #[test]

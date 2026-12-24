@@ -3,11 +3,16 @@
 mod guest {
     use bytes::Bytes;
     use http_body_util::{BodyExt, Full};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::OnceLock;
     use wasip3::http::types::{ErrorCode, Request, Response};
     use wasip3::http_compat::{
         http_from_wasi_request, http_from_wasi_response, http_into_wasi_request,
         http_into_wasi_response,
     };
+    static ONCE_INIT: OnceLock<u64> = OnceLock::new();
+    static INIT_CALLS: AtomicU64 = AtomicU64::new(0);
+    static REQ_COUNT: AtomicU64 = AtomicU64::new(0);
     wasip3::http::service::export!(Probe);
     struct Probe;
     impl wasip3::exports::http::handler::Guest for Probe {
@@ -76,6 +81,22 @@ mod guest {
                     .and_then(|v| v.to_str().ok())
                     .unwrap_or("none")
                     .into(),
+                "/probe/once-count" => {
+                    let init =
+                        *ONCE_INIT.get_or_init(|| INIT_CALLS.fetch_add(1, Ordering::SeqCst) + 1);
+                    let req = REQ_COUNT.fetch_add(1, Ordering::SeqCst) + 1;
+                    format!("init:{init}:req:{req}")
+                }
+                "/probe/trap" => {
+                    unreachable!("intentional probe trap");
+                }
+                "/probe/cpu" => {
+                    let mut acc: u64 = 0x9e37_79b9_7f4a_7c15;
+                    for i in 0..1_000_000u64 {
+                        acc = acc.wrapping_mul(6364136223846793005).wrapping_add(i);
+                    }
+                    format!("cpu:{acc}")
+                }
                 _ => "platform-p3-probe".into(),
             };
             let response = http::Response::new(Full::new(Bytes::from(text)));

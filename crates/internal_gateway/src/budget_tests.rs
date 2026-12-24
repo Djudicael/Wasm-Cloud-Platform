@@ -33,7 +33,9 @@ fn registered_target_budget_is_bounded_and_legacy_defaults_to_thirty_seconds() {
 async fn invalid_target_metadata_fails_before_connect_even_with_forged_budget_headers() {
     let mut headers = HeaderMap::new();
     headers.insert("x-request-timeout-ms", "300000".parse().unwrap());
+    let pool: H2Pool = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
     let result = forward_request(
+        &pool,
         endpoint(Some(0)),
         http::Method::GET,
         "/".into(),

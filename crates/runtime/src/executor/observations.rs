@@ -114,7 +114,7 @@ pub(super) fn accounting(
 
 /// Owns the Store so cancellation can still read its final fuel and memory.
 pub(super) struct ObservedStore {
-    store: Store<StoreState>,
+    store: Option<Store<StoreState>>,
     observer: Option<HttpExecutionObserver>,
     fuel_limit: u64,
     started: Instant,
@@ -129,7 +129,7 @@ impl ObservedStore {
         fuel_limit: u64,
     ) -> Self {
         Self {
-            store,
+            store: Some(store),
             observer,
             fuel_limit,
             started: Instant::now(),
@@ -141,38 +141,19 @@ impl ObservedStore {
     pub fn finish(&mut self, failed: bool, is_trap: bool) {
         self.outcome = Some((failed, is_trap));
     }
-}
 
-impl std::ops::Deref for ObservedStore {
-    type Target = Store<StoreState>;
-    fn deref(&self) -> &Self::Target {
-        &self.store
+    /// Record the final execution observation and return the underlying Store
+    /// so warm-pool callers can reuse it across requests.
+    pub fn into_store(mut self, failed: bool, is_trap: bool) -> Store<StoreState> {
+        self.outcome = Some((failed, is_trap));
+        let store = self.store.take().expect("ObservedStore already taken");
+        self.emit(&store);
+        store
     }
-}
 
-impl std::ops::DerefMut for ObservedStore {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.store
-    }
-}
-
-impl wasmtime::AsContext for ObservedStore {
-    type Data = StoreState;
-    fn as_context(&self) -> wasmtime::StoreContext<'_, Self::Data> {
-        self.store.as_context()
-    }
-}
-
-impl wasmtime::AsContextMut for ObservedStore {
-    fn as_context_mut(&mut self) -> wasmtime::StoreContextMut<'_, Self::Data> {
-        self.store.as_context_mut()
-    }
-}
-
-impl Drop for ObservedStore {
-    fn drop(&mut self) {
+    fn emit(&self, store: &Store<StoreState>) {
         if let Some(observer) = &self.observer {
-            let mut sample = measure(&self.store, self.fuel_limit, self.started);
+            let mut sample = measure(store, self.fuel_limit, self.started);
             sample.status_code = self.status.load(std::sync::atomic::Ordering::Relaxed);
             sample.error = match self.outcome {
                 None => Some("http_execution_cancelled"),
@@ -181,6 +162,46 @@ impl Drop for ObservedStore {
             };
             sample.is_trap = self.outcome.is_some_and(|(_, trap)| trap);
             observer(sample);
+        }
+    }
+}
+
+impl std::ops::Deref for ObservedStore {
+    type Target = Store<StoreState>;
+    fn deref(&self) -> &Self::Target {
+        self.store.as_ref().expect("ObservedStore already taken")
+    }
+}
+
+impl std::ops::DerefMut for ObservedStore {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.store.as_mut().expect("ObservedStore already taken")
+    }
+}
+
+impl wasmtime::AsContext for ObservedStore {
+    type Data = StoreState;
+    fn as_context(&self) -> wasmtime::StoreContext<'_, Self::Data> {
+        self.store
+            .as_ref()
+            .expect("ObservedStore already taken")
+            .as_context()
+    }
+}
+
+impl wasmtime::AsContextMut for ObservedStore {
+    fn as_context_mut(&mut self) -> wasmtime::StoreContextMut<'_, Self::Data> {
+        self.store
+            .as_mut()
+            .expect("ObservedStore already taken")
+            .as_context_mut()
+    }
+}
+
+impl Drop for ObservedStore {
+    fn drop(&mut self) {
+        if let Some(store) = self.store.as_ref() {
+            self.emit(store);
         }
     }
 }

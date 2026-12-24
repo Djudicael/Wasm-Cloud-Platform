@@ -43,6 +43,7 @@ fn start_epoch_thread(engine: &Engine) -> Result<(), PlatformError> {
 pub struct WasmRuntime {
     pub engine: Arc<Engine>,
     artifact_hmac_key: Option<[u8; 32]>,
+    p3_warm_pool: executor::P3WarmPoolConfig,
 }
 
 impl WasmRuntime {
@@ -58,9 +59,13 @@ impl WasmRuntime {
     ) -> Result<Self, PlatformError> {
         let engine = compiler::build_engine(runtime)?;
         start_epoch_thread(&engine)?;
+        let p3_warm_pool = runtime
+            .map(executor::P3WarmPoolConfig::from_runtime_section)
+            .unwrap_or_default();
         Ok(WasmRuntime {
             engine: Arc::new(engine),
             artifact_hmac_key: None,
+            p3_warm_pool,
         })
     }
 
@@ -85,14 +90,15 @@ impl WasmRuntime {
         artifact_bytes: &[u8],
         config: AppConfig,
     ) -> Result<PreparedModule, PlatformError> {
-        match self.artifact_hmac_key.as_ref() {
+        let prepared = match self.artifact_hmac_key.as_ref() {
             Some(key) => PreparedModule::from_authenticated_artifact(
                 self.engine.clone(),
                 artifact_bytes,
                 key,
                 config,
-            ),
-            None => PreparedModule::from_artifact(self.engine.clone(), artifact_bytes, config),
-        }
+            )?,
+            None => PreparedModule::from_artifact(self.engine.clone(), artifact_bytes, config)?,
+        };
+        Ok(prepared.with_p3_warm_pool(self.p3_warm_pool))
     }
 }

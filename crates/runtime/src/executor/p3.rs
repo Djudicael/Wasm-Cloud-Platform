@@ -1,10 +1,82 @@
 //! P3 HTTP services run on the same dedicated identity thread as P2 services.
 use super::*;
 use http_body_util::{BodyExt, Full, Limited};
-use wasmtime_wasi_http::p3::{bindings::ServicePre, Request};
+use std::collections::VecDeque;
+use std::sync::Mutex;
+use wasmtime_wasi_http::p3::{
+    bindings::{Service, ServicePre},
+    Request,
+};
 mod sockets;
 
 const MAX_BODY: usize = 16 * 1024 * 1024;
+
+struct WarmP3Slot {
+    store: Store<StoreState>,
+    service: Service,
+    created_at: Instant,
+    request_count: u64,
+}
+
+impl WarmP3Slot {
+    fn is_reusable(&self, cfg: P3WarmPoolConfig, memory_limit_bytes: u64) -> bool {
+        if cfg.max_warm_instances == 0 {
+            return false;
+        }
+        if cfg.max_requests > 0 && self.request_count >= cfg.max_requests {
+            return false;
+        }
+        if !cfg.max_age.is_zero() && self.created_at.elapsed() >= cfg.max_age {
+            return false;
+        }
+        self.store.data().limiter.current_memory() <= memory_limit_bytes
+    }
+}
+
+fn pop_warm_slot(
+    pool: &Mutex<VecDeque<WarmP3Slot>>,
+    cfg: P3WarmPoolConfig,
+    memory_limit_bytes: u64,
+) -> Option<WarmP3Slot> {
+    if cfg.max_warm_instances == 0 {
+        return None;
+    }
+    let mut guard = pool.lock().ok()?;
+    while let Some(slot) = guard.pop_back() {
+        if slot.is_reusable(cfg, memory_limit_bytes) {
+            return Some(slot);
+        }
+        // Expired or over-limit slot is dropped here.
+    }
+    None
+}
+
+fn push_warm_slot(
+    pool: &Mutex<VecDeque<WarmP3Slot>>,
+    slot: WarmP3Slot,
+    cfg: P3WarmPoolConfig,
+    memory_limit_bytes: u64,
+) {
+    if !slot.is_reusable(cfg, memory_limit_bytes) {
+        return;
+    }
+    if let Ok(mut guard) = pool.lock() {
+        if guard.len() < cfg.max_warm_instances {
+            guard.push_back(slot);
+        }
+    }
+}
+
+fn is_benign_h2_disconnect(error: &hyper::Error) -> bool {
+    if error.is_closed() || error.is_canceled() || error.is_incomplete_message() {
+        return true;
+    }
+    let msg = error.to_string().to_ascii_lowercase();
+    msg.contains("connection closed before reading preface")
+        || msg.contains("connection reset")
+        || msg.contains("broken pipe")
+        || msg.contains("unexpected eof")
+}
 
 pub(super) fn is_service(engine: &Engine, module: &Component) -> bool {
     module
@@ -40,6 +112,8 @@ pub(super) fn spawn(
     let engine = prepared.engine.clone();
     let config = Arc::new(prepared.config.clone());
     let env = Arc::new(env);
+    let warm_pool_cfg = prepared.p3_warm_pool;
+    let warm_pool: Arc<Mutex<VecDeque<WarmP3Slot>>> = Arc::new(Mutex::new(VecDeque::new()));
     let policy = resolve_instance_policy(&config, addr.port())?;
     let counters = Arc::new(PolicyCounters::new());
     counters.http_activity.enable_http_serving();
@@ -85,14 +159,18 @@ pub(super) fn spawn(
                     _ = connections.join_next(), if !connections.is_empty() => {},
                     accepted = listener.accept() => {
                         let (client, _) = accepted?;
+                        let _ = client.set_nodelay(true);
                         let (pre, engine, config, env, check, counters) =
                             (pre.clone(), engine.clone(), config.clone(), env.clone(), check.clone(), task_counters.clone());
                         let observer = observer.clone();
+                        let warm_pool = warm_pool.clone();
+                        let conn_app_id = config.id.0.clone();
                         connections.spawn(async move {
                             let service = service_fn(move |mut req: hyper::Request<hyper::body::Incoming>| {
                                 let (pre, engine, config, env, check, counters) =
                                     (pre.clone(), engine.clone(), config.clone(), env.clone(), check.clone(), counters.clone());
                                 let observer = observer.clone();
+                                let warm_pool = warm_pool.clone();
                                 async move {
                                     let Some(activity) = counters.http_activity.begin() else {
                                         return Ok::<_, wasmtime::Error>(hyper::Response::builder().status(503).body(crate::request_activity::ActivityBody::new(Full::new(bytes::Bytes::new()), None))?);
@@ -101,32 +179,64 @@ pub(super) fn spawn(
                                         return Ok::<_, wasmtime::Error>(hyper::Response::builder().status(403).body(crate::request_activity::ActivityBody::new(Full::new(bytes::Bytes::new()), Some(activity)))?);
                                     }
                                     let names: Vec<_> = req.headers().keys().filter(|n| n.as_str().starts_with("x-trigger-")).cloned().collect(); for name in names { req.headers_mut().remove(name); }
-                                    let state = build_store_state(&config, &env, addr.port(), check, Some(counters))?;
-                                    let mut store = Store::new(&engine, state);
-                                    store.limiter(|s| &mut s.limiter);
+                                    let memory_limit_bytes = config.memory_limit.to_bytes();
+                                    let reused_slot = pop_warm_slot(&warm_pool, warm_pool_cfg, memory_limit_bytes);
+                                    let (mut store, existing_service, slot_created_at, slot_requests) = match reused_slot {
+                                        Some(slot) => (slot.store, Some(slot.service), slot.created_at, slot.request_count),
+                                        None => {
+                                            let state = build_store_state(&config, &env, addr.port(), check, Some(counters))?;
+                                            let mut store = Store::new(&engine, state);
+                                            store.limiter(|s| &mut s.limiter);
+                                            (store, None, Instant::now(), 0)
+                                        }
+                                    };
                                     configure_async_request_store(&mut store, config.fuel_quota, config.request_timeout_ms)?;
                                     let mut store = observations::ObservedStore::new(store, observer, config.fuel_quota.0);
                                     let response_status = store.status.clone();
                                     let request_timeout = common::types::request_timeout_duration(config.request_timeout_ms).map_err(wasmtime::Error::msg)?;
+                                    let mut active_service = existing_service;
                                     let result = tokio::time::timeout(request_timeout, async {
-                                    let service = pre.instantiate_async(&mut store).await?;
-                                    let req = req.map(|b| Limited::new(b, MAX_BODY).map_err(|_| wasmtime_wasi_http::Error::HttpRequestBodySize(None)));
-                                    let (req, io) = Request::from_http(&mut store.data_mut().http_hooks, req);
-                                    let response = store.run_concurrent(async |accessor| {
-                                        let (response, ()) = tokio::try_join!(async {
-                                            let response = service.handle(accessor, req).await?
-                                                .map_err(|e| wasmtime::format_err!("P3 HTTP handler failed: {e:?}"))?;
-                                            let response = accessor.with(|s| response.into_http(s, async { Ok(()) }))?;
-                                            response_status.store(response.status().as_u16(), std::sync::atomic::Ordering::Relaxed);
-                                            let (parts, body) = response.into_parts();
-                                            let body = Limited::new(body, MAX_BODY).collect().await.map_err(|e| wasmtime::format_err!("P3 response body error: {e}"))?.to_bytes();
-                                            wasmtime::error::Ok(hyper::Response::from_parts(parts, Full::new(body)))
-                                        }, async { io.await.map_err(wasmtime::Error::from) })?;
-                                        wasmtime::error::Ok(response)
-                                    }).await??;
-                                    Ok::<_, wasmtime::Error>(response)
+                                        let service = match active_service.as_ref() {
+                                            Some(service) => service,
+                                            None => {
+                                                let created = pre.instantiate_async(&mut store).await?;
+                                                active_service.insert(created)
+                                            }
+                                        };
+                                        let req = req.map(|b| Limited::new(b, MAX_BODY).map_err(|_| wasmtime_wasi_http::Error::HttpRequestBodySize(None)));
+                                        let (req, io) = Request::from_http(&mut store.data_mut().http_hooks, req);
+                                        let response = store.run_concurrent(async |accessor| {
+                                            let (response, ()) = tokio::try_join!(async {
+                                                let response = service.handle(accessor, req).await?
+                                                    .map_err(|e| wasmtime::format_err!("P3 HTTP handler failed: {e:?}"))?;
+                                                let response = accessor.with(|s| response.into_http(s, async { Ok(()) }))?;
+                                                response_status.store(response.status().as_u16(), std::sync::atomic::Ordering::Relaxed);
+                                                let (parts, body) = response.into_parts();
+                                                let body = Limited::new(body, MAX_BODY).collect().await.map_err(|e| wasmtime::format_err!("P3 response body error: {e}"))?.to_bytes();
+                                                wasmtime::error::Ok(hyper::Response::from_parts(parts, Full::new(body)))
+                                            }, async { io.await.map_err(wasmtime::Error::from) })?;
+                                            wasmtime::error::Ok(response)
+                                        }).await??;
+                                        Ok::<_, wasmtime::Error>(response)
                                     }).await.unwrap_or_else(|_| Err(wasmtime::format_err!("application request deadline exceeded")));
-                                    store.finish(result.is_err(), result.as_ref().err().is_some_and(|e| e.downcast_ref::<wasmtime::Trap>().is_some()));
+                                    let failed = result.is_err();
+                                    let is_trap = result.as_ref().err().is_some_and(|e| e.downcast_ref::<wasmtime::Trap>().is_some());
+                                    let store = store.into_store(failed, is_trap);
+                                    if !failed && !is_trap {
+                                        if let Some(service) = active_service {
+                                            push_warm_slot(
+                                                &warm_pool,
+                                                WarmP3Slot {
+                                                    store,
+                                                    service,
+                                                    created_at: slot_created_at,
+                                                    request_count: slot_requests.saturating_add(1),
+                                                },
+                                                warm_pool_cfg,
+                                                memory_limit_bytes,
+                                            );
+                                        }
+                                    }
                                     result.map(|response| response.map(|body| crate::request_activity::ActivityBody::new(body, Some(activity))))
                                 }
                             });
@@ -135,7 +245,11 @@ pub(super) fn spawn(
                                 .max_concurrent_streams(256)
                                 .max_header_list_size(64 * 1024);
                             if let Err(error) = h2_builder.serve_connection(TokioIo::new(client), service).await {
-                                tracing::warn!(%error, "P3 HTTP adapter connection failed");
+                                if is_benign_h2_disconnect(&error) {
+                                    tracing::debug!(app_id = %conn_app_id, %error, "P3 HTTP adapter connection closed");
+                                } else {
+                                    tracing::warn!(app_id = %conn_app_id, %error, "P3 HTTP adapter connection failed");
+                                }
                             }
                         });
                     }

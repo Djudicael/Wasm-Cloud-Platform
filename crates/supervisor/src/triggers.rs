@@ -157,10 +157,13 @@ impl Scheduler {
             self.supervisor.trigger_idle.send_replace(true);
             return;
         }
+        const ACTIVE_POLL_INTERVAL: Duration = Duration::from_millis(50);
+        const IDLE_POLL_INTERVAL: Duration = Duration::from_millis(250);
         let mut entries: HashMap<(AppId, String), Entry> = HashMap::new();
         let mut jobs = JoinSet::new();
         let global = Arc::new(Semaphore::new(256));
-        let mut interval = tokio::time::interval(Duration::from_millis(50));
+        let mut current_period = IDLE_POLL_INTERVAL;
+        let mut interval = tokio::time::interval(current_period);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
@@ -174,6 +177,17 @@ impl Scheduler {
                         // Fail closed: stop outstanding delivery when authoritative state is unavailable.
                         entries.clear();
                         tracing::error!(%error, "schedule reconciliation failed");
+                    }
+                    let desired_period = if entries.is_empty() {
+                        IDLE_POLL_INTERVAL
+                    } else {
+                        ACTIVE_POLL_INTERVAL
+                    };
+                    if desired_period != current_period {
+                        current_period = desired_period;
+                        interval = tokio::time::interval(current_period);
+                        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                        interval.tick().await;
                     }
                 }
             }
@@ -192,52 +206,64 @@ impl Scheduler {
         jobs: &mut JoinSet<()>,
         global: &Arc<Semaphore>,
     ) -> Result<(), String> {
-        if self
-            .supervisor
-            .store
-            .load_meta("control-node-draining")
-            .map_err(|e| e.to_string())?
-            .as_deref()
-            == Some("true")
-        {
-            return Ok(());
-        }
-        let now = now_ms();
-        let apps = self
-            .supervisor
-            .store
-            .list_deployed_apps()
-            .map_err(|e| e.to_string())?;
-        let mut present = HashSet::new();
-        for app in apps {
-            if self
-                .supervisor
-                .paused_triggers
-                .read()
-                .await
-                .contains(&app.0)
-            {
-                continue;
-            }
-            let config = self
-                .supervisor
-                .store
-                .load_config(&app)
-                .map_err(|e| e.to_string())?
-                .ok_or("application config disappeared")?;
-            common::triggers::validate(&config.triggers)?;
-            for trigger in &config.triggers {
-                let schedule = trigger.schedule();
-                if self
-                    .supervisor
-                    .store
-                    .load_meta(&format!("control-trigger-paused:{}|{}", app.0, schedule.id))
+        let paused_apps: HashSet<String> = self.supervisor.paused_triggers.read().await.clone();
+        let store = self.supervisor.store.clone();
+        type ActiveSchedules = Vec<(AppId, Vec<ScheduleTrigger>)>;
+        let snapshot =
+            tokio::task::spawn_blocking(move || -> Result<Option<ActiveSchedules>, String> {
+                if store
+                    .load_meta("control-node-draining")
                     .map_err(|e| e.to_string())?
                     .as_deref()
                     == Some("true")
                 {
-                    continue;
+                    return Ok(None);
                 }
+                let apps = store.list_deployed_apps().map_err(|e| e.to_string())?;
+                let mut active = Vec::new();
+                for app in apps {
+                    if paused_apps.contains(&app.0) {
+                        continue;
+                    }
+                    let config = store
+                        .load_config(&app)
+                        .map_err(|e| e.to_string())?
+                        .ok_or("application config disappeared")?;
+                    if config.triggers.is_empty() {
+                        continue;
+                    }
+                    common::triggers::validate(&config.triggers)?;
+                    let mut schedules = Vec::new();
+                    for trigger in &config.triggers {
+                        let schedule = trigger.schedule();
+                        if store
+                            .load_meta(&format!("control-trigger-paused:{}|{}", app.0, schedule.id))
+                            .map_err(|e| e.to_string())?
+                            .as_deref()
+                            == Some("true")
+                        {
+                            continue;
+                        }
+                        schedules.push(schedule.clone());
+                    }
+                    if !schedules.is_empty() {
+                        active.push((app, schedules));
+                    }
+                }
+                Ok(Some(active))
+            })
+            .await
+            .map_err(|e| format!("schedule snapshot task failed: {e}"))??;
+
+        let Some(active_apps) = snapshot else {
+            return Ok(());
+        };
+
+        let now = now_ms();
+        let mut present = HashSet::new();
+        for (app, schedules) in active_apps {
+            for schedule in schedules {
+                let schedule = &schedule;
                 let key = (app.clone(), schedule.id.clone());
                 present.insert(key.clone());
                 if entries

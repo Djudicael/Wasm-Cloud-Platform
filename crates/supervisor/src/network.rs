@@ -1,6 +1,7 @@
 use common::types::AppId;
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use tokio::sync::RwLock;
 
@@ -12,7 +13,7 @@ pub struct RegisteredEndpoint {
     pub request_timeout_ms: Option<u32>,
 }
 
-type AppInstanceMap = HashMap<String, Vec<RegisteredEndpoint>>;
+type AppInstanceMap = HashMap<String, (AtomicUsize, Vec<RegisteredEndpoint>)>;
 type NamespaceInstanceMap = HashMap<String, AppInstanceMap>;
 
 /// Registry of running instances, scoped by namespace.
@@ -47,11 +48,17 @@ impl NamespaceRegistry {
     /// Register an instance endpoint for an app.
     pub async fn register_endpoint(&self, app_id: &AppId, endpoint: RegisteredEndpoint) {
         let mut map = self.instances.write().await;
-        map.entry(app_id.namespace().to_string())
+        let (_, endpoints) = map
+            .entry(app_id.namespace().to_string())
             .or_default()
             .entry(app_id.bare_app_name().to_string())
-            .or_default()
-            .push(endpoint);
+            .or_insert_with(|| (AtomicUsize::new(0), Vec::new()));
+        if !endpoints
+            .iter()
+            .any(|existing| existing.addr == endpoint.addr)
+        {
+            endpoints.push(endpoint);
+        }
         self.endpoint_owners
             .write()
             .await
@@ -64,7 +71,7 @@ impl NamespaceRegistry {
         self.endpoint_owners.write().await.remove(addr);
         if let Some(ns) = map.get_mut(app_id.namespace()) {
             let key = app_id.bare_app_name();
-            if let Some(addrs) = ns.get_mut(key) {
+            if let Some((_, addrs)) = ns.get_mut(key) {
                 addrs.retain(|endpoint| &endpoint.addr != addr);
                 if addrs.is_empty() {
                     ns.remove(key);
@@ -83,16 +90,20 @@ impl NamespaceRegistry {
             .map(|endpoint| endpoint.addr)
     }
 
-    /// Resolve a bare app name inside a given namespace to its local endpoint metadata.
+    /// Resolve a bare app name inside a given namespace to its local endpoint metadata,
+    /// distributing requests round-robin across all registered instances.
     pub async fn resolve_endpoint(
         &self,
         namespace: &str,
         bare_name: &str,
     ) -> Option<RegisteredEndpoint> {
         let map = self.instances.read().await;
-        map.get(namespace)
-            .and_then(|ns| ns.get(bare_name))
-            .and_then(|endpoints| endpoints.first().copied())
+        let (counter, endpoints) = map.get(namespace)?.get(bare_name)?;
+        if endpoints.is_empty() {
+            return None;
+        }
+        let idx = counter.fetch_add(1, Ordering::Relaxed) % endpoints.len();
+        Some(endpoints[idx])
     }
 
     /// Resolve an app by its destination port (for cross-namespace checks).
@@ -131,22 +142,14 @@ impl NamespaceRegistry {
         let mut result = HashMap::new();
         let map = self.instances.read().await;
         for (ns, apps) in map.iter() {
-            for (bare_name, addrs) in apps.iter() {
-                result.insert(format!("{ns}/{bare_name}"), addrs.clone());
+            for (bare_name, (_, endpoints)) in apps.iter() {
+                result.insert(
+                    format!("{ns}/{bare_name}"),
+                    endpoints.iter().map(|endpoint| endpoint.addr).collect(),
+                );
             }
         }
         result
-            .into_iter()
-            .map(|(key, endpoints)| {
-                (
-                    key,
-                    endpoints
-                        .into_iter()
-                        .map(|endpoint| endpoint.addr)
-                        .collect(),
-                )
-            })
-            .collect()
     }
 
     /// Get all services within a specific namespace, keyed by bare app name
@@ -157,17 +160,14 @@ impl NamespaceRegistry {
         namespace: &str,
     ) -> HashMap<String, Vec<SocketAddr>> {
         let map = self.instances.read().await;
-        map.get(namespace)
-            .cloned()
-            .unwrap_or_default()
-            .into_iter()
-            .map(|(bare_name, endpoints)| {
+        let Some(ns) = map.get(namespace) else {
+            return HashMap::new();
+        };
+        ns.iter()
+            .map(|(bare_name, (_, endpoints))| {
                 (
-                    bare_name,
-                    endpoints
-                        .into_iter()
-                        .map(|endpoint| endpoint.addr)
-                        .collect(),
+                    bare_name.clone(),
+                    endpoints.iter().map(|endpoint| endpoint.addr).collect(),
                 )
             })
             .collect()
@@ -176,3 +176,38 @@ impl NamespaceRegistry {
 
 /// Backwards-compatible re-export as LocalServiceRegistry.
 pub type LocalServiceRegistry = NamespaceRegistry;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn resolve_endpoint_round_robins_across_registered_instances() {
+        let registry = NamespaceRegistry::default();
+        let app = AppId("prod/oidc-hub:v1".to_string());
+        let addr1: SocketAddr = "127.0.0.1:10001".parse().unwrap();
+        let addr2: SocketAddr = "127.0.0.1:10002".parse().unwrap();
+        let addr3: SocketAddr = "127.0.0.1:10003".parse().unwrap();
+
+        for addr in [addr1, addr2, addr3] {
+            registry
+                .register_endpoint(
+                    &app,
+                    RegisteredEndpoint {
+                        addr,
+                        h2c: true,
+                        request_timeout_ms: None,
+                    },
+                )
+                .await;
+        }
+
+        let resolved: Vec<SocketAddr> = vec![
+            registry.resolve("prod", "oidc-hub").await.unwrap(),
+            registry.resolve("prod", "oidc-hub").await.unwrap(),
+            registry.resolve("prod", "oidc-hub").await.unwrap(),
+            registry.resolve("prod", "oidc-hub").await.unwrap(),
+        ];
+        assert_eq!(resolved, vec![addr1, addr2, addr3, addr1]);
+    }
+}

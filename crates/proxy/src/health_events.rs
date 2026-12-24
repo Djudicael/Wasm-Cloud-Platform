@@ -133,11 +133,8 @@ pub fn start_health_loop(
         loop {
             tokio::select! {
                 _ = interval.tick() => {
-                    // Evaluate all dependencies
-                    let mut dependencies = Vec::new();
-                    for checker in state.dependency_checkers.iter() {
-                        dependencies.push(checker.check());
-                    }
+                    // Read cached dependency snapshot (refreshed off the async runtime)
+                    let dependencies = state.cached_dependencies();
 
                     let status = crate::health::compute_status_for_probe(
                         &dependencies,
@@ -161,11 +158,8 @@ pub fn start_health_loop(
                     ).await;
                 }
                 _ = snapshot_interval.tick() => {
-                    // Publish periodic snapshot
-                    let mut dependencies = Vec::new();
-                    for checker in state.dependency_checkers.iter() {
-                        dependencies.push(checker.check());
-                    }
+                    // Publish periodic snapshot from cached dependency health
+                    let dependencies = state.cached_dependencies();
 
                     let status = crate::health::compute_status_for_probe(
                         &dependencies,

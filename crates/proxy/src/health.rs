@@ -33,6 +33,13 @@ pub struct HealthResponse {
 // Health State & Config
 // -----------------------------------------------------------------------------
 
+/// Cached result of the background dependency health evaluation.
+#[derive(Debug, Clone)]
+pub struct DependencySnapshot {
+    pub dependencies: Vec<DependencyHealth>,
+    pub updated_at: Instant,
+}
+
 /// Shared state for all health check endpoints.
 #[derive(Clone)]
 pub struct HealthState {
@@ -42,7 +49,8 @@ pub struct HealthState {
     pub started_at: Instant,
     pub startup_complete: Arc<std::sync::atomic::AtomicBool>,
     pub instance_count_provider: Arc<dyn InstanceCountProvider + Send + Sync>,
-    pub dependency_checkers: Arc<Vec<Box<dyn DependencyChecker + Send + Sync>>>,
+    pub dependency_checkers: Arc<Vec<Arc<dyn DependencyChecker + Send + Sync>>>,
+    pub dependency_cache: Arc<std::sync::RwLock<Option<DependencySnapshot>>>,
     pub app_health_registry: Arc<RwLock<AppHealthRegistry>>,
     pub config: HealthCheckConfig,
 }
@@ -60,10 +68,14 @@ pub struct HealthCheckConfig {
     pub failure_threshold: u32,
     /// Number of consecutive successes before marking a dependency healthy (default: 2).
     pub success_threshold: u32,
-    /// Interval between background health checks.
+    /// Interval between background health event evaluations.
     pub check_interval: std::time::Duration,
     /// Timeout for individual dependency checks.
     pub check_timeout: std::time::Duration,
+    /// Interval between background dependency snapshot refreshes (default: 2s).
+    pub probe_refresh_interval: std::time::Duration,
+    /// Maximum age of a dependency snapshot before probes report Unhealthy (default: 10s).
+    pub snapshot_max_age: std::time::Duration,
 }
 
 impl Default for HealthCheckConfig {
@@ -76,6 +88,124 @@ impl Default for HealthCheckConfig {
             success_threshold: 2,
             check_interval: std::time::Duration::from_secs(10),
             check_timeout: std::time::Duration::from_secs(5),
+            probe_refresh_interval: std::time::Duration::from_secs(2),
+            snapshot_max_age: std::time::Duration::from_secs(10),
+        }
+    }
+}
+
+impl HealthState {
+    /// Run all registered dependency checkers on blocking threads with per-checker
+    /// timeouts and publish the resulting snapshot into `dependency_cache`.
+    pub async fn refresh_dependency_snapshot(&self) -> Vec<DependencyHealth> {
+        let timeout = self.config.check_timeout;
+        let mut handles = Vec::with_capacity(self.dependency_checkers.len());
+        for checker in self.dependency_checkers.iter() {
+            let checker = Arc::clone(checker);
+            handles.push(async move {
+                let name = checker.name().to_string();
+                let blocking_checker = Arc::clone(&checker);
+                match tokio::time::timeout(
+                    timeout,
+                    tokio::task::spawn_blocking(move || blocking_checker.check()),
+                )
+                .await
+                {
+                    Ok(Ok(health)) => health,
+                    Ok(Err(join_err)) => DependencyHealth {
+                        name,
+                        status: common::health::DependencyStatus::Unhealthy,
+                        message: format!("dependency check task failed: {join_err}"),
+                        latency_ms: None,
+                        last_check: jiff::Timestamp::now().to_string(),
+                    },
+                    Err(_) => DependencyHealth {
+                        name,
+                        status: common::health::DependencyStatus::Unhealthy,
+                        message: format!(
+                            "dependency check timed out after {}ms",
+                            timeout.as_millis()
+                        ),
+                        latency_ms: Some(timeout.as_millis() as u64),
+                        last_check: jiff::Timestamp::now().to_string(),
+                    },
+                }
+            });
+        }
+
+        let dependencies = futures::future::join_all(handles).await;
+        if let Ok(mut guard) = self.dependency_cache.write() {
+            *guard = Some(DependencySnapshot {
+                dependencies: dependencies.clone(),
+                updated_at: Instant::now(),
+            });
+        }
+        dependencies
+    }
+
+    /// Spawn a dedicated background task that periodically refreshes the
+    /// in-memory dependency snapshot without blocking HTTP probe handlers.
+    pub fn start_dependency_monitor(&self) -> tokio::task::JoinHandle<()> {
+        let state = self.clone();
+        let interval_dur = self
+            .config
+            .probe_refresh_interval
+            .max(std::time::Duration::from_millis(100));
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(interval_dur);
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                interval.tick().await;
+                let _ = state.refresh_dependency_snapshot().await;
+            }
+        })
+    }
+
+    /// Read the cached dependency snapshot in O(1) without performing any
+    /// synchronous disk or network I/O. If the snapshot is older than
+    /// `config.snapshot_max_age`, an `Unhealthy` staleness entry is appended so
+    /// persistent dependency hangs are never masked.
+    pub fn cached_dependencies(&self) -> Vec<DependencyHealth> {
+        let max_age = self.config.snapshot_max_age;
+        if let Ok(guard) = self.dependency_cache.read() {
+            if let Some(snapshot) = guard.as_ref() {
+                let mut deps = snapshot.dependencies.clone();
+                let age = snapshot.updated_at.elapsed();
+                if age > max_age {
+                    deps.push(DependencyHealth {
+                        name: "health_monitor".to_string(),
+                        status: common::health::DependencyStatus::Unhealthy,
+                        message: format!(
+                            "dependency health snapshot is stale ({}ms > {}ms)",
+                            age.as_millis(),
+                            max_age.as_millis()
+                        ),
+                        latency_ms: Some(age.as_millis() as u64),
+                        last_check: jiff::Timestamp::now().to_string(),
+                    });
+                }
+                return deps;
+            }
+        }
+
+        if self.dependency_checkers.is_empty() {
+            return Vec::new();
+        }
+
+        let age = self.started_at.elapsed();
+        if age > max_age {
+            vec![DependencyHealth {
+                name: "health_monitor".to_string(),
+                status: common::health::DependencyStatus::Unhealthy,
+                message: format!(
+                    "dependency health snapshot unavailable after {}ms",
+                    age.as_millis()
+                ),
+                latency_ms: Some(age.as_millis() as u64),
+                last_check: jiff::Timestamp::now().to_string(),
+            }]
+        } else {
+            Vec::new()
         }
     }
 }
@@ -275,19 +405,14 @@ async fn startup_probe(State(state): State<Arc<HealthState>>) -> Response {
 }
 
 /// Liveness probe: is the node process alive and functional?
-/// Checks: redb readable/writable, memory within limits.
+/// Reads the cached dependency snapshot in O(1) without synchronous disk I/O.
 /// Does NOT check: NATS (node can be alive without NATS).
 async fn liveness_probe(State(state): State<Arc<HealthState>>) -> Response {
-    let mut dependencies = Vec::new();
-
-    // Check each registered dependency
-    for checker in state.dependency_checkers.iter() {
-        let health = checker.check();
-        // Only include "local" dependencies for liveness (not NATS)
-        if checker.name() != "nats" {
-            dependencies.push(health);
-        }
-    }
+    let dependencies: Vec<DependencyHealth> = state
+        .cached_dependencies()
+        .into_iter()
+        .filter(|dep| dep.name != "nats")
+        .collect();
 
     // Determine overall status based on local dependencies only
     let status = compute_status_for_probe(&dependencies, ProbeType::Liveness);
@@ -318,19 +443,18 @@ async fn liveness_probe(State(state): State<Arc<HealthState>>) -> Response {
 }
 
 /// Readiness probe: can the node serve traffic?
-/// Checks: all liveness checks + NATS connected + not under backpressure.
+/// Checks: cached dependency snapshot (O(1), non-blocking) + live backpressure state.
 async fn readiness_probe(State(state): State<Arc<HealthState>>) -> Response {
-    let mut dependencies = Vec::new();
     let accepting = state.backpressure.is_accepting();
 
-    // Rejection already establishes non-readiness. Avoid synchronous disk/database
-    // probes under pressure: they can stall the response and the async executor.
-    // Full dependency checks resume when accepting, and remain in detailed status.
-    if accepting {
-        for checker in state.dependency_checkers.iter() {
-            dependencies.push(checker.check());
-        }
-    }
+    // Rejection already establishes non-readiness immediately. When accepting,
+    // read the background-refreshed dependency snapshot in O(1) without any
+    // synchronous disk/database I/O on the Tokio worker thread.
+    let mut dependencies = if accepting {
+        state.cached_dependencies()
+    } else {
+        Vec::new()
+    };
 
     // Add backpressure as a virtual dependency
     dependencies.push(DependencyHealth {
@@ -379,11 +503,7 @@ async fn readiness_probe(State(state): State<Arc<HealthState>>) -> Response {
 /// Detailed status endpoint for operators.
 /// Always returns 200 with the full health report, regardless of health state.
 async fn detailed_status(State(state): State<Arc<HealthState>>) -> Json<NodeHealthReport> {
-    let mut dependencies = Vec::new();
-
-    for checker in state.dependency_checkers.iter() {
-        dependencies.push(checker.check());
-    }
+    let mut dependencies = state.cached_dependencies();
 
     dependencies.push(DependencyHealth {
         name: "backpressure".to_string(),
@@ -533,7 +653,8 @@ mod tests {
             started_at: Instant::now(),
             startup_complete: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             instance_count_provider: Arc::new(Counts),
-            dependency_checkers: Arc::new(vec![Box::new(Check(calls.clone()))]),
+            dependency_checkers: Arc::new(vec![Arc::new(Check(calls.clone()))]),
+            dependency_cache: Arc::new(std::sync::RwLock::new(None)),
             app_health_registry: Arc::new(RwLock::new(AppHealthRegistry::new())),
             config: HealthCheckConfig::default(),
         });
@@ -543,9 +664,107 @@ mod tests {
             StatusCode::SERVICE_UNAVAILABLE
         );
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        state.refresh_dependency_snapshot().await;
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
         signal.set_accepting();
         assert_eq!(readiness_probe(State(state)).await.status(), StatusCode::OK);
+        // Probe reads cached snapshot without re-running synchronous checker I/O.
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn blocking_dependency_checker_does_not_stall_readiness_and_staleness_returns_503() {
+        struct Counts;
+        impl InstanceCountProvider for Counts {
+            fn active_instance_count(&self) -> u32 {
+                0
+            }
+            fn deployed_app_count(&self) -> u32 {
+                0
+            }
+            fn app_health_summaries(&self) -> Vec<AppHealthSummary> {
+                vec![]
+            }
+        }
+        struct SlowCheck(std::time::Duration);
+        impl DependencyChecker for SlowCheck {
+            fn name(&self) -> &str {
+                "slow-redb"
+            }
+            fn check(&self) -> DependencyHealth {
+                std::thread::sleep(self.0);
+                DependencyHealth {
+                    name: self.name().into(),
+                    status: common::health::DependencyStatus::Healthy,
+                    message: "slow-ok".into(),
+                    latency_ms: Some(self.0.as_millis() as u64),
+                    last_check: String::new(),
+                }
+            }
+        }
+
+        let signal = Arc::new(BackpressureSignal::new());
+        let state = Arc::new(HealthState {
+            node_id: "test-nonblocking".into(),
+            nats_health: Arc::new(NatsHealth::new()),
+            backpressure: signal.clone(),
+            started_at: Instant::now(),
+            startup_complete: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            instance_count_provider: Arc::new(Counts),
+            dependency_checkers: Arc::new(vec![Arc::new(SlowCheck(
+                std::time::Duration::from_secs(5),
+            ))]),
+            dependency_cache: Arc::new(std::sync::RwLock::new(Some(DependencySnapshot {
+                dependencies: vec![DependencyHealth {
+                    name: "slow-redb".into(),
+                    status: common::health::DependencyStatus::Healthy,
+                    message: "ok".into(),
+                    latency_ms: Some(1),
+                    last_check: String::new(),
+                }],
+                updated_at: Instant::now(),
+            }))),
+            app_health_registry: Arc::new(RwLock::new(AppHealthRegistry::new())),
+            config: HealthCheckConfig {
+                probe_refresh_interval: std::time::Duration::from_millis(200),
+                check_timeout: std::time::Duration::from_secs(2),
+                snapshot_max_age: std::time::Duration::from_millis(80),
+                ..HealthCheckConfig::default()
+            },
+        });
+
+        let monitor = state.start_dependency_monitor();
+
+        // While the 5s blocking checker is running in the background, /readyz
+        // must still respond immediately (< 10ms) with 200 OK.
+        let started = Instant::now();
+        let resp = readiness_probe(State(state.clone())).await;
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(10),
+            "readiness_probe took {:?}",
+            started.elapsed()
+        );
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        // Once the snapshot exceeds snapshot_max_age (80ms) while the checker is
+        // still blocked, /readyz must flip to 503 Service Unavailable immediately.
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        let started = Instant::now();
+        let stale_resp = readiness_probe(State(state.clone())).await;
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(10),
+            "stale readiness_probe took {:?}",
+            started.elapsed()
+        );
+        assert_eq!(stale_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        // Backpressure rejection still returns 503 immediately regardless of cache.
+        signal.set_rejecting();
+        assert_eq!(
+            readiness_probe(State(state)).await.status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        monitor.abort();
     }
 
     #[test]

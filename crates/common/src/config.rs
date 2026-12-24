@@ -479,6 +479,23 @@ pub struct RuntimeSection {
     /// Maximum number of concurrent component instances when pooling is enabled.
     #[serde(default = "default_pooling_total_component_instances")]
     pub pooling_total_component_instances: u32,
+    /// Optional cap on total core instances across the pool (defaults to
+    /// `pooling_total_component_instances * 4` to accommodate multi-core WASI P3
+    /// components and adapter shims).
+    #[serde(default)]
+    pub pooling_total_core_instances: Option<u32>,
+    /// Optional cap on total linear memories across the pool (defaults to
+    /// `pooling_total_component_instances * 2`).
+    #[serde(default)]
+    pub pooling_total_memories: Option<u32>,
+    /// Optional cap on total tables across the pool (defaults to
+    /// `pooling_total_component_instances * 2`).
+    #[serde(default)]
+    pub pooling_total_tables: Option<u32>,
+    /// Optional cap on total async stacks across the pool (defaults to
+    /// `pooling_total_component_instances`).
+    #[serde(default)]
+    pub pooling_total_stacks: Option<u32>,
     /// Optional cap on core instances per component when pooling is enabled.
     #[serde(default)]
     pub pooling_max_core_instances_per_component: Option<u32>,
@@ -488,6 +505,30 @@ pub struct RuntimeSection {
     /// Optional cap on tables per component when pooling is enabled.
     #[serde(default)]
     pub pooling_max_tables_per_component: Option<u32>,
+    /// Maximum linear memory byte size per pooled slot (defaults to 512 MiB,
+    /// covering 4096-page P3 components and matching the 8192-page node ceiling).
+    #[serde(default)]
+    pub pooling_max_memory_size_bytes: Option<usize>,
+    /// Maximum elements per Wasm table in the pooling allocator (defaults to
+    /// 20_000, covering large WASI P3 components with >= 11_000 table elements).
+    #[serde(default)]
+    pub pooling_table_elements: Option<usize>,
+    /// Optional limit on retained unused warm slots in Wasmtime's pooling allocator.
+    #[serde(default)]
+    pub pooling_max_unused_warm_slots: Option<u32>,
+    /// Bounded number of warm WASI P3 `(Store, Service)` instances retained per
+    /// HTTP server instance for cross-request reuse (preserves in-memory caches
+    /// like `OnceLock`, JWKS, and pools). Set to `0` to instantiate fresh per request.
+    #[serde(default = "default_p3_warm_instance_pool_size")]
+    pub p3_warm_instance_pool_size: u32,
+    /// Maximum HTTP requests served by a single warm WASI P3 instance before
+    /// automatic recycling (0 disables request-count recycling).
+    #[serde(default = "default_p3_warm_instance_max_requests")]
+    pub p3_warm_instance_max_requests: u64,
+    /// Maximum lifetime in seconds of a warm WASI P3 instance before automatic
+    /// recycling (0 disables age-based recycling).
+    #[serde(default = "default_p3_warm_instance_max_age_secs")]
+    pub p3_warm_instance_max_age_secs: u64,
 }
 
 fn default_port_start() -> u16 {
@@ -522,6 +563,18 @@ fn default_pooling_total_component_instances() -> u32 {
     1000
 }
 
+fn default_p3_warm_instance_pool_size() -> u32 {
+    4
+}
+
+fn default_p3_warm_instance_max_requests() -> u64 {
+    10_000
+}
+
+fn default_p3_warm_instance_max_age_secs() -> u64 {
+    900
+}
+
 impl Default for RuntimeSection {
     fn default() -> Self {
         RuntimeSection {
@@ -553,9 +606,19 @@ impl Default for RuntimeSection {
             upgrade_signing_public_key: None,
             pooling_allocator: false,
             pooling_total_component_instances: default_pooling_total_component_instances(),
+            pooling_total_core_instances: None,
+            pooling_total_memories: None,
+            pooling_total_tables: None,
+            pooling_total_stacks: None,
             pooling_max_core_instances_per_component: None,
             pooling_max_memories_per_component: None,
             pooling_max_tables_per_component: None,
+            pooling_max_memory_size_bytes: None,
+            pooling_table_elements: None,
+            pooling_max_unused_warm_slots: None,
+            p3_warm_instance_pool_size: default_p3_warm_instance_pool_size(),
+            p3_warm_instance_max_requests: default_p3_warm_instance_max_requests(),
+            p3_warm_instance_max_age_secs: default_p3_warm_instance_max_age_secs(),
         }
     }
 }

@@ -63,17 +63,8 @@ async fn snapshot(state: &Control) -> Result<Value, StatusCode> {
     let revision = digest(
         &json!({"node":d.node_id,"cordoned":cordoned,"draining":draining,"execution":execution,"deployments":deployments}),
     )?;
-    let health = state.health.clone();
     let dependencies = if d.backpressure.is_accepting() {
-        tokio::task::spawn_blocking(move || {
-            health
-                .dependency_checkers
-                .iter()
-                .map(|c| c.check())
-                .collect::<Vec<_>>()
-        })
-        .await
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+        state.health.cached_dependencies()
     } else {
         Vec::new()
     };

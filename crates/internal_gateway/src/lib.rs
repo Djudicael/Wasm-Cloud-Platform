@@ -208,6 +208,11 @@ pub struct InternalGateway {
 
     /// Local token buckets for route- and endpoint-level rate limiting.
     route_rate_buckets: Arc<std::sync::Mutex<HashMap<String, LocalRouteBucket>>>,
+
+    /// Pooled HTTP/2 (h2c) upstream senders keyed by local instance address.
+    /// Reusing persistent h2c connections avoids per-request TCP+HTTP/2
+    /// handshakes and ephemeral port churn on the local mesh.
+    h2_pool: Arc<tokio::sync::Mutex<HashMap<SocketAddr, http2::SendRequest<axum::body::Body>>>>,
 }
 
 impl InternalGateway {
@@ -228,6 +233,7 @@ impl InternalGateway {
             max_body_size_bytes: DEFAULT_MAX_BODY_SIZE_BYTES,
             cold_start: None,
             route_rate_buckets: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            h2_pool: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
         }
     }
 
@@ -388,7 +394,10 @@ impl PendingForwardConnection {
     }
 }
 
+type H2Pool = Arc<tokio::sync::Mutex<HashMap<SocketAddr, http2::SendRequest<axum::body::Body>>>>;
+
 async fn forward_request(
+    h2_pool: &H2Pool,
     endpoint: supervisor::network::RegisteredEndpoint,
     method: http::Method,
     path_and_query: String,
@@ -398,7 +407,32 @@ async fn forward_request(
 ) -> Result<Response<axum::body::Body>, StatusCode> {
     // Only supervisor-registered target metadata can select a larger budget.
     let budget = forwarding_budget(&endpoint)?;
-    forward_with_budget(
+    forward_with_budget_pooled(
+        Some(h2_pool),
+        endpoint,
+        method,
+        path_and_query,
+        headers,
+        body,
+        target_app_name,
+        budget,
+    )
+    .await
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+async fn forward_with_budget(
+    endpoint: supervisor::network::RegisteredEndpoint,
+    method: http::Method,
+    path_and_query: String,
+    headers: HeaderMap,
+    body: axum::body::Body,
+    target_app_name: &str,
+    budget: Duration,
+) -> Result<Response<axum::body::Body>, StatusCode> {
+    forward_with_budget_pooled(
+        None,
         endpoint,
         method,
         path_and_query,
@@ -411,7 +445,8 @@ async fn forward_request(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn forward_with_budget(
+async fn forward_with_budget_pooled(
+    h2_pool: Option<&H2Pool>,
     endpoint: supervisor::network::RegisteredEndpoint,
     method: http::Method,
     path_and_query: String,
@@ -424,11 +459,6 @@ async fn forward_with_budget(
     // headers. It is never reset between phases. The caller can cancel earlier.
     let deadline = tokio::time::Instant::now() + budget;
     tokio::time::timeout_at(deadline, async {
-        let connect_deadline = deadline.min(tokio::time::Instant::now() + FORWARDING_TIMEOUT);
-        let stream = tokio::time::timeout_at(connect_deadline, tokio::net::TcpStream::connect(endpoint.addr))
-            .await.map_err(|_| StatusCode::GATEWAY_TIMEOUT)?
-            .map_err(|_| StatusCode::BAD_GATEWAY)?;
-        let io = TokioIo::new(stream);
         let req_builder = Request::builder().method(method).uri(
             path_and_query.parse::<Uri>().map_err(|_| StatusCode::BAD_REQUEST)?,
         );
@@ -437,18 +467,72 @@ async fn forward_with_budget(
         let mut forward_req = req_builder.body(body)
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         *forward_req.headers_mut() = headers;
+
         let response = if endpoint.h2c {
-            let (mut sender, conn) = http2::Builder::new(TokioExecutor::new()).handshake(io).await
-                .map_err(|_| StatusCode::BAD_GATEWAY)?;
-            let mut connection = PendingForwardConnection(Some(tokio::spawn(async move {
-                if let Err(error) = conn.await {
-                    tracing::warn!(error = %error, "[INTERNAL-GW] h2 upstream connection ended with error");
+            let mut pooled_sender = if let Some(pool) = h2_pool {
+                pool.lock().await.get(&endpoint.addr).cloned()
+            } else {
+                None
+            };
+
+            if let Some(ref mut sender) = pooled_sender {
+                if sender.ready().await.is_err() {
+                    if let Some(pool) = h2_pool {
+                        pool.lock().await.remove(&endpoint.addr);
+                    }
+                    pooled_sender = None;
                 }
-            })));
-            let response = sender.send_request(forward_req).await.map_err(|_| StatusCode::BAD_GATEWAY)?;
-            connection.keep_for_response_body();
-            response
+            }
+
+            if let Some(mut sender) = pooled_sender {
+                match sender.send_request(forward_req).await {
+                    Ok(resp) => resp,
+                    Err(_) => {
+                        if let Some(pool) = h2_pool {
+                            pool.lock().await.remove(&endpoint.addr);
+                        }
+                        return Err(StatusCode::BAD_GATEWAY);
+                    }
+                }
+            } else {
+                let connect_deadline = deadline.min(tokio::time::Instant::now() + FORWARDING_TIMEOUT);
+                let stream = tokio::time::timeout_at(connect_deadline, tokio::net::TcpStream::connect(endpoint.addr))
+                    .await.map_err(|_| StatusCode::GATEWAY_TIMEOUT)?
+                    .map_err(|_| StatusCode::BAD_GATEWAY)?;
+                let _ = stream.set_nodelay(true);
+                let io = TokioIo::new(stream);
+                let (mut sender, conn) = http2::Builder::new(TokioExecutor::new()).handshake(io).await
+                    .map_err(|_| StatusCode::BAD_GATEWAY)?;
+                let evict_pool = h2_pool.cloned();
+                let evict_addr = endpoint.addr;
+                let mut connection = PendingForwardConnection(Some(tokio::spawn(async move {
+                    if let Err(error) = conn.await {
+                        if error.is_closed() || error.is_canceled() {
+                            tracing::debug!(error = %error, addr = %evict_addr, "[INTERNAL-GW] h2 upstream connection closed");
+                        } else {
+                            tracing::warn!(error = %error, addr = %evict_addr, "[INTERNAL-GW] h2 upstream connection ended with error");
+                        }
+                    }
+                    if let Some(pool) = evict_pool {
+                        pool.lock().await.remove(&evict_addr);
+                    }
+                })));
+                if let Some(pool) = h2_pool {
+                    pool.lock().await.insert(endpoint.addr, sender.clone());
+                }
+                let response = sender.send_request(forward_req).await.map_err(|_| {
+                    StatusCode::BAD_GATEWAY
+                })?;
+                connection.keep_for_response_body();
+                response
+            }
         } else {
+            let connect_deadline = deadline.min(tokio::time::Instant::now() + FORWARDING_TIMEOUT);
+            let stream = tokio::time::timeout_at(connect_deadline, tokio::net::TcpStream::connect(endpoint.addr))
+                .await.map_err(|_| StatusCode::GATEWAY_TIMEOUT)?
+                .map_err(|_| StatusCode::BAD_GATEWAY)?;
+            let _ = stream.set_nodelay(true);
+            let io = TokioIo::new(stream);
             let (mut sender, conn) = http1::Builder::new().handshake(io).await
                 .map_err(|_| StatusCode::BAD_GATEWAY)?;
             let mut connection = PendingForwardConnection(Some(tokio::spawn(async move {
@@ -560,7 +644,7 @@ async fn proxy_handler(
             .and_then(|snapshot| ns_map.resolve_connection(snapshot))
         {
             Some(identity) => {
-                tracing::info!(
+                tracing::debug!(
                     source_port = peer_addr.port(),
                     namespace = %identity.namespace,
                     app_id = %identity.app_id,
@@ -601,7 +685,7 @@ async fn proxy_handler(
             StatusCode::BAD_REQUEST
         })?;
 
-    tracing::info!(
+    tracing::debug!(
         target_app = %target_app_name,
         target_namespace = %target_namespace,
         method = %method,
@@ -723,7 +807,7 @@ async fn proxy_handler(
         }
     };
 
-    tracing::info!(
+    tracing::debug!(
         target_addr = %target_endpoint.addr,
         h2c = target_endpoint.h2c,
         "[INTERNAL-GW] resolved target address"
@@ -888,6 +972,7 @@ async fn proxy_handler(
         .admit(&target_app_id.0)
         .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
     let result: Result<Response<axum::body::Body>, StatusCode> = match forward_request(
+        &gw.h2_pool,
         target_endpoint,
         method.clone(),
         path_and_query,
@@ -911,41 +996,53 @@ async fn proxy_handler(
     };
 
     let latency_ms = start_time.elapsed().as_millis() as u64;
-    let audit_path = cached_audit_log_path();
+    let status_code = result.as_ref().map(|r| r.status().as_u16()).unwrap_or(0);
+    let is_cross_ns = caller_identity.namespace != target_namespace;
+    let is_error_or_5xx = result.is_err() || status_code >= 500;
 
-    let event_type = if result.is_err() {
-        if caller_identity.namespace != target_namespace {
+    if is_error_or_5xx || is_cross_ns {
+        let audit_path = cached_audit_log_path();
+        let event_type = if result.is_err() && is_cross_ns {
             AuditEventType::CrossNamespaceDenied
         } else {
             AuditEventType::InternalGatewayRequest
-        }
-    } else {
-        AuditEventType::InternalGatewayRequest
-    };
+        };
 
-    let event = AuditEvent {
-        timestamp: jiff::Timestamp::now().as_millisecond() as u64,
-        node_id: cached_node_id().to_string(),
-        event_type,
-        actor: caller_identity.app_id.clone(),
-        app_id: format!("{}/{}", target_namespace, target_app_name),
-        details: serde_json::json!({
-            "caller_namespace": &caller_identity.namespace,
-            "caller_app_id": &caller_identity.app_id,
-            "caller_tid": caller_identity.tid,
-            "target_namespace": target_namespace,
-            "target_app": target_app_name,
-            "path": path,
-            "method": req_method_str,
-            "latency_ms": latency_ms,
-            "source_port": peer_addr.port(),
-            "allowed": result.is_ok(),
-            "status_code": result.as_ref().map(|r| r.status().as_u16()).unwrap_or(0),
-        }),
-    };
-    drop(tokio::task::spawn_blocking(move || {
-        write_audit_event(audit_path, &event);
-    }));
+        let event = AuditEvent {
+            timestamp: jiff::Timestamp::now().as_millisecond() as u64,
+            node_id: cached_node_id().to_string(),
+            event_type,
+            actor: caller_identity.app_id.clone(),
+            app_id: format!("{}/{}", target_namespace, target_app_name),
+            details: serde_json::json!({
+                "caller_namespace": &caller_identity.namespace,
+                "caller_app_id": &caller_identity.app_id,
+                "caller_tid": caller_identity.tid,
+                "target_namespace": target_namespace,
+                "target_app": target_app_name,
+                "path": path,
+                "method": req_method_str,
+                "latency_ms": latency_ms,
+                "source_port": peer_addr.port(),
+                "allowed": result.is_ok(),
+                "status_code": status_code,
+            }),
+        };
+        drop(tokio::task::spawn_blocking(move || {
+            write_audit_event(audit_path, &event);
+        }));
+    } else {
+        tracing::debug!(
+            caller_app = %caller_identity.app_id,
+            target_app = %target_app_name,
+            target_namespace = %target_namespace,
+            method = %req_method_str,
+            path = %path,
+            status_code,
+            latency_ms,
+            "[INTERNAL-GW] request completed"
+        );
+    }
 
     result
 }

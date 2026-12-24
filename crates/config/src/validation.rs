@@ -685,6 +685,26 @@ pub(crate) fn validate_config(config: &NodeConfig) -> Result<(), PlatformError> 
         errors.push("runtime.pooling_total_component_instances must be > 0".to_string());
     }
     if config.runtime.pooling_allocator {
+        if let Some(v) = config.runtime.pooling_total_core_instances {
+            if v == 0 {
+                errors.push("runtime.pooling_total_core_instances must be > 0".to_string());
+            }
+        }
+        if let Some(v) = config.runtime.pooling_total_memories {
+            if v == 0 {
+                errors.push("runtime.pooling_total_memories must be > 0".to_string());
+            }
+        }
+        if let Some(v) = config.runtime.pooling_total_tables {
+            if v == 0 {
+                errors.push("runtime.pooling_total_tables must be > 0".to_string());
+            }
+        }
+        if let Some(v) = config.runtime.pooling_total_stacks {
+            if v == 0 {
+                errors.push("runtime.pooling_total_stacks must be > 0".to_string());
+            }
+        }
         if let Some(v) = config.runtime.pooling_max_core_instances_per_component {
             if v == 0 {
                 errors.push(
@@ -700,6 +720,19 @@ pub(crate) fn validate_config(config: &NodeConfig) -> Result<(), PlatformError> 
         if let Some(v) = config.runtime.pooling_max_tables_per_component {
             if v == 0 {
                 errors.push("runtime.pooling_max_tables_per_component must be > 0".to_string());
+            }
+        }
+        if let Some(v) = config.runtime.pooling_max_memory_size_bytes {
+            if v < 65_536 {
+                errors.push(
+                    "runtime.pooling_max_memory_size_bytes must be >= 65536 (1 Wasm page)"
+                        .to_string(),
+                );
+            }
+        }
+        if let Some(v) = config.runtime.pooling_table_elements {
+            if v == 0 {
+                errors.push("runtime.pooling_table_elements must be > 0".to_string());
             }
         }
     }

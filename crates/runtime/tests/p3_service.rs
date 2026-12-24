@@ -223,3 +223,201 @@ async fn p3_postgres_streams_and_egress_quota() {
     .await
     .expect("P3 database test timed out");
 }
+
+async fn try_request(addr: std::net::SocketAddr, path: &str) -> Result<(u16, String), String> {
+    let stream = loop {
+        match tokio::net::TcpStream::connect(addr).await {
+            Ok(stream) => break stream,
+            Err(_) => tokio::time::sleep(std::time::Duration::from_millis(10)).await,
+        }
+    };
+    let (mut client, connection) =
+        hyper::client::conn::http2::handshake::<_, _, Empty<bytes::Bytes>>(
+            TokioExecutor::new(),
+            TokioIo::new(stream),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    let task = tokio::spawn(connection);
+    let req = hyper::Request::builder()
+        .uri(format!("http://localhost{path}"))
+        .body(Empty::<bytes::Bytes>::new())
+        .unwrap();
+    let result = match client.send_request(req).await {
+        Ok(response) => {
+            let status = response.status().as_u16();
+            let body = response
+                .into_body()
+                .collect()
+                .await
+                .map_err(|e| e.to_string())?
+                .to_bytes();
+            Ok((status, String::from_utf8(body.to_vec()).unwrap()))
+        }
+        Err(e) => Err(e.to_string()),
+    };
+    drop(client);
+    task.abort();
+    result
+}
+
+/// Requires `cargo build --target wasm32-wasip3 -p http-p3-probe` first.
+#[tokio::test]
+#[ignore = "requires the explicitly built P3 WASI probe"]
+async fn p3_warm_instance_reuses_once_lock_and_recycles_after_trap() {
+    let artifact = compiled_p3_probe();
+    tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        let runtime = WasmRuntime::new().unwrap();
+        let mut config = AppConfig::default_for(AppId("test/p3-warm:v1".into()));
+        config.fuel_quota = FuelQuota(2_000_000_000);
+        config.memory_limit = MemoryPages(2048);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        let prepared = runtime.prepare(artifact, config).unwrap();
+        let server = prepared
+            .spawn_http_server(
+                vec![("PROBE_HTTP_TARGET".into(), "http://127.0.0.1:9".into())],
+                addr,
+                Some(std::sync::Arc::new(|_, _| Box::pin(async { false }))),
+                None,
+            )
+            .unwrap();
+
+        // 100 sequential requests must reuse the same warm instance: OnceLock
+        // initializes exactly once (init:1) while REQ_COUNT advances to 100.
+        for i in 1..=100u64 {
+            assert_eq!(
+                request(addr, "/probe/once-count").await,
+                (200, format!("init:1:req:{i}"))
+            );
+        }
+
+        // Egress policy remains strictly enforced on the warm reused instance.
+        assert_eq!(request(addr, "/probe/http").await, (200, "denied".into()));
+        assert!(
+            server
+                .policy_counters
+                .connection_denied_total
+                .load(Ordering::Relaxed)
+                > 0
+        );
+
+        // Trigger a Wasm trap: the trapped warm slot must be discarded so the
+        // next request instantiates a clean instance (req resets to 1).
+        assert!(try_request(addr, "/probe/trap").await.is_err());
+        assert_eq!(
+            request(addr, "/probe/once-count").await,
+            (200, "init:1:req:1".into())
+        );
+
+        let _ = server.shutdown_tx.send(());
+        assert!(server.task.await.unwrap().trap.is_none());
+    })
+    .await
+    .expect("P3 warm reuse test timed out");
+}
+
+/// Requires `cargo build --target wasm32-wasip3 -p http-p3-probe` first.
+#[tokio::test]
+#[ignore = "requires the explicitly built P3 WASI probe"]
+async fn p3_pooling_allocator_concurrent_load() {
+    tokio::time::timeout(std::time::Duration::from_secs(90), async {
+        let rt_cfg = common::config::RuntimeSection {
+            pooling_allocator: true,
+            pooling_total_component_instances: 64,
+            ..Default::default()
+        };
+        let runtime = WasmRuntime::new_with_runtime_config(Some(&rt_cfg)).unwrap();
+        let wasm_bytes = std::fs::read(find_p3_probe_wasm()).unwrap();
+        let artifact = runtime.compile(&wasm_bytes).unwrap();
+
+        let mut config = AppConfig::default_for(AppId("test/p3-pool:v1".into()));
+        config.fuel_quota = FuelQuota(2_000_000_000);
+        config.memory_limit = MemoryPages(2048);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        let prepared = runtime.prepare(&artifact, config).unwrap();
+        let server = prepared
+            .spawn_http_server(vec![], addr, None, None)
+            .unwrap();
+
+        let mut tasks = tokio::task::JoinSet::new();
+        for _ in 0..32 {
+            tasks.spawn(async move { request(addr, "/health").await });
+        }
+        while let Some(res) = tasks.join_next().await {
+            assert_eq!(res.unwrap(), (200, "platform-p3-probe".into()));
+        }
+
+        let _ = server.shutdown_tx.send(());
+        assert!(server.task.await.unwrap().trap.is_none());
+    })
+    .await
+    .expect("P3 pooling allocator test timed out");
+}
+
+/// Requires `cargo build --target wasm32-wasip3 -p http-p3-probe` first.
+#[tokio::test]
+#[ignore = "requires the explicitly built P3 WASI probe"]
+async fn p3_multi_instance_prevents_cpu_head_of_line_blocking() {
+    let artifact = compiled_p3_probe();
+    tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        let runtime = WasmRuntime::new().unwrap();
+        let mut servers = Vec::new();
+        let mut addrs = Vec::new();
+        for i in 0..4 {
+            let mut config = AppConfig::default_for(AppId(format!("test/p3-multi-{i}:v1")));
+            config.fuel_quota = FuelQuota(5_000_000_000);
+            config.memory_limit = MemoryPages(2048);
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            drop(listener);
+            let prepared = runtime.prepare(artifact, config).unwrap();
+            let server = prepared
+                .spawn_http_server(vec![], addr, None, None)
+                .unwrap();
+            // Warm up each listener
+            assert_eq!(request(addr, "/health").await.0, 200);
+            servers.push(server);
+            addrs.push(addr);
+        }
+
+        // Launch a CPU-heavy request on instance 0 while firing fast requests
+        // across instances 1..4 concurrently.
+        let slow_addr = addrs[0];
+        let slow_task = tokio::spawn(async move {
+            let start = std::time::Instant::now();
+            let (status, body) = request(slow_addr, "/probe/cpu").await;
+            (status, body, start.elapsed())
+        });
+
+        // Give the slow request a brief head start onto instance 0's thread.
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        let fast_start = std::time::Instant::now();
+        let mut fast_tasks = tokio::task::JoinSet::new();
+        for &addr in &addrs[1..] {
+            fast_tasks.spawn(async move { request(addr, "/health").await });
+        }
+        while let Some(res) = fast_tasks.join_next().await {
+            assert_eq!(res.unwrap(), (200, "platform-p3-probe".into()));
+        }
+        let fast_elapsed = fast_start.elapsed();
+        let (slow_status, slow_body, _slow_elapsed) = slow_task.await.unwrap();
+        assert_eq!(slow_status, 200);
+        assert!(slow_body.starts_with("cpu:"));
+        assert!(
+            fast_elapsed < std::time::Duration::from_millis(250),
+            "fast requests on sibling P3 instances were stalled: {:?}",
+            fast_elapsed
+        );
+
+        for server in servers {
+            let _ = server.shutdown_tx.send(());
+            assert!(server.task.await.unwrap().trap.is_none());
+        }
+    })
+    .await
+    .expect("P3 multi-instance test timed out");
+}

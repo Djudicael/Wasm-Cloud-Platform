@@ -228,6 +228,22 @@ pub(crate) fn merge_config(base: NodeConfig, overlay: NodeConfig) -> NodeConfig 
                 .or(base.runtime.upgrade_signing_public_key),
             pooling_allocator: overlay.runtime.pooling_allocator,
             pooling_total_component_instances: overlay.runtime.pooling_total_component_instances,
+            pooling_total_core_instances: overlay
+                .runtime
+                .pooling_total_core_instances
+                .or(base.runtime.pooling_total_core_instances),
+            pooling_total_memories: overlay
+                .runtime
+                .pooling_total_memories
+                .or(base.runtime.pooling_total_memories),
+            pooling_total_tables: overlay
+                .runtime
+                .pooling_total_tables
+                .or(base.runtime.pooling_total_tables),
+            pooling_total_stacks: overlay
+                .runtime
+                .pooling_total_stacks
+                .or(base.runtime.pooling_total_stacks),
             pooling_max_core_instances_per_component: overlay
                 .runtime
                 .pooling_max_core_instances_per_component
@@ -240,6 +256,21 @@ pub(crate) fn merge_config(base: NodeConfig, overlay: NodeConfig) -> NodeConfig 
                 .runtime
                 .pooling_max_tables_per_component
                 .or(base.runtime.pooling_max_tables_per_component),
+            pooling_max_memory_size_bytes: overlay
+                .runtime
+                .pooling_max_memory_size_bytes
+                .or(base.runtime.pooling_max_memory_size_bytes),
+            pooling_table_elements: overlay
+                .runtime
+                .pooling_table_elements
+                .or(base.runtime.pooling_table_elements),
+            pooling_max_unused_warm_slots: overlay
+                .runtime
+                .pooling_max_unused_warm_slots
+                .or(base.runtime.pooling_max_unused_warm_slots),
+            p3_warm_instance_pool_size: overlay.runtime.p3_warm_instance_pool_size,
+            p3_warm_instance_max_requests: overlay.runtime.p3_warm_instance_max_requests,
+            p3_warm_instance_max_age_secs: overlay.runtime.p3_warm_instance_max_age_secs,
         },
         database: DatabaseSection {
             default_url: overlay.database.default_url,

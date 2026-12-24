@@ -105,6 +105,14 @@ fn configure_code_cache(
     Ok(Some(cache_dir_path))
 }
 
+/// Default pooling max memory size per slot: 512 MiB (8192 Wasm pages),
+/// matching the node ceiling and comfortably covering 4096-page WASI P3 components
+/// while avoiding Wasmtime's 4 GiB per-slot virtual reservation.
+const DEFAULT_POOLING_MAX_MEMORY_SIZE_BYTES: usize = 512 * 1024 * 1024;
+/// Default pooling table element limit: 20_000 elements, covering large WASI P3
+/// components (which commonly exceed 11_000 table elements).
+const DEFAULT_POOLING_TABLE_ELEMENTS: usize = 20_000;
+
 fn configure_pooling_allocator(config: &mut Config, runtime: Option<&RuntimeSection>) {
     let Some(runtime) = runtime else {
         return;
@@ -113,8 +121,32 @@ fn configure_pooling_allocator(config: &mut Config, runtime: Option<&RuntimeSect
         return;
     }
 
+    let instances = runtime.pooling_total_component_instances;
+    let total_core_instances = runtime
+        .pooling_total_core_instances
+        .unwrap_or_else(|| instances.saturating_mul(4));
+    let total_memories = runtime
+        .pooling_total_memories
+        .unwrap_or_else(|| instances.saturating_mul(2));
+    let total_tables = runtime
+        .pooling_total_tables
+        .unwrap_or_else(|| instances.saturating_mul(2));
+    let total_stacks = runtime.pooling_total_stacks.unwrap_or(instances);
+    let max_memory_size = runtime
+        .pooling_max_memory_size_bytes
+        .unwrap_or(DEFAULT_POOLING_MAX_MEMORY_SIZE_BYTES);
+    let table_elements = runtime
+        .pooling_table_elements
+        .unwrap_or(DEFAULT_POOLING_TABLE_ELEMENTS);
+
     let mut pooling = PoolingAllocationConfig::default();
-    pooling.total_component_instances(runtime.pooling_total_component_instances);
+    pooling.total_component_instances(instances);
+    pooling.total_core_instances(total_core_instances);
+    pooling.total_memories(total_memories);
+    pooling.total_tables(total_tables);
+    pooling.total_stacks(total_stacks);
+    pooling.max_memory_size(max_memory_size);
+    pooling.table_elements(table_elements);
     if let Some(v) = runtime.pooling_max_core_instances_per_component {
         pooling.max_core_instances_per_component(v);
     }
@@ -124,9 +156,18 @@ fn configure_pooling_allocator(config: &mut Config, runtime: Option<&RuntimeSect
     if let Some(v) = runtime.pooling_max_tables_per_component {
         pooling.max_tables_per_component(v);
     }
+    if let Some(v) = runtime.pooling_max_unused_warm_slots {
+        pooling.max_unused_warm_slots(v);
+    }
     config.allocation_strategy(InstanceAllocationStrategy::Pooling(pooling));
     tracing::info!(
-        total_component_instances = runtime.pooling_total_component_instances,
+        total_component_instances = instances,
+        total_core_instances,
+        total_memories,
+        total_tables,
+        total_stacks,
+        max_memory_size,
+        table_elements,
         max_core_instances_per_component = ?runtime.pooling_max_core_instances_per_component,
         max_memories_per_component = ?runtime.pooling_max_memories_per_component,
         max_tables_per_component = ?runtime.pooling_max_tables_per_component,

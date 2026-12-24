@@ -2195,20 +2195,21 @@ async fn main() -> anyhow::Result<()> {
         instance_count_provider: supervisor.clone()
             as Arc<dyn proxy::health::InstanceCountProvider + Send + Sync>,
         dependency_checkers: Arc::new(vec![
-            Box::new(proxy::health::NatsDependencyChecker::new(
+            Arc::new(proxy::health::NatsDependencyChecker::new(
                 nats_health.clone(),
             )),
-            Box::new(proxy::health::RedbDependencyChecker::new(store.clone())),
-            Box::new(proxy::health::DiskDependencyChecker::new(
+            Arc::new(proxy::health::RedbDependencyChecker::new(store.clone())),
+            Arc::new(proxy::health::DiskDependencyChecker::new(
                 config.storage.db_path.clone(),
                 config.health.min_disk_free_bytes,
                 config.health.min_disk_free_inodes,
             )),
-            Box::new(proxy::health::MemoryDependencyChecker::new(
+            Arc::new(proxy::health::MemoryDependencyChecker::new(
                 config.health.max_memory_bytes,
             )),
-            Box::new(EbpfDependencyChecker::new(ebpf_runtime_state.clone())),
+            Arc::new(EbpfDependencyChecker::new(ebpf_runtime_state.clone())),
         ]),
+        dependency_cache: Arc::new(std::sync::RwLock::new(None)),
         app_health_registry: app_health_registry.clone(),
         config: proxy::health::HealthCheckConfig {
             min_disk_free_bytes: config.health.min_disk_free_bytes,
@@ -2218,8 +2219,13 @@ async fn main() -> anyhow::Result<()> {
             success_threshold: config.health.success_threshold,
             check_interval: std::time::Duration::from_secs(config.health.check_interval_secs),
             check_timeout: std::time::Duration::from_secs(config.health.check_timeout_secs),
+            ..proxy::health::HealthCheckConfig::default()
         },
     };
+
+    // Start dedicated background dependency health monitor so /readyz, /healthz,
+    // /status, health_events, and metrics never block Tokio worker threads on disk I/O.
+    let _dependency_monitor_handle = health_state.start_dependency_monitor();
 
     // Wire app health registry into upstream registry
     {
@@ -2258,11 +2264,8 @@ async fn main() -> anyhow::Result<()> {
             loop {
                 interval.tick().await;
 
-                // Evaluate dependencies for metrics update
-                let mut dependencies = Vec::new();
-                for checker in hs.dependency_checkers.iter() {
-                    dependencies.push(checker.check());
-                }
+                // Read cached dependency snapshot (non-blocking) for metrics update
+                let mut dependencies = hs.cached_dependencies();
                 dependencies.push(common::health::DependencyHealth {
                     name: "backpressure".to_string(),
                     status: if hs.backpressure.is_accepting() {
