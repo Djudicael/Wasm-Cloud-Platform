@@ -300,6 +300,7 @@ impl Supervisor {
             .await;
         tracing::info!(app = %app_id.0, instance = %id.0, "retiring idle instance");
         self.finish_internal_shutdown(app_id, id, instance).await;
+        let _ = self.runtime.release_idle_memory();
         true
     }
 
@@ -379,6 +380,7 @@ impl Supervisor {
         };
         self.finish_control_shutdown(app_id, instances, guard)
             .await?;
+        let _ = self.runtime.release_idle_memory();
         Ok(true)
     }
 
@@ -403,6 +405,29 @@ impl Supervisor {
                 );
             }
         }
+        let _ = self.runtime.release_idle_memory();
+        Ok(())
+    }
+
+    /// Refresh an already-deployed application after an in-place redeploy.
+    /// Shuts down stale instances, removes the stale `InstancePool` (dropping
+    /// its old `Arc<PreparedModule>` immediately), and releases idle runtime
+    /// pool/heap memory so the next request cold-starts the new artifact cleanly.
+    pub async fn refresh_deployed_app(&self, app_id: &AppId) -> Result<(), PlatformError> {
+        let gate = self.spawn_gate(app_id).await;
+        let _guard = gate.lock().await;
+        self.cancel_and_await_egress_drains(Some(app_id)).await;
+        self.kill_all_instances(app_id).await?;
+        let removed = self.pools.write().await.remove(&app_id.0).is_some();
+        let released = self.runtime.release_idle_memory();
+        if removed || released > 0 {
+            tracing::info!(
+                app = %app_id.0,
+                removed_stale_pool = removed,
+                released_pool_bytes = released,
+                "refreshed deployed app pool after in-place redeploy"
+            );
+        }
         Ok(())
     }
 
@@ -416,7 +441,9 @@ impl Supervisor {
         let _guard = gate.lock().await;
         self.cancel_and_await_egress_drains(Some(app_id)).await;
         self.kill_all_instances(app_id).await?;
-        self.forget_app(app_id).await
+        let res = self.forget_app(app_id).await;
+        let _ = self.runtime.release_idle_memory();
+        res
     }
 
     /// Remove an undeployed application's now-empty pool from live state.

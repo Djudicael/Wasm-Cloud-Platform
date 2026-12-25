@@ -97,6 +97,14 @@ mod guest {
                     }
                     format!("cpu:{acc}")
                 }
+                "/probe/alloc-spike" => {
+                    let mut buf = vec![0u8; 4 * 1024 * 1024];
+                    for chunk in buf.chunks_mut(4096) {
+                        chunk[0] = 0xAB;
+                    }
+                    let checksum: u64 = buf.iter().step_by(4096).map(|&b| u64::from(b)).sum();
+                    format!("spiked:{checksum}")
+                }
                 _ => "platform-p3-probe".into(),
             };
             let response = http::Response::new(Full::new(Bytes::from(text)));

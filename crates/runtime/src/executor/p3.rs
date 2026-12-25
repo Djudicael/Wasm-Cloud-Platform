@@ -11,15 +11,48 @@ mod sockets;
 
 const MAX_BODY: usize = 16 * 1024 * 1024;
 
+struct WarmSlotTelemetryGuard(u64);
+
+impl Drop for WarmSlotTelemetryGuard {
+    fn drop(&mut self) {
+        crate::record_p3_warm_slot_released(self.0);
+    }
+}
+
 pub(super) struct WarmP3Slot {
     pub(super) store: Store<StoreState>,
     pub(super) service: Service,
     pub(super) created_at: Instant,
     pub(super) request_count: u64,
+    retained_guard: Option<WarmSlotTelemetryGuard>,
 }
 
 impl WarmP3Slot {
-    fn is_reusable(&self, cfg: P3WarmPoolConfig, memory_limit_bytes: u64) -> bool {
+    pub(super) fn new(
+        store: Store<StoreState>,
+        service: Service,
+        created_at: Instant,
+        request_count: u64,
+    ) -> Self {
+        Self {
+            store,
+            service,
+            created_at,
+            request_count,
+            retained_guard: None,
+        }
+    }
+
+    fn effective_retention_limit(cfg: P3WarmPoolConfig, execution_memory_limit_bytes: u64) -> u64 {
+        if cfg.max_retained_memory_bytes > 0 {
+            cfg.max_retained_memory_bytes
+                .min(execution_memory_limit_bytes)
+        } else {
+            execution_memory_limit_bytes
+        }
+    }
+
+    fn is_reusable(&self, cfg: P3WarmPoolConfig, execution_memory_limit_bytes: u64) -> bool {
         if cfg.max_warm_instances == 0 {
             return false;
         }
@@ -29,7 +62,20 @@ impl WarmP3Slot {
         if !cfg.max_age.is_zero() && self.created_at.elapsed() >= cfg.max_age {
             return false;
         }
-        self.store.data().limiter.current_memory() <= memory_limit_bytes
+        let max_retained = Self::effective_retention_limit(cfg, execution_memory_limit_bytes);
+        self.store.data().limiter.current_memory() <= max_retained
+    }
+
+    fn mark_retained(&mut self) {
+        if self.retained_guard.is_none() {
+            let bytes = self.store.data().limiter.current_memory();
+            crate::record_p3_warm_slot_retained(bytes);
+            self.retained_guard = Some(WarmSlotTelemetryGuard(bytes));
+        }
+    }
+
+    fn clear_retained(&mut self) {
+        self.retained_guard.take();
     }
 }
 
@@ -42,7 +88,8 @@ pub(super) fn pop_warm_slot(
         return None;
     }
     let mut guard = pool.lock().ok()?;
-    while let Some(slot) = guard.pop_back() {
+    while let Some(mut slot) = guard.pop_back() {
+        slot.clear_retained();
         if slot.is_reusable(cfg, memory_limit_bytes) {
             return Some(slot);
         }
@@ -53,18 +100,40 @@ pub(super) fn pop_warm_slot(
 
 pub(super) fn push_warm_slot(
     pool: &Mutex<VecDeque<WarmP3Slot>>,
-    slot: WarmP3Slot,
+    mut slot: WarmP3Slot,
     cfg: P3WarmPoolConfig,
     memory_limit_bytes: u64,
 ) {
-    if !slot.is_reusable(cfg, memory_limit_bytes) {
+    if !slot.is_reusable(cfg, memory_limit_bytes) || crate::is_under_memory_pressure() {
         return;
     }
     if let Ok(mut guard) = pool.lock() {
         if guard.len() < cfg.max_warm_instances {
+            slot.mark_retained();
             guard.push_back(slot);
         }
     }
+}
+
+fn sweep_warm_pool(
+    pool: &Mutex<VecDeque<WarmP3Slot>>,
+    cfg: P3WarmPoolConfig,
+    memory_limit_bytes: u64,
+    under_pressure: bool,
+) -> usize {
+    let Ok(mut guard) = pool.lock() else {
+        return 0;
+    };
+    let before = guard.len();
+    if under_pressure || cfg.max_warm_instances == 0 {
+        guard.clear();
+        return before;
+    }
+    guard.retain(|slot| slot.is_reusable(cfg, memory_limit_bytes));
+    while guard.len() > cfg.max_warm_instances {
+        let _ = guard.pop_front();
+    }
+    before.saturating_sub(guard.len())
 }
 
 fn is_benign_h2_disconnect(error: &hyper::Error) -> bool {
@@ -172,6 +241,14 @@ pub(super) fn spawn(
             });
             let mut trigger_tasks = tokio::task::JoinSet::new();
             let mut connections = tokio::task::JoinSet::new();
+            let sweep_period = warm_pool_cfg
+                .sweep_interval
+                .max(std::time::Duration::from_millis(50));
+            let mut sweep_interval = tokio::time::interval(sweep_period);
+            sweep_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            // Skip immediate first tick at startup.
+            sweep_interval.tick().await;
+            let memory_limit_bytes = config.memory_limit.to_bytes();
             loop {
                 tokio::select! {
                     _ = &mut shutdown_rx => break,
@@ -180,6 +257,28 @@ pub(super) fn spawn(
                     }
                     _ = trigger_tasks.join_next(), if !trigger_tasks.is_empty() => {},
                     _ = connections.join_next(), if !connections.is_empty() => {},
+                    _ = sweep_interval.tick() => {
+                        let under_pressure = crate::is_under_memory_pressure();
+                        let evicted = sweep_warm_pool(
+                            &warm_pool,
+                            warm_pool_cfg,
+                            memory_limit_bytes,
+                            under_pressure,
+                        );
+                        if evicted > 0 || under_pressure {
+                            let released = engine.release_idle_pool_memory();
+                            if evicted > 0 || released > 0 {
+                                crate::trim_process_heap();
+                                tracing::debug!(
+                                    app_id = %config.id.0,
+                                    evicted,
+                                    released_pool_bytes = released,
+                                    under_pressure,
+                                    "P3 warm pool background sweep reclaimed idle memory"
+                                );
+                            }
+                        }
+                    }
                     accepted = listener.accept() => {
                         let (client, _) = accepted?;
                         let _ = client.set_nodelay(true);
@@ -252,12 +351,12 @@ pub(super) fn spawn(
                                         if let Some(service) = active_service {
                                             push_warm_slot(
                                                 &warm_pool,
-                                                WarmP3Slot {
+                                                WarmP3Slot::new(
                                                     store,
                                                     service,
-                                                    created_at: slot_created_at,
-                                                    request_count: slot_requests.saturating_add(1),
-                                                },
+                                                    slot_created_at,
+                                                    slot_requests.saturating_add(1),
+                                                ),
                                                 warm_pool_cfg,
                                                 memory_limit_bytes,
                                             );
@@ -288,6 +387,7 @@ pub(super) fn spawn(
             if let Ok(mut guard) = warm_pool.lock() {
                 guard.clear();
             }
+            let _ = engine.release_idle_pool_memory();
             Ok::<(), std::io::Error>(())
         }.await;
             stats(

@@ -11,7 +11,9 @@ mod tests;
 
 use common::{config::RuntimeSection, error::PlatformError, types::AppConfig};
 use executor::PreparedModule;
-use std::sync::Arc;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use wasmtime::Engine;
 
@@ -21,6 +23,98 @@ pub use policy_boundary::{
 };
 
 const EPOCH_TICK_INTERVAL: Duration = Duration::from_millis(10);
+
+static PREPARED_MODULES_LOADED: AtomicU64 = AtomicU64::new(0);
+static P3_WARM_SLOTS_RETAINED: AtomicU64 = AtomicU64::new(0);
+static P3_WARM_SLOTS_MEMORY_BYTES: AtomicU64 = AtomicU64::new(0);
+static MEMORY_PRESSURE_THRESHOLD_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// Snapshot of runtime memory-retaining objects for `/readyz`, `/status`, and `/metrics`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RuntimeMemoryTelemetry {
+    pub prepared_modules_loaded: u64,
+    pub p3_warm_slots_retained: u64,
+    pub p3_warm_slots_memory_bytes: u64,
+}
+
+pub fn memory_telemetry() -> RuntimeMemoryTelemetry {
+    RuntimeMemoryTelemetry {
+        prepared_modules_loaded: PREPARED_MODULES_LOADED.load(Ordering::Relaxed),
+        p3_warm_slots_retained: P3_WARM_SLOTS_RETAINED.load(Ordering::Relaxed),
+        p3_warm_slots_memory_bytes: P3_WARM_SLOTS_MEMORY_BYTES.load(Ordering::Relaxed),
+    }
+}
+
+pub(crate) fn record_prepared_module_loaded() {
+    PREPARED_MODULES_LOADED.fetch_add(1, Ordering::Relaxed);
+}
+
+pub(crate) fn record_prepared_module_dropped() {
+    let _ = PREPARED_MODULES_LOADED.try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+        Some(v.saturating_sub(1))
+    });
+}
+
+pub(crate) fn record_p3_warm_slot_retained(bytes: u64) {
+    P3_WARM_SLOTS_RETAINED.fetch_add(1, Ordering::Relaxed);
+    P3_WARM_SLOTS_MEMORY_BYTES.fetch_add(bytes, Ordering::Relaxed);
+}
+
+pub(crate) fn record_p3_warm_slot_released(bytes: u64) {
+    let _ = P3_WARM_SLOTS_RETAINED.try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+        Some(v.saturating_sub(1))
+    });
+    let _ = P3_WARM_SLOTS_MEMORY_BYTES.try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+        Some(v.saturating_sub(bytes))
+    });
+}
+
+/// Configure the RSS threshold (bytes) above which P3 warm pools proactively
+/// evict idle slots during background sweeps.
+pub fn set_memory_pressure_threshold_bytes(threshold_bytes: u64) {
+    MEMORY_PRESSURE_THRESHOLD_BYTES.store(threshold_bytes, Ordering::Relaxed);
+}
+
+pub(crate) fn is_under_memory_pressure() -> bool {
+    let threshold = MEMORY_PRESSURE_THRESHOLD_BYTES.load(Ordering::Relaxed);
+    if threshold == 0 {
+        return false;
+    }
+    common::health::process_memory_breakdown()
+        .map(|m| m.vm_rss_bytes >= threshold)
+        .unwrap_or(false)
+}
+
+/// Bound glibc malloc arena count early at process startup so multi-threaded
+/// Cranelift AOT compiles and Tokio/Pingora workers do not scatter permanent
+/// heap fragmentation across dozens of per-thread arenas.
+pub fn tune_process_allocator() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        // glibc M_ARENA_MAX = -8
+        const M_ARENA_MAX: i32 = -8;
+        extern "C" {
+            fn mallopt(param: i32, value: i32) -> i32;
+        }
+        unsafe {
+            let _ = mallopt(M_ARENA_MAX, 4);
+        }
+    }
+}
+
+/// Return unused heap pages across glibc arenas back to the OS kernel.
+/// No-op on non-glibc targets.
+pub fn trim_process_heap() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        extern "C" {
+            fn malloc_trim(pad: usize) -> i32;
+        }
+        unsafe {
+            let _ = malloc_trim(0);
+        }
+    }
+}
 
 fn start_epoch_thread(engine: &Engine) -> Result<(), PlatformError> {
     let weak = engine.weak();
@@ -43,7 +137,11 @@ fn start_epoch_thread(engine: &Engine) -> Result<(), PlatformError> {
 pub struct WasmRuntime {
     pub engine: Arc<Engine>,
     artifact_hmac_key: Option<[u8; 32]>,
+    artifact_mmap_dir: Option<PathBuf>,
     p3_warm_pool: executor::P3WarmPoolConfig,
+    /// Serialize AOT Cranelift compilations so burst deployments of many
+    /// components cannot stack multiple 200-400 MiB compiler IR heaps at once.
+    compile_lock: Arc<Mutex<()>>,
 }
 
 impl WasmRuntime {
@@ -62,10 +160,15 @@ impl WasmRuntime {
         let p3_warm_pool = runtime
             .map(executor::P3WarmPoolConfig::from_runtime_section)
             .unwrap_or_default();
+        let artifact_mmap_dir = runtime
+            .and_then(|cfg| cfg.cache_directory.as_ref())
+            .map(|dir| PathBuf::from(dir).join("cwasm-mmap"));
         Ok(WasmRuntime {
             engine: Arc::new(engine),
             artifact_hmac_key: None,
+            artifact_mmap_dir,
             p3_warm_pool,
+            compile_lock: Arc::new(Mutex::new(())),
         })
     }
 
@@ -75,9 +178,24 @@ impl WasmRuntime {
         self
     }
 
+    /// Configure the private disk-backed directory used for `Component::deserialize_file`
+    /// so compiled `.cwasm` code maps as demand-paged `RssFile` instead of `RssAnon`.
+    pub fn with_artifact_mmap_dir(mut self, dir: PathBuf) -> Self {
+        self.artifact_mmap_dir = Some(dir);
+        self
+    }
+
+    /// Release resident unused Wasmtime pooling memory and trim glibc arenas.
+    pub fn release_idle_memory(&self) -> usize {
+        let released = self.engine.release_idle_pool_memory();
+        trim_process_heap();
+        released
+    }
+
     /// Compile raw `.wasm` bytes to a serializable authenticated artifact.
     /// Run this in `tokio::task::spawn_blocking` — it is CPU-intensive.
     pub fn compile(&self, wasm_bytes: &[u8]) -> Result<Vec<u8>, PlatformError> {
+        let _guard = self.compile_lock.lock().unwrap_or_else(|e| e.into_inner());
         match self.artifact_hmac_key.as_ref() {
             Some(key) => compiler::compile_authenticated(&self.engine, wasm_bytes, key),
             None => compiler::compile(&self.engine, wasm_bytes),
@@ -91,13 +209,19 @@ impl WasmRuntime {
         config: AppConfig,
     ) -> Result<PreparedModule, PlatformError> {
         let prepared = match self.artifact_hmac_key.as_ref() {
-            Some(key) => PreparedModule::from_authenticated_artifact(
+            Some(key) => PreparedModule::from_authenticated_artifact_in_dir(
                 self.engine.clone(),
                 artifact_bytes,
                 key,
                 config,
+                self.artifact_mmap_dir.as_deref(),
             )?,
-            None => PreparedModule::from_artifact(self.engine.clone(), artifact_bytes, config)?,
+            None => PreparedModule::from_artifact_in_dir(
+                self.engine.clone(),
+                artifact_bytes,
+                config,
+                self.artifact_mmap_dir.as_deref(),
+            )?,
         };
         Ok(prepared.with_p3_warm_pool(self.p3_warm_pool))
     }

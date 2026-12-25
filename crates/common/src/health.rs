@@ -100,30 +100,67 @@ pub enum ProbeType {
     Readiness,
 }
 
+/// Breakdown of Linux process resident memory from `/proc/self/status`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ProcessMemoryBreakdown {
+    pub vm_rss_bytes: u64,
+    pub rss_anon_bytes: u64,
+    pub rss_file_bytes: u64,
+    pub rss_shmem_bytes: u64,
+}
+
+/// Return the effective memory ceiling (minimum of configured, physical, and cgroup limits).
+pub fn effective_memory_limit_bytes(configured_bytes: u64) -> u64 {
+    effective_memory_limit(
+        configured_bytes,
+        get_physical_memory_bytes(),
+        get_cgroup_memory_limit_bytes(),
+    )
+}
+
 /// Check the node process memory usage.
 ///
 /// **Note:** This function performs blocking I/O (reads `/proc/self/status` on Linux)
 /// and should be called via [`tokio::task::spawn_blocking`] in async contexts to avoid
 /// blocking the tokio runtime.
 pub fn check_memory(max_memory_bytes: u64) -> DependencyHealth {
-    let usage = get_process_memory_usage();
+    check_memory_with_detail(max_memory_bytes, None)
+}
+
+/// Check the node process memory usage with an optional runtime breakdown suffix
+/// (e.g. loaded `PreparedModule` and retained P3 warm pool counts).
+pub fn check_memory_with_detail(
+    max_memory_bytes: u64,
+    extra_detail: Option<&str>,
+) -> DependencyHealth {
+    let breakdown = process_memory_breakdown();
     let physical_bytes = get_physical_memory_bytes();
     let cgroup_bytes = get_cgroup_memory_limit_bytes();
     let effective_limit = effective_memory_limit(max_memory_bytes, physical_bytes, cgroup_bytes);
 
-    let (status, message) = match usage {
-        Some(used) => {
+    let (status, message) = match breakdown {
+        Some(mem) => {
+            let used = mem.vm_rss_bytes;
             let used_mb = used / (1024 * 1024);
+            let anon_mb = mem.rss_anon_bytes / (1024 * 1024);
+            let file_mb = mem.rss_file_bytes / (1024 * 1024);
             let effective_mb = effective_limit / (1024 * 1024);
             let configured_mb = max_memory_bytes / (1024 * 1024);
             let physical_mb = physical_bytes.map(|bytes| bytes / (1024 * 1024));
             let cgroup_mb = cgroup_bytes.map(|bytes| bytes / (1024 * 1024));
             let percent = (used as f64 / effective_limit as f64) * 100.0;
+            let extra = extra_detail
+                .filter(|s| !s.is_empty())
+                .map(|s| format!("; {s}"))
+                .unwrap_or_default();
             let capacity = format!(
-                "configured={} MB, physical={}, cgroup={}",
+                "anon={} MB, file={} MB, configured={} MB, physical={}, cgroup={}{}",
+                anon_mb,
+                file_mb,
                 configured_mb,
                 display_optional_mebibytes(physical_mb),
                 display_optional_mebibytes(cgroup_mb),
+                extra,
             );
 
             if used > effective_limit {
@@ -186,29 +223,51 @@ fn display_optional_mebibytes(value: Option<u64>) -> String {
         .unwrap_or_else(|| "unlimited/unknown".to_string())
 }
 
-/// Get the current process memory usage in bytes (RSS).
-fn get_process_memory_usage() -> Option<u64> {
-    // On Linux, read /proc/self/status VmRSS
+/// Read current process `VmRSS`, `RssAnon`, `RssFile`, and `RssShmem` from `/proc/self/status`.
+pub fn process_memory_breakdown() -> Option<ProcessMemoryBreakdown> {
     #[cfg(target_os = "linux")]
     {
         let status = std::fs::read_to_string("/proc/self/status").ok()?;
-        for line in status.lines() {
-            if line.starts_with("VmRSS:") {
-                let parts: Vec<&str> = line.split_whitespace().collect();
-                if parts.len() >= 2 {
-                    let kb: u64 = parts[1].parse().ok()?;
-                    return Some(kb * 1024);
-                }
-            }
-        }
-        None
+        parse_proc_status_memory(&status)
     }
 
     #[cfg(not(target_os = "linux"))]
     {
-        // Fallback: not available on non-Linux platforms
         None
     }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_proc_status_memory(status: &str) -> Option<ProcessMemoryBreakdown> {
+    let mut vm_rss_bytes = None;
+    let mut rss_anon_bytes = 0u64;
+    let mut rss_file_bytes = 0u64;
+    let mut rss_shmem_bytes = 0u64;
+    for line in status.lines() {
+        let parse_kb = |prefix: &str| -> Option<u64> {
+            line.strip_prefix(prefix)?
+                .split_whitespace()
+                .next()?
+                .parse::<u64>()
+                .ok()?
+                .checked_mul(1024)
+        };
+        if let Some(b) = parse_kb("VmRSS:") {
+            vm_rss_bytes = Some(b);
+        } else if let Some(b) = parse_kb("RssAnon:") {
+            rss_anon_bytes = b;
+        } else if let Some(b) = parse_kb("RssFile:") {
+            rss_file_bytes = b;
+        } else if let Some(b) = parse_kb("RssShmem:") {
+            rss_shmem_bytes = b;
+        }
+    }
+    Some(ProcessMemoryBreakdown {
+        vm_rss_bytes: vm_rss_bytes?,
+        rss_anon_bytes,
+        rss_file_bytes,
+        rss_shmem_bytes,
+    })
 }
 
 fn get_physical_memory_bytes() -> Option<u64> {

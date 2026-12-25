@@ -254,8 +254,15 @@ impl Supervisor {
                     .load_config(app_id)?
                     .ok_or_else(|| PlatformError::AppNotFound(app_id.0.clone()))?;
 
-                // 1. Load or compile the artifact
-                let artifact = self.store.load_artifact(app_id)?.ok_or_else(|| {
+                // 1. Load the compiled artifact off the Tokio worker thread
+                let artifact_store = self.store.clone();
+                let artifact_app_id = app_id.clone();
+                let artifact = tokio::task::spawn_blocking(move || {
+                    artifact_store.load_artifact(&artifact_app_id)
+                })
+                .await
+                .map_err(|e| PlatformError::runtime(format!("load_artifact task failed: {e}")))??
+                .ok_or_else(|| {
                     PlatformError::AppNotFound(format!("no artifact for {}", app_id.0))
                 })?;
 
@@ -264,6 +271,10 @@ impl Supervisor {
                     self.prepare_or_recompile_artifact(app_id, &artifact, config.clone())
                         .await?,
                 );
+                // Drop the 40-90 MiB serialized buffer immediately after file-backed
+                // deserialization and trim the glibc heap so cold starts do not retain it.
+                drop(artifact);
+                runtime::trim_process_heap();
 
                 (config, prepared)
             }

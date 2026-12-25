@@ -529,6 +529,13 @@ pub struct RuntimeSection {
     /// recycling (0 disables age-based recycling).
     #[serde(default = "default_p3_warm_instance_max_age_secs")]
     pub p3_warm_instance_max_age_secs: u64,
+    /// Maximum linear memory bytes a warm WASI P3 `Store` may retain and still
+    /// be returned to the warm pool (default: 64 MiB; 0 disables the cap and
+    /// falls back to the app's execution `memory_limit`). Requests may still
+    /// peak up to the app's `memory_limit` and succeed, after which oversized
+    /// stores are dropped so their pages return to the OS.
+    #[serde(default = "default_p3_warm_instance_max_retained_memory_bytes")]
+    pub p3_warm_instance_max_retained_memory_bytes: u64,
 }
 
 fn default_port_start() -> u16 {
@@ -560,11 +567,11 @@ fn default_key_vault_transit_mount() -> String {
 }
 
 fn default_pooling_total_component_instances() -> u32 {
-    1000
+    128
 }
 
 fn default_p3_warm_instance_pool_size() -> u32 {
-    4
+    2
 }
 
 fn default_p3_warm_instance_max_requests() -> u64 {
@@ -573,6 +580,10 @@ fn default_p3_warm_instance_max_requests() -> u64 {
 
 fn default_p3_warm_instance_max_age_secs() -> u64 {
     900
+}
+
+fn default_p3_warm_instance_max_retained_memory_bytes() -> u64 {
+    64 * 1024 * 1024
 }
 
 impl Default for RuntimeSection {
@@ -619,6 +630,8 @@ impl Default for RuntimeSection {
             p3_warm_instance_pool_size: default_p3_warm_instance_pool_size(),
             p3_warm_instance_max_requests: default_p3_warm_instance_max_requests(),
             p3_warm_instance_max_age_secs: default_p3_warm_instance_max_age_secs(),
+            p3_warm_instance_max_retained_memory_bytes:
+                default_p3_warm_instance_max_retained_memory_bytes(),
         }
     }
 }

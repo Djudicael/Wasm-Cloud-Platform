@@ -332,11 +332,23 @@ impl DependencyChecker for DiskDependencyChecker {
 /// Memory dependency checker.
 pub struct MemoryDependencyChecker {
     max_bytes: u64,
+    detail_provider: Option<Arc<dyn Fn() -> Option<String> + Send + Sync>>,
 }
 
 impl MemoryDependencyChecker {
     pub fn new(max_bytes: u64) -> Self {
-        MemoryDependencyChecker { max_bytes }
+        MemoryDependencyChecker {
+            max_bytes,
+            detail_provider: None,
+        }
+    }
+
+    pub fn with_detail_provider<F>(mut self, provider: F) -> Self
+    where
+        F: Fn() -> Option<String> + Send + Sync + 'static,
+    {
+        self.detail_provider = Some(Arc::new(provider));
+        self
     }
 }
 
@@ -346,7 +358,8 @@ impl DependencyChecker for MemoryDependencyChecker {
     }
 
     fn check(&self) -> DependencyHealth {
-        common::health::check_memory(self.max_bytes)
+        let extra = self.detail_provider.as_ref().and_then(|f| f());
+        common::health::check_memory_with_detail(self.max_bytes, extra.as_deref())
     }
 }
 

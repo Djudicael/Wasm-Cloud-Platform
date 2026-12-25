@@ -499,3 +499,113 @@ async fn p3_triggers_reuse_warm_instance_pool_and_recycle_after_trap() {
     .await
     .expect("P3 trigger warm reuse test timed out");
 }
+
+/// Requires `cargo build --target wasm32-wasip3 -p http-p3-probe` first.
+#[tokio::test]
+#[ignore = "requires the explicitly built P3 WASI probe"]
+async fn p3_warm_pool_evicts_expired_slots_in_background_without_traffic() {
+    let artifact = compiled_p3_probe();
+    tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        let runtime = WasmRuntime::new().unwrap();
+        let mut config = AppConfig::default_for(AppId("test/p3-bg-evict:v1".into()));
+        config.fuel_quota = FuelQuota(2_000_000_000);
+        config.memory_limit = MemoryPages(2048);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        let prepared = runtime
+            .prepare(artifact, config)
+            .unwrap()
+            .with_p3_warm_pool(runtime::executor::P3WarmPoolConfig {
+                max_warm_instances: 2,
+                max_requests: 100,
+                max_age: std::time::Duration::from_millis(150),
+                max_retained_memory_bytes: 64 * 1024 * 1024,
+                sweep_interval: std::time::Duration::from_millis(60),
+            });
+        let server = prepared
+            .spawn_http_server(vec![], addr, None, None)
+            .unwrap();
+
+        assert_eq!(
+            request(addr, "/probe/once-count").await,
+            (200, "init:1:req:1".into())
+        );
+        assert_eq!(
+            request(addr, "/probe/once-count").await,
+            (200, "init:1:req:2".into())
+        );
+
+        // Wait longer than max_age + sweep_interval with ZERO traffic so the
+        // background sweep timer evicts the idle warm slot proactively.
+        tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+
+        assert_eq!(
+            request(addr, "/probe/once-count").await,
+            (200, "init:1:req:1".into())
+        );
+
+        let _ = server.shutdown_tx.send(());
+        assert!(server.task.await.unwrap().trap.is_none());
+    })
+    .await
+    .expect("P3 background eviction test timed out");
+}
+
+/// Requires `cargo build --target wasm32-wasip3 -p http-p3-probe` first.
+#[tokio::test]
+#[ignore = "requires the explicitly built P3 WASI probe"]
+async fn p3_warm_pool_drops_oversized_spike_store_while_succeeding_request() {
+    let artifact = compiled_p3_probe();
+    tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        let runtime = WasmRuntime::new().unwrap();
+        let mut config = AppConfig::default_for(AppId("test/p3-spike-cap:v1".into()));
+        config.fuel_quota = FuelQuota(2_000_000_000);
+        // Execution limit is generous (128 MiB), while retained warm-slot cap is 3 MiB.
+        config.memory_limit = MemoryPages(2048);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        let prepared = runtime
+            .prepare(artifact, config)
+            .unwrap()
+            .with_p3_warm_pool(runtime::executor::P3WarmPoolConfig {
+                max_warm_instances: 2,
+                max_requests: 100,
+                max_age: std::time::Duration::from_secs(900),
+                max_retained_memory_bytes: 3 * 1024 * 1024,
+                sweep_interval: std::time::Duration::from_secs(30),
+            });
+        let server = prepared
+            .spawn_http_server(vec![], addr, None, None)
+            .unwrap();
+
+        // Warm up a small slot (under 3 MiB): reused across normal requests.
+        assert_eq!(
+            request(addr, "/probe/once-count").await,
+            (200, "init:1:req:1".into())
+        );
+        assert_eq!(
+            request(addr, "/probe/once-count").await,
+            (200, "init:1:req:2".into())
+        );
+
+        // Allocate a 4 MiB transient spike: must succeed under 128 MiB execution
+        // limit, but exceed the 3 MiB retained cap so the Store is dropped
+        // instead of returned to warm_pool.
+        let (status, body) = request(addr, "/probe/alloc-spike").await;
+        assert_eq!(status, 200);
+        assert!(body.starts_with("spiked:"));
+
+        // Next request must instantiate a fresh clean Store (req resets to 1).
+        assert_eq!(
+            request(addr, "/probe/once-count").await,
+            (200, "init:1:req:1".into())
+        );
+
+        let _ = server.shutdown_tx.send(());
+        assert!(server.task.await.unwrap().trap.is_none());
+    })
+    .await
+    .expect("P3 spike retention cap test timed out");
+}

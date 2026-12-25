@@ -183,6 +183,22 @@ impl Supervisor {
             }
         }
 
+        // Reclaim any idle pooling pages and fragmented glibc heap pages
+        // when process RSS approaches the configured memory budget.
+        let pressure_threshold =
+            common::health::effective_memory_limit_bytes(self.node_memory_budget_bytes) * 3 / 4;
+        if common::health::process_memory_breakdown()
+            .is_some_and(|m| m.vm_rss_bytes >= pressure_threshold)
+        {
+            let released = self.runtime.release_idle_memory();
+            if released > 0 {
+                tracing::debug!(
+                    released_pool_bytes = released,
+                    "reclaimed idle Wasmtime pool memory under elevated RSS"
+                );
+            }
+        }
+
         Ok(())
     }
 
@@ -234,6 +250,7 @@ impl Supervisor {
                 });
             info!(app = %app_id.0, "restored app from storage (waiting for first request)");
         }
+        let _ = self.runtime.release_idle_memory();
         Ok(())
     }
 }

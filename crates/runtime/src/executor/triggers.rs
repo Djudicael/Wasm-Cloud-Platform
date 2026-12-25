@@ -381,12 +381,12 @@ async fn execute_p3(
         if let Some(service) = active_service {
             p3::push_warm_slot(
                 &context.warm_pool,
-                p3::WarmP3Slot {
+                p3::WarmP3Slot::new(
                     store,
                     service,
-                    created_at: slot_created_at,
-                    request_count: slot_requests.saturating_add(1),
-                },
+                    slot_created_at,
+                    slot_requests.saturating_add(1),
+                ),
                 context.warm_pool_cfg,
                 memory_limit_bytes,
             );

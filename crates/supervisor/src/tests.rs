@@ -1317,6 +1317,11 @@ async fn restore_from_storage_recompiles_verified_raw_wasm_after_hmac_key_rotati
     let refreshed = store.load_artifact(&app_id).unwrap().unwrap();
     assert!(runtime_new.prepare(&refreshed, config.clone()).is_ok());
 
+    // In-place redeploy refresh must drop the stale pool and PreparedModule.
+    supervisor.refresh_deployed_app(&app_id).await.unwrap();
+    assert!(!supervisor.pools.read().await.contains_key(&app_id.0));
+    drop(prepared);
+
     // Tampering with raw_wasm must fail closed when the artifact MAC does not match.
     store.save_raw_wasm(&sha256, b"corrupted-wasm").unwrap();
     let runtime_third = runtime::WasmRuntime::new()

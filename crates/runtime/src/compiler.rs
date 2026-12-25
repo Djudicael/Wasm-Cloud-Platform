@@ -141,7 +141,7 @@ fn configure_pooling_allocator(config: &mut Config, runtime: Option<&RuntimeSect
 
     let max_unused_warm_slots = runtime
         .pooling_max_unused_warm_slots
-        .unwrap_or_else(|| instances.min(32));
+        .unwrap_or_else(|| instances.min(4));
 
     let mut pooling = PoolingAllocationConfig::default();
     pooling.total_component_instances(instances);
@@ -151,9 +151,9 @@ fn configure_pooling_allocator(config: &mut Config, runtime: Option<&RuntimeSect
     pooling.total_stacks(total_stacks);
     pooling.max_memory_size(max_memory_size);
     pooling.table_elements(table_elements);
-    // Batch madvise(MADV_DONTNEED) decommits to reduce kernel TLB shootdowns
-    // during slot recycling and burst traffic without materially increasing RSS.
-    pooling.decommit_batch_size(16);
+    // Keep decommit batch small so madvise(MADV_DONTNEED) returns unused linear
+    // memory pages promptly to the OS instead of retaining dirty RSS slots.
+    pooling.decommit_batch_size(4);
     pooling.max_unused_warm_slots(max_unused_warm_slots);
     if let Some(v) = runtime.pooling_max_core_instances_per_component {
         pooling.max_core_instances_per_component(v);
@@ -229,8 +229,14 @@ pub fn compile_authenticated(
     let artifact = component
         .serialize()
         .map_err(|e| PlatformError::runtime(format!("serialize error: {e}")))?;
+    // Drop the live Component mmap before allocating the HMAC-wrapped copy so
+    // the two 40-90 MiB buffers never overlap in peak RSS.
+    drop(component);
 
-    Ok(wrap_authenticated_artifact(&artifact, hmac_key))
+    let wrapped = wrap_authenticated_artifact(&artifact, hmac_key);
+    drop(artifact);
+    crate::trim_process_heap();
+    Ok(wrapped)
 }
 
 /// Deserialize a stored artifact back to a Component after verifying its HMAC envelope.
@@ -241,7 +247,24 @@ pub unsafe fn deserialize(
     engine: &Engine,
     artifact_bytes: &[u8],
 ) -> Result<Component, PlatformError> {
-    deserialize_authenticated(engine, artifact_bytes, default_process_artifact_key())
+    deserialize_authenticated_in_dir(engine, artifact_bytes, default_process_artifact_key(), None)
+}
+
+/// Deserialize a stored artifact using an optional disk-backed mmap directory.
+///
+/// # Safety
+/// `artifact_bytes` must be produced by `compile()` with a compatible engine.
+pub unsafe fn deserialize_in_dir(
+    engine: &Engine,
+    artifact_bytes: &[u8],
+    mmap_dir: Option<&std::path::Path>,
+) -> Result<Component, PlatformError> {
+    deserialize_authenticated_in_dir(
+        engine,
+        artifact_bytes,
+        default_process_artifact_key(),
+        mmap_dir,
+    )
 }
 
 /// Verify the `WCPA` HMAC-SHA256 envelope before deserializing native machine code.
@@ -254,9 +277,88 @@ pub unsafe fn deserialize_authenticated(
     artifact_bytes: &[u8],
     hmac_key: &[u8; 32],
 ) -> Result<Component, PlatformError> {
+    deserialize_authenticated_in_dir(engine, artifact_bytes, hmac_key, None)
+}
+
+/// Verify the `WCPA` HMAC-SHA256 envelope and map the compiled `.cwasm` via
+/// `Component::deserialize_file` when a private disk directory is available so
+/// compiled machine code lives in demand-paged `RssFile` instead of `RssAnon`.
+///
+/// # Safety
+/// `artifact_bytes` must have been produced by `compile_authenticated()` with `hmac_key`
+/// and a compatible engine.
+pub unsafe fn deserialize_authenticated_in_dir(
+    engine: &Engine,
+    artifact_bytes: &[u8],
+    hmac_key: &[u8; 32],
+    mmap_dir: Option<&std::path::Path>,
+) -> Result<Component, PlatformError> {
     let payload = unwrap_authenticated_artifact(artifact_bytes, hmac_key)?;
+    #[cfg(unix)]
+    {
+        if let Ok(component) = deserialize_file_backed_unix(engine, payload, mmap_dir) {
+            return Ok(component);
+        }
+    }
+    let _ = mmap_dir;
     Component::deserialize(engine, payload)
         .map_err(|e| PlatformError::runtime(format!("deserialize error: {e}")))
+}
+
+#[cfg(unix)]
+fn default_artifact_mmap_dir() -> PathBuf {
+    // Prefer `/var/tmp` on Linux because it is disk-backed (yielding reclaimable
+    // `RssFile`), whereas `/tmp` is frequently `tmpfs` (`RssShmem`).
+    let base = std::path::Path::new("/var/tmp");
+    let root = if base.is_dir() {
+        base.to_path_buf()
+    } else {
+        std::env::temp_dir()
+    };
+    root.join(format!("wcp-cwasm-mmap-{}", std::process::id()))
+}
+
+#[cfg(unix)]
+unsafe fn deserialize_file_backed_unix(
+    engine: &Engine,
+    payload: &[u8],
+    mmap_dir: Option<&std::path::Path>,
+) -> Result<Component, PlatformError> {
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    let dir = mmap_dir
+        .map(PathBuf::from)
+        .unwrap_or_else(default_artifact_mmap_dir);
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| PlatformError::runtime(format!("mmap dir create failed: {e}")))?;
+    let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+
+    let path = dir.join(format!("{}.cwasm", uuid::Uuid::new_v4()));
+    struct UnlinkGuard(PathBuf);
+    impl Drop for UnlinkGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    let _unlink = UnlinkGuard(path.clone());
+
+    let mut file = std::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(&path)
+        .map_err(|e| PlatformError::runtime(format!("mmap artifact open failed: {e}")))?;
+    file.write_all(payload)
+        .map_err(|e| PlatformError::runtime(format!("mmap artifact write failed: {e}")))?;
+    drop(file);
+
+    // `Component::deserialize_file` establishes a `MAP_PRIVATE` file-backed
+    // kernel VMA. Unlinking immediately via `_unlink` prevents any disk leak
+    // across crashes while keeping the demand-paged VMA alive until `Component`
+    // is dropped.
+    Component::deserialize_file(engine, &path)
+        .map_err(|e| PlatformError::runtime(format!("deserialize_file error: {e}")))
 }
 
 #[cfg(test)]
@@ -281,5 +383,42 @@ mod tests {
 
         let valid = wrap_authenticated_artifact(payload, &key);
         assert!(unwrap_authenticated_artifact(&valid, &[0x99u8; 32]).is_err());
+    }
+
+    #[test]
+    fn file_backed_deserialize_unlinks_temp_artifact_and_tracks_loaded_modules() {
+        let dir = tempfile::tempdir().unwrap();
+        let mmap_dir = dir.path().join("cwasm-mmap");
+        let wasm_bytes = wat::parse_str(
+            r#"
+            (component
+                (core module $m (func (export "run") nop))
+                (core instance $i (instantiate $m))
+                (type $run-func (func))
+                (func $run (type $run-func) (canon lift (core func $i "run")))
+                (instance $cli-run (export "run" (func $run)))
+                (export "wasi:cli/run@0.2.6" (instance $cli-run))
+            )
+            "#,
+        )
+        .unwrap();
+
+        let runtime = crate::WasmRuntime::new()
+            .unwrap()
+            .with_artifact_mmap_dir(mmap_dir.clone());
+        let artifact = runtime.compile(&wasm_bytes).unwrap();
+        let config = common::types::AppConfig::default_for(common::types::AppId::new("mmap", "v1"));
+
+        {
+            let _prepared = runtime.prepare(&artifact, config).unwrap();
+            assert!(crate::memory_telemetry().prepared_modules_loaded >= 1);
+            // Temp .cwasm file is unlinked immediately after mmap so zero files remain on disk.
+            let entries: Vec<_> = std::fs::read_dir(&mmap_dir).unwrap().collect();
+            assert!(
+                entries.is_empty(),
+                "expected 0 leftover .cwasm files, found {}",
+                entries.len()
+            );
+        }
     }
 }

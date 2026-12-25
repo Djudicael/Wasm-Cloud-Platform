@@ -425,8 +425,14 @@ impl EventDispatcher {
             "deploying artifact"
         );
 
-        // 1. Check local cache first (another node may have already stored it)
-        let wasm_bytes = if let Some(bytes) = self.store.load_raw_wasm(&sha256)? {
+        // 1. Check local cache first off the Tokio worker thread
+        let cached_store = self.store.clone();
+        let cached_sha = sha256.clone();
+        let cached_wasm =
+            tokio::task::spawn_blocking(move || cached_store.load_raw_wasm(&cached_sha))
+                .await
+                .map_err(|e| PlatformError::runtime(format!("load_raw_wasm task failed: {e}")))??;
+        let wasm_bytes = if let Some(bytes) = cached_wasm {
             verify_artifact_digest(&bytes, &sha256).map_err(PlatformError::security)?;
             info!(sha256, "artifact already in local cache");
             bytes
@@ -472,23 +478,47 @@ impl EventDispatcher {
             .map_err(PlatformError::external)?;
 
             // Persisting raw bytes is part of successful deploy processing.
-            self.store.save_raw_wasm(&sha256, &bytes)?;
-            bytes
+            let raw_store = self.store.clone();
+            let raw_sha = sha256.clone();
+            tokio::task::spawn_blocking(move || -> Result<Vec<u8>, PlatformError> {
+                raw_store.save_raw_wasm(&raw_sha, &bytes)?;
+                Ok(bytes)
+            })
+            .await
+            .map_err(|e| PlatformError::runtime(format!("save_raw_wasm task failed: {e}")))??
         };
 
         info!(app = %app_id.0, bytes = wasm_bytes.len(), "artifact ready, compiling");
 
-        // 5. Compile (CPU-intensive — spawn_blocking)
+        // 5. Compile and persist off the Tokio worker threads so 40-90 MiB
+        // redb writes/fsyncs never stall async request handling and buffers
+        // are dropped + trimmed immediately after commit.
         let runtime = self.runtime.clone();
-        let artifact = tokio::task::spawn_blocking(move || runtime.compile(&wasm_bytes))
-            .await
-            .map_err(|e| PlatformError::runtime(format!("spawn_blocking panic: {e}")))?;
-        let artifact_bytes = artifact?;
-
-        // Publish one complete deployment atomically with its undeploy fence.
-        // GC must never observe a new artifact under an older undeploy marker.
-        self.store
-            .persist_deployment(&app_id, &artifact_bytes, &config, &sha256)?;
+        let store = self.store.clone();
+        let persist_app_id = app_id.clone();
+        let persist_config = config.clone();
+        let persist_sha256 = sha256.clone();
+        tokio::task::spawn_blocking(move || -> Result<(), PlatformError> {
+            let artifact_bytes = runtime.compile(&wasm_bytes)?;
+            drop(wasm_bytes);
+            // Publish one complete deployment atomically with its undeploy fence.
+            // GC must never observe a new artifact under an older undeploy marker.
+            store.persist_deployment(
+                &persist_app_id,
+                &artifact_bytes,
+                &persist_config,
+                &persist_sha256,
+            )?;
+            drop(artifact_bytes);
+            runtime::trim_process_heap();
+            Ok(())
+        })
+        .await
+        .map_err(|e| PlatformError::runtime(format!("spawn_blocking panic: {e}")))??;
+        // Evict any stale in-memory InstancePool / PreparedModule from a prior
+        // deployment of the same app_id so old compiled artifacts and instances
+        // do not accumulate in RAM across in-place redeploys.
+        self.supervisor.refresh_deployed_app(&app_id).await?;
         self.apply_rate_limit(&app_id, &config);
         info!(
             app = %app_id.0,

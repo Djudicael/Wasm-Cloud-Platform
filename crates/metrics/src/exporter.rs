@@ -20,6 +20,11 @@ pub struct Metrics {
     pub platform_info: IntGaugeVec,
     pub policy: PolicyMetrics,
     pub schedule_events_total: IntCounterVec,
+    pub prepared_modules_loaded: IntGauge,
+    pub p3_warm_slots_retained: IntGauge,
+    pub p3_warm_slots_memory_bytes: IntGauge,
+    pub process_rss_anon_bytes: IntGauge,
+    pub process_rss_file_bytes: IntGauge,
 }
 
 impl Metrics {
@@ -114,6 +119,52 @@ impl Metrics {
         registry
             .register(Box::new(schedule_events_total.clone()))
             .unwrap();
+
+        let prepared_modules_loaded = IntGauge::new(
+            "wasm_prepared_modules_loaded",
+            "Number of AOT-compiled PreparedModule instances currently resident",
+        )
+        .unwrap();
+        registry
+            .register(Box::new(prepared_modules_loaded.clone()))
+            .unwrap();
+
+        let p3_warm_slots_retained = IntGauge::new(
+            "wasm_p3_warm_slots_retained",
+            "Number of idle WASI P3 warm Store slots currently retained in memory",
+        )
+        .unwrap();
+        registry
+            .register(Box::new(p3_warm_slots_retained.clone()))
+            .unwrap();
+
+        let p3_warm_slots_memory_bytes = IntGauge::new(
+            "wasm_p3_warm_slots_memory_bytes",
+            "Sum of linear memory bytes held by retained WASI P3 warm Store slots",
+        )
+        .unwrap();
+        registry
+            .register(Box::new(p3_warm_slots_memory_bytes.clone()))
+            .unwrap();
+
+        let process_rss_anon_bytes = IntGauge::new(
+            "wasm_process_rss_anon_bytes",
+            "Anonymous resident memory (RssAnon) of wasm-node in bytes",
+        )
+        .unwrap();
+        registry
+            .register(Box::new(process_rss_anon_bytes.clone()))
+            .unwrap();
+
+        let process_rss_file_bytes = IntGauge::new(
+            "wasm_process_rss_file_bytes",
+            "File-backed resident memory (RssFile) of wasm-node in bytes",
+        )
+        .unwrap();
+        registry
+            .register(Box::new(process_rss_file_bytes.clone()))
+            .unwrap();
+
         Metrics {
             schedule_events_total,
             registry: Arc::new(registry),
@@ -126,6 +177,11 @@ impl Metrics {
             trap_total,
             platform_info,
             policy,
+            prepared_modules_loaded,
+            p3_warm_slots_retained,
+            p3_warm_slots_memory_bytes,
+            process_rss_anon_bytes,
+            process_rss_file_bytes,
         }
     }
 

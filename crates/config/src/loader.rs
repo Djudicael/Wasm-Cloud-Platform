@@ -271,6 +271,9 @@ pub(crate) fn merge_config(base: NodeConfig, overlay: NodeConfig) -> NodeConfig 
             p3_warm_instance_pool_size: overlay.runtime.p3_warm_instance_pool_size,
             p3_warm_instance_max_requests: overlay.runtime.p3_warm_instance_max_requests,
             p3_warm_instance_max_age_secs: overlay.runtime.p3_warm_instance_max_age_secs,
+            p3_warm_instance_max_retained_memory_bytes: overlay
+                .runtime
+                .p3_warm_instance_max_retained_memory_bytes,
         },
         database: DatabaseSection {
             default_url: overlay.database.default_url,

@@ -1175,6 +1175,10 @@ fn clear_persisted_auth_override(db_path: &str) -> anyhow::Result<()> {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    // Cap glibc malloc arenas early before worker/Rayon threads spawn so
+    // Cranelift AOT compiles do not fragment anonymous RAM across 16+ arenas.
+    runtime::tune_process_allocator();
+
     if rustls::crypto::CryptoProvider::get_default().is_none() {
         rustls::crypto::aws_lc_rs::default_provider()
             .install_default()
@@ -1528,8 +1532,28 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 
-    let runtime = runtime::WasmRuntime::new_with_runtime_config(Some(&config.runtime))
+    let artifact_mmap_dir = config
+        .runtime
+        .cache_directory
+        .as_ref()
+        .map(|dir| std::path::PathBuf::from(dir).join("cwasm-mmap"))
+        .or_else(|| {
+            config
+                .storage
+                .db_path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(|p| p.join(".cwasm-mmap"))
+        });
+
+    let mut runtime = runtime::WasmRuntime::new_with_runtime_config(Some(&config.runtime))
         .expect("Failed to create WasmRuntime");
+    if let Some(mmap_dir) = artifact_mmap_dir {
+        runtime = runtime.with_artifact_mmap_dir(mmap_dir);
+    }
+    let pressure_threshold =
+        common::health::effective_memory_limit_bytes(config.health.max_memory_bytes) * 3 / 4;
+    runtime::set_memory_pressure_threshold_bytes(pressure_threshold);
     info!("Wasm runtime initialized (Cranelift AOT)");
 
     let bind_addr: IpAddr = config
@@ -2205,9 +2229,18 @@ async fn main() -> anyhow::Result<()> {
                 config.health.min_disk_free_bytes,
                 config.health.min_disk_free_inodes,
             )),
-            Arc::new(proxy::health::MemoryDependencyChecker::new(
-                config.health.max_memory_bytes,
-            )),
+            Arc::new(
+                proxy::health::MemoryDependencyChecker::new(config.health.max_memory_bytes)
+                    .with_detail_provider(|| {
+                        let t = runtime::memory_telemetry();
+                        Some(format!(
+                            "prepared_modules={}, p3_warm_slots={} ({} MB)",
+                            t.prepared_modules_loaded,
+                            t.p3_warm_slots_retained,
+                            t.p3_warm_slots_memory_bytes / (1024 * 1024),
+                        ))
+                    }),
+            ),
             Arc::new(EbpfDependencyChecker::new(ebpf_runtime_state.clone())),
         ]),
         dependency_cache: Arc::new(std::sync::RwLock::new(None)),
@@ -2259,11 +2292,31 @@ async fn main() -> anyhow::Result<()> {
     // Spawn a task to periodically update health metrics from the health state
     {
         let hm = health_metrics.clone();
+        let prom_metrics = prom_metrics.clone();
         let hs = Arc::new(health_state.clone());
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(10));
             loop {
                 interval.tick().await;
+
+                let mem_telemetry = runtime::memory_telemetry();
+                prom_metrics
+                    .prepared_modules_loaded
+                    .set(mem_telemetry.prepared_modules_loaded as i64);
+                prom_metrics
+                    .p3_warm_slots_retained
+                    .set(mem_telemetry.p3_warm_slots_retained as i64);
+                prom_metrics
+                    .p3_warm_slots_memory_bytes
+                    .set(mem_telemetry.p3_warm_slots_memory_bytes as i64);
+                if let Some(proc_mem) = common::health::process_memory_breakdown() {
+                    prom_metrics
+                        .process_rss_anon_bytes
+                        .set(proc_mem.rss_anon_bytes as i64);
+                    prom_metrics
+                        .process_rss_file_bytes
+                        .set(proc_mem.rss_file_bytes as i64);
+                }
 
                 // Read cached dependency snapshot (non-blocking) for metrics update
                 let mut dependencies = hs.cached_dependencies();

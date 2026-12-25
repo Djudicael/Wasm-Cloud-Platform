@@ -736,6 +736,14 @@ pub(crate) fn validate_config(config: &NodeConfig) -> Result<(), PlatformError> 
             }
         }
     }
+    if config.runtime.p3_warm_instance_max_retained_memory_bytes > 0
+        && config.runtime.p3_warm_instance_max_retained_memory_bytes < 65_536
+    {
+        errors.push(
+            "runtime.p3_warm_instance_max_retained_memory_bytes must be 0 or >= 65536 (1 Wasm page)"
+                .to_string(),
+        );
+    }
 
     let auth_config: common::auth::AuthConfig = config.auth.clone().into();
     if let Err(e) = auth_config.validate() {

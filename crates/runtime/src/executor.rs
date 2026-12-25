@@ -308,14 +308,21 @@ pub struct P3WarmPoolConfig {
     pub max_requests: u64,
     /// Maximum lifetime of a warm slot before automatic recycling (`Duration::ZERO` disables limit).
     pub max_age: std::time::Duration,
+    /// Maximum linear memory bytes a warm slot may retain and still be returned
+    /// to the warm pool (0 falls back to the app's execution `memory_limit`).
+    pub max_retained_memory_bytes: u64,
+    /// Interval for background eviction sweeps of expired/over-cap warm slots.
+    pub sweep_interval: std::time::Duration,
 }
 
 impl Default for P3WarmPoolConfig {
     fn default() -> Self {
         Self {
-            max_warm_instances: 4,
+            max_warm_instances: 2,
             max_requests: 10_000,
             max_age: std::time::Duration::from_secs(900),
+            max_retained_memory_bytes: 64 * 1024 * 1024,
+            sweep_interval: std::time::Duration::from_secs(30),
         }
     }
 }
@@ -326,7 +333,24 @@ impl P3WarmPoolConfig {
             max_warm_instances: runtime.p3_warm_instance_pool_size as usize,
             max_requests: runtime.p3_warm_instance_max_requests,
             max_age: std::time::Duration::from_secs(runtime.p3_warm_instance_max_age_secs),
+            max_retained_memory_bytes: runtime.p3_warm_instance_max_retained_memory_bytes,
+            sweep_interval: std::time::Duration::from_secs(30),
         }
+    }
+}
+
+struct PreparedModuleCounter;
+
+impl PreparedModuleCounter {
+    fn new() -> Self {
+        crate::record_prepared_module_loaded();
+        Self
+    }
+}
+
+impl Drop for PreparedModuleCounter {
+    fn drop(&mut self) {
+        crate::record_prepared_module_dropped();
     }
 }
 
@@ -337,6 +361,7 @@ pub struct PreparedModule {
     pub config: AppConfig,
     pub execution_model: ComponentExecutionModel,
     pub p3_warm_pool: P3WarmPoolConfig,
+    _telemetry_guard: PreparedModuleCounter,
 }
 
 struct ManagedOutgoingBody {
@@ -469,8 +494,25 @@ impl PreparedModule {
         hmac_key: &[u8; 32],
         config: AppConfig,
     ) -> Result<Self, PlatformError> {
+        Self::from_authenticated_artifact_in_dir(engine, artifact_bytes, hmac_key, config, None)
+    }
+
+    /// Build from an HMAC-authenticated artifact + app config using an explicit key
+    /// and optional private mmap directory for file-backed `RssFile` deserialization.
+    pub fn from_authenticated_artifact_in_dir(
+        engine: Arc<Engine>,
+        artifact_bytes: &[u8],
+        hmac_key: &[u8; 32],
+        config: AppConfig,
+        mmap_dir: Option<&Path>,
+    ) -> Result<Self, PlatformError> {
         let module = unsafe {
-            crate::compiler::deserialize_authenticated(&engine, artifact_bytes, hmac_key)
+            crate::compiler::deserialize_authenticated_in_dir(
+                &engine,
+                artifact_bytes,
+                hmac_key,
+                mmap_dir,
+            )
         }?;
         Self::from_component(engine, module, config)
     }
@@ -481,7 +523,18 @@ impl PreparedModule {
         artifact_bytes: &[u8],
         config: AppConfig,
     ) -> Result<Self, PlatformError> {
-        let module = unsafe { crate::compiler::deserialize(&engine, artifact_bytes) }?;
+        Self::from_artifact_in_dir(engine, artifact_bytes, config, None)
+    }
+
+    /// Build from a deserialized artifact + app config using an optional private mmap dir.
+    pub fn from_artifact_in_dir(
+        engine: Arc<Engine>,
+        artifact_bytes: &[u8],
+        config: AppConfig,
+        mmap_dir: Option<&Path>,
+    ) -> Result<Self, PlatformError> {
+        let module =
+            unsafe { crate::compiler::deserialize_in_dir(&engine, artifact_bytes, mmap_dir) }?;
         Self::from_component(engine, module, config)
     }
 
@@ -505,6 +558,7 @@ impl PreparedModule {
             config,
             execution_model,
             p3_warm_pool: P3WarmPoolConfig::default(),
+            _telemetry_guard: PreparedModuleCounter::new(),
         })
     }
 
