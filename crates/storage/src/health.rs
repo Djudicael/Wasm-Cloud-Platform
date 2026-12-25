@@ -1,27 +1,62 @@
 // crates/storage/src/health.rs
 use crate::Store;
 use common::health::{DependencyHealth, DependencyStatus};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// Minimum interval between full write+fsync health probes when the previous
+/// write probe succeeded. Read probes still execute on every check so read
+/// failures are detected immediately without fsyncing every 2 seconds at idle.
+const WRITE_PROBE_INTERVAL: Duration = Duration::from_secs(15);
 
 /// Health checker for the redb database.
 #[derive(Clone)]
 pub struct RedbHealthChecker {
     store: Store,
+    last_write_ok: Arc<Mutex<Option<Instant>>>,
 }
 
 impl RedbHealthChecker {
     pub fn new(store: Store) -> Self {
-        RedbHealthChecker { store }
+        RedbHealthChecker {
+            store,
+            last_write_ok: Arc::new(Mutex::new(None)),
+        }
     }
 
     /// Check that redb is readable and writable.
     pub fn check(&self) -> DependencyHealth {
-        let start = std::time::Instant::now();
+        let start = Instant::now();
 
         // 1. Read check: list apps (exercises the ARTIFACTS and CONFIGS tables)
         let read_result = self.store.list_apps();
 
-        // 2. Write check: write and delete a health check probe key
-        let write_result = self.store.write_health_probe();
+        // 2. Write check: run a write+fsync probe at most once per WRITE_PROBE_INTERVAL
+        //    when healthy, and immediately whenever the previous write failed.
+        let needs_write_probe = self
+            .last_write_ok
+            .lock()
+            .ok()
+            .map(|guard| {
+                guard
+                    .map(|at| at.elapsed() >= WRITE_PROBE_INTERVAL)
+                    .unwrap_or(true)
+            })
+            .unwrap_or(true);
+
+        let write_result = if needs_write_probe {
+            let res = self.store.write_health_probe();
+            if let Ok(mut guard) = self.last_write_ok.lock() {
+                *guard = if res.is_ok() {
+                    Some(Instant::now())
+                } else {
+                    None
+                };
+            }
+            res
+        } else {
+            Ok(())
+        };
 
         let latency_ms = start.elapsed().as_millis() as u64;
 

@@ -99,6 +99,13 @@ impl PolicyEnforcer {
         self.local_egress_bytes.load(Ordering::Acquire)
     }
 
+    /// Reset per-request egress accounting before reusing a warm P3 Store for
+    /// a new HTTP request or schedule invocation. Instance-level cumulative and
+    /// windowed egress quotas remain untouched.
+    pub fn reset_local_egress_bytes(&self) {
+        self.local_egress_bytes.store(0, Ordering::Release);
+    }
+
     pub fn reset_active_counters(&self) {
         self.local_outbound_connections_active
             .store(0, Ordering::Release);

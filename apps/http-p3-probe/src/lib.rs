@@ -81,13 +81,13 @@ mod guest {
                     .and_then(|v| v.to_str().ok())
                     .unwrap_or("none")
                     .into(),
-                "/probe/once-count" => {
+                "/probe/once-count" | "/_platform/triggers/once-count" => {
                     let init =
                         *ONCE_INIT.get_or_init(|| INIT_CALLS.fetch_add(1, Ordering::SeqCst) + 1);
                     let req = REQ_COUNT.fetch_add(1, Ordering::SeqCst) + 1;
                     format!("init:{init}:req:{req}")
                 }
-                "/probe/trap" => {
+                "/probe/trap" | "/_platform/triggers/trap" => {
                     unreachable!("intentional probe trap");
                 }
                 "/probe/cpu" => {

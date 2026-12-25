@@ -131,7 +131,10 @@ pub(super) fn add_to_linker(linker: &mut Linker<StoreState>) -> wasmtime::Result
                         let result =
                             tokio::time::timeout_at(deadline, TcpStream::connect(address)).await;
                         let stream = match result {
-                            Ok(Ok(stream)) => stream,
+                            Ok(Ok(stream)) => {
+                                let _ = stream.set_nodelay(true);
+                                stream
+                            }
                             other => {
                                 if other.is_err() {
                                     enforcer
@@ -360,10 +363,7 @@ impl StreamConsumer<StoreState> for Send {
         }
         let result = self.stream.io.try_write(&bytes[..len]);
         let sent = result.as_ref().copied().unwrap_or(0);
-        self.enforcer
-            .counters
-            .egress_bytes
-            .fetch_sub((len - sent) as u64, Ordering::AcqRel);
+        self.enforcer.refund_unwritten_egress((len - sent) as u64);
         match result {
             Ok(n) => {
                 src.mark_read(n);

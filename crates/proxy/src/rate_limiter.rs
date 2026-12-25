@@ -5,30 +5,43 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-/// Per-app success tracking for adaptive rate limiting and metrics.
+/// Per-app lock-free success tracking for adaptive rate limiting and metrics.
 struct SuccessCounter {
+    origin: Instant,
     total: AtomicU64,
     last_minute: AtomicU64,
-    last_reset: std::sync::Mutex<Instant>,
+    /// Current 60-second window bucket (elapsed seconds / 60 since `origin`).
+    last_minute_bucket: AtomicU64,
 }
 
 impl SuccessCounter {
     fn new() -> Self {
         SuccessCounter {
+            origin: Instant::now(),
             total: AtomicU64::new(0),
             last_minute: AtomicU64::new(0),
-            last_reset: std::sync::Mutex::new(Instant::now()),
+            last_minute_bucket: AtomicU64::new(0),
         }
     }
 
     fn record(&self) {
         self.total.fetch_add(1, Ordering::Relaxed);
 
-        // Reset per-minute counter if a minute has passed
-        let mut last_reset = self.last_reset.lock().unwrap();
-        if last_reset.elapsed() >= Duration::from_secs(60) {
-            self.last_minute.store(0, Ordering::Relaxed);
-            *last_reset = Instant::now();
+        let current_bucket = self.origin.elapsed().as_secs() / 60;
+        let prev_bucket = self.last_minute_bucket.load(Ordering::Relaxed);
+        if current_bucket > prev_bucket
+            && self
+                .last_minute_bucket
+                .compare_exchange(
+                    prev_bucket,
+                    current_bucket,
+                    Ordering::AcqRel,
+                    Ordering::Relaxed,
+                )
+                .is_ok()
+        {
+            self.last_minute.store(1, Ordering::Relaxed);
+            return;
         }
         self.last_minute.fetch_add(1, Ordering::Relaxed);
     }
@@ -210,21 +223,24 @@ impl RateLimiter {
             .map(|c| c.clone())
             .unwrap_or_else(|| self.default_config.read().unwrap().clone());
 
-        // 1. Check per-app limit
-        {
+        // 1. Check per-app limit (zero-allocation fast path for warm entries)
+        let app_allowed = if let Some(mut bucket) = self.app_buckets.get_mut(app_id) {
+            bucket.try_acquire()
+        } else {
             let mut bucket = self
                 .app_buckets
                 .entry(app_id.to_string())
                 .or_insert_with(|| {
                     TokenBucket::new(config.requests_per_second, config.burst_capacity)
                 });
-            if !bucket.try_acquire() {
-                self.record_rejection(app_id, "app_limit");
-                return Err(RateLimitDenied::AppLimitExceeded {
-                    app_id: app_id.to_string(),
-                    limit: config.requests_per_second,
-                });
-            }
+            bucket.try_acquire()
+        };
+        if !app_allowed {
+            self.record_rejection(app_id, "app_limit");
+            return Err(RateLimitDenied::AppLimitExceeded {
+                app_id: app_id.to_string(),
+                limit: config.requests_per_second,
+            });
         }
 
         // 2. Check per-IP limit

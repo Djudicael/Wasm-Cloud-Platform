@@ -11,11 +11,11 @@ mod sockets;
 
 const MAX_BODY: usize = 16 * 1024 * 1024;
 
-struct WarmP3Slot {
-    store: Store<StoreState>,
-    service: Service,
-    created_at: Instant,
-    request_count: u64,
+pub(super) struct WarmP3Slot {
+    pub(super) store: Store<StoreState>,
+    pub(super) service: Service,
+    pub(super) created_at: Instant,
+    pub(super) request_count: u64,
 }
 
 impl WarmP3Slot {
@@ -33,7 +33,7 @@ impl WarmP3Slot {
     }
 }
 
-fn pop_warm_slot(
+pub(super) fn pop_warm_slot(
     pool: &Mutex<VecDeque<WarmP3Slot>>,
     cfg: P3WarmPoolConfig,
     memory_limit_bytes: u64,
@@ -51,7 +51,7 @@ fn pop_warm_slot(
     None
 }
 
-fn push_warm_slot(
+pub(super) fn push_warm_slot(
     pool: &Mutex<VecDeque<WarmP3Slot>>,
     slot: WarmP3Slot,
     cfg: P3WarmPoolConfig,
@@ -71,11 +71,32 @@ fn is_benign_h2_disconnect(error: &hyper::Error) -> bool {
     if error.is_closed() || error.is_canceled() || error.is_incomplete_message() {
         return true;
     }
-    let msg = error.to_string().to_ascii_lowercase();
-    msg.contains("connection closed before reading preface")
-        || msg.contains("connection reset")
-        || msg.contains("broken pipe")
-        || msg.contains("unexpected eof")
+    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    while let Some(err) = current {
+        if let Some(io_err) = err.downcast_ref::<std::io::Error>() {
+            if matches!(
+                io_err.kind(),
+                std::io::ErrorKind::UnexpectedEof
+                    | std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::ConnectionAborted
+                    | std::io::ErrorKind::BrokenPipe
+            ) {
+                return true;
+            }
+        }
+        let msg = err.to_string().to_ascii_lowercase();
+        if msg.contains("connection closed before reading preface")
+            || msg.contains("connection reset")
+            || msg.contains("broken pipe")
+            || msg.contains("unexpected eof")
+            || msg.contains("early eof")
+            || msg.contains("not a result of an error")
+        {
+            return true;
+        }
+        current = err.source();
+    }
+    false
 }
 
 pub(super) fn is_service(engine: &Engine, module: &Component) -> bool {
@@ -137,6 +158,8 @@ pub(super) fn spawn(
                 socket_check: check.clone(),
                 counters: task_counters.clone(),
                 port: addr.port(),
+                warm_pool: warm_pool.clone(),
+                warm_pool_cfg,
                 limits: config
                     .triggers
                     .iter()
@@ -182,7 +205,10 @@ pub(super) fn spawn(
                                     let memory_limit_bytes = config.memory_limit.to_bytes();
                                     let reused_slot = pop_warm_slot(&warm_pool, warm_pool_cfg, memory_limit_bytes);
                                     let (mut store, existing_service, slot_created_at, slot_requests) = match reused_slot {
-                                        Some(slot) => (slot.store, Some(slot.service), slot.created_at, slot.request_count),
+                                        Some(mut slot) => {
+                                            slot.store.data_mut().reset_for_next_request();
+                                            (slot.store, Some(slot.service), slot.created_at, slot.request_count)
+                                        }
                                         None => {
                                             let state = build_store_state(&config, &env, addr.port(), check, Some(counters))?;
                                             let mut store = Store::new(&engine, state);
@@ -259,6 +285,9 @@ pub(super) fn spawn(
             while trigger_tasks.join_next().await.is_some() {}
             connections.abort_all();
             while connections.join_next().await.is_some() {}
+            if let Ok(mut guard) = warm_pool.lock() {
+                guard.clear();
+            }
             Ok::<(), std::io::Error>(())
         }.await;
             stats(
@@ -318,5 +347,36 @@ fn stats(
                 .load(std::sync::atomic::Ordering::Relaxed)
                 as u32,
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn empty_tcp_probe_disconnect_before_h2_preface_is_classified_benign() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let probe = tokio::spawn(async move {
+            let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+            drop(stream);
+        });
+
+        let (client, _) = listener.accept().await.unwrap();
+        let service = service_fn(|_req: hyper::Request<hyper::body::Incoming>| async {
+            Ok::<_, std::convert::Infallible>(hyper::Response::new(Full::new(bytes::Bytes::new())))
+        });
+        let err = http2::Builder::new(TokioExecutor::new())
+            .serve_connection(TokioIo::new(client), service)
+            .await
+            .expect_err("empty TCP probe should fail HTTP/2 preface");
+        probe.await.unwrap();
+
+        assert!(
+            is_benign_h2_disconnect(&err),
+            "expected benign classification for empty TCP probe error: {err:?} (display: {err})"
+        );
     }
 }

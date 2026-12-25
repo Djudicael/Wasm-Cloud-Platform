@@ -421,3 +421,81 @@ async fn p3_multi_instance_prevents_cpu_head_of_line_blocking() {
     .await
     .expect("P3 multi-instance test timed out");
 }
+
+/// Requires `cargo build --target wasm32-wasip3 -p http-p3-probe` first.
+#[tokio::test]
+#[ignore = "requires the explicitly built P3 WASI probe"]
+async fn p3_triggers_reuse_warm_instance_pool_and_recycle_after_trap() {
+    let artifact = compiled_p3_probe();
+    tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        let runtime = WasmRuntime::new().unwrap();
+        let mut config = AppConfig::default_for(AppId("test/p3-trigger-warm:v1".into()));
+        config.fuel_quota = FuelQuota(2_000_000_000);
+        config.memory_limit = MemoryPages(2048);
+        let once_trigger = common::triggers::ScheduleTrigger {
+            id: "once-count".into(),
+            route: "/_platform/triggers/once-count".into(),
+            method: "POST".into(),
+            every: "2s".into(),
+            timeout: "5s".into(),
+            max_concurrency: 1,
+        };
+        let trap_trigger = common::triggers::ScheduleTrigger {
+            id: "trap".into(),
+            route: "/_platform/triggers/trap".into(),
+            method: "POST".into(),
+            every: "2s".into(),
+            timeout: "5s".into(),
+            max_concurrency: 1,
+        };
+        config
+            .triggers
+            .push(common::triggers::Trigger::Schedule(once_trigger.clone()));
+        config
+            .triggers
+            .push(common::triggers::Trigger::Schedule(trap_trigger.clone()));
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        let prepared = runtime.prepare(artifact, config).unwrap();
+        let server = prepared
+            .spawn_http_server(vec![], addr, None, None)
+            .unwrap();
+
+        // Five consecutive schedule trigger invocations must reuse the same
+        // warm P3 slot (retaining in-memory state across ticks).
+        for tick in 1..=5u64 {
+            let status = server
+                .trigger_handle
+                .invoke(once_trigger.clone(), tick * 2000, "node-test".into())
+                .await
+                .unwrap();
+            assert_eq!(status, 200);
+        }
+
+        // Observing the warm slot via HTTP confirms OnceLock initialized once
+        // and REQ_COUNT preserved all 5 prior trigger ticks (now 6).
+        assert_eq!(
+            request(addr, "/probe/once-count").await,
+            (200, "init:1:req:6".into())
+        );
+
+        // A trapping trigger must discard the slot so the next invocation
+        // instantiates a fresh clean instance (req resets to 1).
+        assert!(server
+            .trigger_handle
+            .invoke(trap_trigger, 12_000, "node-test".into())
+            .await
+            .is_err());
+        assert_eq!(
+            request(addr, "/probe/once-count").await,
+            (200, "init:1:req:1".into())
+        );
+
+        let _ = server.shutdown_tx.send(());
+        assert!(server.task.await.unwrap().trap.is_none());
+    })
+    .await
+    .expect("P3 trigger warm reuse test timed out");
+}

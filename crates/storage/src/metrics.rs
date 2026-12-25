@@ -19,8 +19,23 @@ pub struct MetricBucket {
 
 impl Store {
     pub fn write_metric_bucket(&self, bucket: &MetricBucket) -> Result<(), PlatformError> {
-        let key = format!("{}:{}", bucket.app_id, bucket.minute_ts);
-        let json = serde_json::to_string(bucket).map_err(PlatformError::storage_source)?;
+        self.write_metric_buckets(std::slice::from_ref(bucket))
+    }
+
+    /// Persist a batch of completed metric buckets in a single redb write
+    /// transaction (1 fsync instead of N; 0 fsyncs when empty).
+    pub fn write_metric_buckets(&self, buckets: &[MetricBucket]) -> Result<(), PlatformError> {
+        if buckets.is_empty() {
+            return Ok(());
+        }
+        let encoded: Vec<(String, String)> = buckets
+            .iter()
+            .map(|bucket| {
+                let key = format!("{}:{}", bucket.app_id, bucket.minute_ts);
+                let json = serde_json::to_string(bucket).map_err(PlatformError::storage_source)?;
+                Ok((key, json))
+            })
+            .collect::<Result<_, PlatformError>>()?;
         let tx = self
             .db
             .begin_write()
@@ -29,9 +44,11 @@ impl Store {
             let mut table = tx
                 .open_table(METRICS)
                 .map_err(PlatformError::storage_source)?;
-            table
-                .insert(key.as_str(), json.as_str())
-                .map_err(PlatformError::storage_source)?;
+            for (key, json) in &encoded {
+                table
+                    .insert(key.as_str(), json.as_str())
+                    .map_err(PlatformError::storage_source)?;
+            }
         }
         tx.commit().map_err(PlatformError::storage_source)
     }

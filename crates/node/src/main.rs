@@ -1786,6 +1786,7 @@ async fn main() -> anyhow::Result<()> {
     };
     drop(initial_hot);
     let rate_limiter = Arc::new(proxy::rate_limiter::RateLimiter::new(default_rate_config));
+    rate_limiter.clone().start_prune_loop();
     let backpressure = proxy::backpressure::BackpressureSignal::new();
     supervisor.restore_node_admission(&backpressure)?;
 

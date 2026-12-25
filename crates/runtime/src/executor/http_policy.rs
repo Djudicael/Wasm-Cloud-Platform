@@ -75,7 +75,30 @@ pub(super) struct PolicyHttpHooks {
     limits: HttpLimits,
 }
 
+fn shared_default_tls_config() -> Arc<rustls::ClientConfig> {
+    static TLS: std::sync::OnceLock<Arc<rustls::ClientConfig>> = std::sync::OnceLock::new();
+    TLS.get_or_init(|| {
+        let roots = rustls::RootCertStore {
+            roots: webpki_roots::TLS_SERVER_ROOTS.into(),
+        };
+        Arc::new(
+            rustls::ClientConfig::builder_with_provider(Arc::new(
+                rustls::crypto::aws_lc_rs::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .expect("default TLS protocols")
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+        )
+    })
+    .clone()
+}
+
 impl PolicyHttpHooks {
+    pub(super) fn reset_per_request_counters(&self) {
+        self.enforcer.reset_local_egress_bytes();
+    }
+
     pub(super) fn with_request_timeout(
         mut self,
         timeout_ms: Option<u32>,
@@ -97,16 +120,6 @@ impl PolicyHttpHooks {
             enforcer.clone(),
             extra,
         );
-        let roots = rustls::RootCertStore {
-            roots: webpki_roots::TLS_SERVER_ROOTS.into(),
-        };
-        let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::aws_lc_rs::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .expect("default TLS protocols")
-        .with_root_certificates(roots)
-        .with_no_client_auth();
         Self {
             enforcer,
             check,
@@ -117,7 +130,7 @@ impl PolicyHttpHooks {
                         .map(Iterator::collect)
                 })
             }),
-            tls: Arc::new(tls),
+            tls: shared_default_tls_config(),
             limits: HttpLimits::default(),
         }
     }
@@ -212,7 +225,10 @@ impl PolicyHttpHooks {
                 return Err(Error::ConnectionLimitReached);
             }
             match socket.connect(address).await {
-                Ok(stream) => return Ok(PolicyStream { stream, slot }),
+                Ok(stream) => {
+                    let _ = stream.set_nodelay(true);
+                    return Ok(PolicyStream { stream, slot });
+                }
                 Err(err) => last_error = Error::Connect(err),
             }
         }
@@ -454,11 +470,7 @@ impl AsyncWrite for PolicyStream {
             Poll::Ready(Ok(n)) => *n as u64,
             _ => 0,
         };
-        self.slot
-            .0
-            .counters
-            .egress_bytes
-            .fetch_sub(reserve - written, Ordering::AcqRel);
+        self.slot.0.refund_unwritten_egress(reserve - written);
         result
     }
 

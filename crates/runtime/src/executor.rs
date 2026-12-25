@@ -242,6 +242,17 @@ pub struct StoreState {
     pub policy_enforcer: PolicyEnforcer,
 }
 
+impl StoreState {
+    /// Reset per-request counters (such as `max_egress_bytes_per_request`)
+    /// before reusing a warm P3 `Store` for another HTTP request or trigger.
+    /// Instance-level limits (cumulative/windowed egress, open connections,
+    /// linear memory ceiling) remain intact across requests.
+    pub(crate) fn reset_for_next_request(&mut self) {
+        self.policy_enforcer.reset_local_egress_bytes();
+        self.http_hooks.reset_per_request_counters();
+    }
+}
+
 impl Drop for StoreState {
     fn drop(&mut self) {
         self.policy_enforcer.release_tracked_outbound_connections();

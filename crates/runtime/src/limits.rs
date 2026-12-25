@@ -61,6 +61,11 @@ pub fn configure_request_store<T>(
     Ok(())
 }
 
+/// Cooperative async yield interval in Wasm instructions (~0.2-0.5 ms per
+/// slice). Keeps sub-millisecond preemption on the single-threaded Tokio
+/// reactor while avoiding the ~100k/s fiber context-switch overhead of 10k.
+const ASYNC_FUEL_YIELD_INTERVAL: u64 = 250_000;
+
 /// Configure a per-request async store with cooperative fuel yielding so
 /// CPU-heavy guest code cannot monopolize the single-threaded Tokio reactor.
 pub fn configure_async_request_store<T>(
@@ -70,7 +75,7 @@ pub fn configure_async_request_store<T>(
 ) -> Result<(), PlatformError> {
     configure_request_store(store, fuel, timeout_ms)?;
     store
-        .fuel_async_yield_interval(Some(10_000))
+        .fuel_async_yield_interval(Some(ASYNC_FUEL_YIELD_INTERVAL))
         .map_err(|e| PlatformError::runtime(format!("fuel async yield error: {e}")))?;
     Ok(())
 }

@@ -120,32 +120,59 @@ impl Supervisor {
 }
 
 impl Scheduler {
-    fn record(&self, app: &AppId, trigger: &str, outcome: &str, count: u64, scheduled_at_ms: u64) {
-        if let Err(error) = self.supervisor.store.record_trigger_outcome(
-            &self.supervisor.node_id,
-            app,
-            trigger,
-            outcome,
-            count,
-            scheduled_at_ms,
-        ) {
-            tracing::warn!(app=%app.0,trigger,%error,"schedule statistics persistence failed");
-        }
+    fn record(
+        &self,
+        app: &AppId,
+        trigger: &str,
+        outcome: &'static str,
+        count: u64,
+        scheduled_at_ms: u64,
+    ) {
         self.metrics
             .schedule_events_total
             .with_label_values(&[outcome])
             .inc_by(count);
-        write_audit_event(
-            "/var/log/wasm-node/audit.jsonl",
-            &AuditEvent {
-                timestamp: now_ms(),
-                node_id: self.supervisor.node_id.clone(),
-                event_type: AuditEventType::ScheduleEvent,
-                actor: "platform:scheduler".into(),
-                app_id: app.0.clone(),
-                details: serde_json::json!({ "trigger": trigger, "outcome": outcome, "count": count, "scheduled_at_ms": scheduled_at_ms }),
-            },
-        );
+
+        let store = self.supervisor.store.clone();
+        let node_id = self.supervisor.node_id.clone();
+        let app_clone = app.clone();
+        let trigger_owned = trigger.to_string();
+        let audit_required = !matches!(outcome, "invoked" | "success");
+        if !audit_required {
+            tracing::debug!(
+                app = %app.0,
+                trigger,
+                outcome,
+                count,
+                scheduled_at_ms,
+                "schedule tick recorded"
+            );
+        }
+        drop(tokio::task::spawn_blocking(move || {
+            if let Err(error) = store.record_trigger_outcome(
+                &node_id,
+                &app_clone,
+                &trigger_owned,
+                outcome,
+                count,
+                scheduled_at_ms,
+            ) {
+                tracing::warn!(app = %app_clone.0, trigger = %trigger_owned, %error, "schedule statistics persistence failed");
+            }
+            if audit_required {
+                write_audit_event(
+                    "/var/log/wasm-node/audit.jsonl",
+                    &AuditEvent {
+                        timestamp: now_ms(),
+                        node_id,
+                        event_type: AuditEventType::ScheduleEvent,
+                        actor: "platform:scheduler".into(),
+                        app_id: app_clone.0,
+                        details: serde_json::json!({ "trigger": trigger_owned, "outcome": outcome, "count": count, "scheduled_at_ms": scheduled_at_ms }),
+                    },
+                );
+            }
+        }));
     }
 
     /// Cancelling/removing a schedule cancels pending delivery and its native Store.
@@ -285,11 +312,22 @@ impl Scheduler {
                 if entry.bucket.is_some_and(|old| bucket <= old) {
                     continue;
                 }
-                let tick = self
-                    .supervisor
-                    .store
-                    .advance_trigger_cursor(&self.supervisor.node_id, &app, schedule, now)
-                    .map_err(|e| e.to_string())?;
+                let store_for_cursor = self.supervisor.store.clone();
+                let node_for_cursor = self.supervisor.node_id.clone();
+                let app_for_cursor = app.clone();
+                let schedule_for_cursor = schedule.clone();
+                let tick = tokio::task::spawn_blocking(move || {
+                    store_for_cursor
+                        .advance_trigger_cursor(
+                            &node_for_cursor,
+                            &app_for_cursor,
+                            &schedule_for_cursor,
+                            now,
+                        )
+                        .map_err(|e| e.to_string())
+                })
+                .await
+                .map_err(|e| format!("schedule cursor task failed: {e}"))??;
                 entry.bucket = Some(bucket);
                 let Some(tick) = tick else {
                     continue;

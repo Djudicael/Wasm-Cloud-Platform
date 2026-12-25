@@ -139,6 +139,10 @@ fn configure_pooling_allocator(config: &mut Config, runtime: Option<&RuntimeSect
         .pooling_table_elements
         .unwrap_or(DEFAULT_POOLING_TABLE_ELEMENTS);
 
+    let max_unused_warm_slots = runtime
+        .pooling_max_unused_warm_slots
+        .unwrap_or_else(|| instances.min(32));
+
     let mut pooling = PoolingAllocationConfig::default();
     pooling.total_component_instances(instances);
     pooling.total_core_instances(total_core_instances);
@@ -147,6 +151,10 @@ fn configure_pooling_allocator(config: &mut Config, runtime: Option<&RuntimeSect
     pooling.total_stacks(total_stacks);
     pooling.max_memory_size(max_memory_size);
     pooling.table_elements(table_elements);
+    // Batch madvise(MADV_DONTNEED) decommits to reduce kernel TLB shootdowns
+    // during slot recycling and burst traffic without materially increasing RSS.
+    pooling.decommit_batch_size(16);
+    pooling.max_unused_warm_slots(max_unused_warm_slots);
     if let Some(v) = runtime.pooling_max_core_instances_per_component {
         pooling.max_core_instances_per_component(v);
     }
@@ -155,9 +163,6 @@ fn configure_pooling_allocator(config: &mut Config, runtime: Option<&RuntimeSect
     }
     if let Some(v) = runtime.pooling_max_tables_per_component {
         pooling.max_tables_per_component(v);
-    }
-    if let Some(v) = runtime.pooling_max_unused_warm_slots {
-        pooling.max_unused_warm_slots(v);
     }
     config.allocation_strategy(InstanceAllocationStrategy::Pooling(pooling));
     tracing::info!(
@@ -168,6 +173,7 @@ fn configure_pooling_allocator(config: &mut Config, runtime: Option<&RuntimeSect
         total_stacks,
         max_memory_size,
         table_elements,
+        max_unused_warm_slots,
         max_core_instances_per_component = ?runtime.pooling_max_core_instances_per_component,
         max_memories_per_component = ?runtime.pooling_max_memories_per_component,
         max_tables_per_component = ?runtime.pooling_max_tables_per_component,

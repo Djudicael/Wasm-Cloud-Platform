@@ -40,6 +40,7 @@ async fn aggregation_loop(mut rx: mpsc::Receiver<ExecutionSample>, store: Store)
     // In-memory accumulators: (app_id, minute_ts) -> accumulated bucket data
     let mut buckets: HashMap<BucketKey, InProgressBucket> = HashMap::new();
     let mut flush_interval = tokio::time::interval(Duration::from_secs(60));
+    let mut ticks_since_prune: u64 = 0;
 
     flush_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
@@ -56,30 +57,40 @@ async fn aggregation_loop(mut rx: mpsc::Receiver<ExecutionSample>, store: Store)
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default();
-        let completed = take_completed_buckets(
+        let completed: Vec<MetricBucket> = take_completed_buckets(
             &mut buckets,
             if closed {
                 u64::MAX
             } else {
                 now.as_secs() / 60 * 60
             },
-        );
-        let store = store.clone();
-        let result = tokio::task::spawn_blocking(move || {
-            for bucket in completed {
-                if let Err(e) = store.write_metric_bucket(&bucket.finalize()) {
-                    error!(error = %e, "failed to write metric bucket");
+        )
+        .into_iter()
+        .map(InProgressBucket::finalize)
+        .collect();
+        ticks_since_prune = ticks_since_prune.saturating_add(1);
+        let should_prune = !closed && ticks_since_prune >= 60;
+        if should_prune {
+            ticks_since_prune = 0;
+        }
+        if !completed.is_empty() || should_prune {
+            let store = store.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                if !completed.is_empty() {
+                    if let Err(e) = store.write_metric_buckets(&completed) {
+                        error!(error = %e, "failed to write metric buckets");
+                    }
                 }
-            }
-            if !closed {
-                if let Err(e) = store.prune_old_metrics(METRICS_RETENTION_MINUTES) {
-                    error!(error = %e, "failed to prune metric buckets");
+                if should_prune {
+                    if let Err(e) = store.prune_old_metrics(METRICS_RETENTION_MINUTES) {
+                        error!(error = %e, "failed to prune metric buckets");
+                    }
                 }
+            })
+            .await;
+            if let Err(e) = result {
+                error!(error = %e, "metric storage worker failed");
             }
-        })
-        .await;
-        if let Err(e) = result {
-            error!(error = %e, "metric storage worker failed");
         }
         if closed {
             return;

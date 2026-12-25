@@ -321,6 +321,18 @@ impl PolicyEnforcer {
         }
     }
 
+    /// Refund bytes that were reserved via `check_and_record_egress` or
+    /// `try_reserve_egress_up_to` but not written to the socket (partial write
+    /// or `WouldBlock`/`Pending`).
+    pub fn refund_unwritten_egress(&self, bytes: u64) {
+        if bytes == 0 {
+            return;
+        }
+        self.release_local_egress(bytes);
+        self.counters
+            .refund_window_egress(self.policy.network.egress_window_secs, bytes);
+    }
+
     /// Check if a DNS lookup is allowed.
     pub fn check_dns_lookup(&self) -> Result<(), PolicyDenied> {
         if !self.policy.network.allow_dns {

@@ -1,11 +1,12 @@
 // crates/proxy/src/upstream_health.rs
-use crate::upstream::{AppHealthCheckConfig, UpstreamRegistry};
+use crate::upstream::{AppHealthCheckConfig, UpstreamEndpoint, UpstreamRegistry};
 use std::sync::Arc;
 
 /// Background health checker that probes each app's health endpoint.
 pub struct UpstreamHealthChecker {
     registry: Arc<UpstreamRegistry>,
     http_client: reqwest::Client,
+    h2c_client: reqwest::Client,
 }
 
 impl UpstreamHealthChecker {
@@ -13,6 +14,11 @@ impl UpstreamHealthChecker {
         UpstreamHealthChecker {
             registry,
             http_client: reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(5))
+                .build()
+                .unwrap_or_default(),
+            h2c_client: reqwest::Client::builder()
+                .http2_prior_knowledge()
                 .timeout(std::time::Duration::from_secs(5))
                 .build()
                 .unwrap_or_default(),
@@ -31,52 +37,70 @@ impl UpstreamHealthChecker {
         })
     }
 
-    /// Check all registered apps.
+    /// Check all registered apps without holding the upstream registry read lock
+    /// across network I/O.
     async fn check_all_apps(&self) {
         let configs = self.registry.health_configs.read().await.clone();
-        let inner = self.registry.inner.read().await;
+        let targets: Vec<(String, AppHealthCheckConfig, Vec<UpstreamEndpoint>)> = {
+            let inner = self.registry.inner.read().await;
+            configs
+                .into_iter()
+                .filter_map(|(app_id, config)| {
+                    inner
+                        .get(&app_id)
+                        .map(|(_, endpoints)| (app_id, config, endpoints.clone()))
+                })
+                .collect()
+        };
 
-        for (app_id, config) in configs.iter() {
-            // Get the upstream addresses for this app
-            if let Some((_, addrs)) = inner.get(app_id) {
-                let mut healthy_count = 0u32;
-                let total = addrs.len() as u32;
+        for (app_id, config, endpoints) in targets {
+            let mut healthy_count = 0u32;
+            let total = endpoints.len() as u32;
 
-                for addr in addrs {
-                    let url = format!("http://{}{}", addr, config.path);
-                    match self.probe(&url, config).await {
-                        Ok(()) => healthy_count += 1,
-                        Err(e) => {
-                            tracing::debug!(
-                                app_id = app_id,
-                                addr = %addr,
-                                error = %e,
-                                "health check failed for instance"
-                            );
-                        }
+            for endpoint in endpoints {
+                let url = format!("http://{}{}", endpoint.addr, config.path);
+                match self.probe(&url, endpoint.h2c, &config).await {
+                    Ok(()) => healthy_count += 1,
+                    Err(e) => {
+                        tracing::debug!(
+                            app_id = app_id,
+                            addr = %endpoint.addr,
+                            h2c = endpoint.h2c,
+                            error = %e,
+                            "health check failed for instance"
+                        );
                     }
                 }
-
-                // Update the app health registry
-                self.registry.app_health_registry.write().await.update(
-                    app_id,
-                    healthy_count,
-                    total,
-                );
-
-                // Record the overall result
-                let app_healthy = healthy_count > 0;
-                self.registry
-                    .record_health_result(app_id, app_healthy)
-                    .await;
             }
+
+            // Update the app health registry
+            self.registry
+                .app_health_registry
+                .write()
+                .await
+                .update(&app_id, healthy_count, total);
+
+            // Record the overall result
+            let app_healthy = healthy_count > 0;
+            self.registry
+                .record_health_result(&app_id, app_healthy)
+                .await;
         }
     }
 
-    /// Probe a single health check endpoint.
-    async fn probe(&self, url: &str, config: &AppHealthCheckConfig) -> Result<(), String> {
-        let resp = self
-            .http_client
+    /// Probe a single health check endpoint using HTTP/1.1 or HTTP/2 prior knowledge (h2c).
+    async fn probe(
+        &self,
+        url: &str,
+        h2c: bool,
+        config: &AppHealthCheckConfig,
+    ) -> Result<(), String> {
+        let client = if h2c {
+            &self.h2c_client
+        } else {
+            &self.http_client
+        };
+        let resp = client
             .get(url)
             .timeout(config.timeout)
             .send()
@@ -92,5 +116,61 @@ impl UpstreamHealthChecker {
                 resp.status()
             ))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use common::types::AppId;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[tokio::test]
+    async fn upstream_health_checker_probes_h2c_p3_endpoints_with_http2_prior_knowledge() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let saw_h2 = Arc::new(AtomicBool::new(false));
+        let saw_h2_handler = saw_h2.clone();
+
+        let app = axum::Router::new().route(
+            "/health",
+            axum::routing::get(move |version: http::Version| {
+                let saw_h2_handler = saw_h2_handler.clone();
+                async move {
+                    if version == http::Version::HTTP_2 {
+                        saw_h2_handler.store(true, Ordering::SeqCst);
+                        axum::http::StatusCode::OK
+                    } else {
+                        axum::http::StatusCode::HTTP_VERSION_NOT_SUPPORTED
+                    }
+                }
+            }),
+        );
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let registry = Arc::new(UpstreamRegistry::new());
+        let app_id = AppId("default/p3-health:v1".to_string());
+        registry
+            .add(&app_id, UpstreamEndpoint { addr, h2c: true })
+            .await;
+        registry
+            .register_health_check(&app_id.0, AppHealthCheckConfig::default())
+            .await;
+
+        let checker = UpstreamHealthChecker::new(registry.clone());
+        checker.check_all_apps().await;
+
+        assert!(
+            saw_h2.load(Ordering::SeqCst),
+            "expected HTTP/2 prior knowledge probe"
+        );
+        assert_eq!(
+            registry.app_health_registry.read().await.get(&app_id.0),
+            Some((1, 1))
+        );
+        assert!(registry.is_app_healthy(&app_id.0).await);
+        server.abort();
     }
 }

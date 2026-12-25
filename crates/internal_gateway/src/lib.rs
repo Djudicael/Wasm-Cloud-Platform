@@ -103,6 +103,7 @@ impl axum::serve::Listener for IdentityListener {
 
     async fn accept(&mut self) -> (Self::Io, Self::Addr) {
         let (stream, peer) = axum::serve::Listener::accept(&mut self.listener).await;
+        let _ = stream.set_nodelay(true);
         let snapshot = self
             .namespace_map
             .as_ref()
@@ -209,10 +210,10 @@ pub struct InternalGateway {
     /// Local token buckets for route- and endpoint-level rate limiting.
     route_rate_buckets: Arc<std::sync::Mutex<HashMap<String, LocalRouteBucket>>>,
 
-    /// Pooled HTTP/2 (h2c) upstream senders keyed by local instance address.
-    /// Reusing persistent h2c connections avoids per-request TCP+HTTP/2
-    /// handshakes and ephemeral port churn on the local mesh.
-    h2_pool: Arc<tokio::sync::Mutex<HashMap<SocketAddr, http2::SendRequest<axum::body::Body>>>>,
+    /// Pooled HTTP/2 (h2c) upstream senders keyed by local instance address,
+    /// tagged with a monotonic connection generation ID so a retiring connection
+    /// driver never evicts a newer connection bound to the same port.
+    h2_pool: H2Pool,
 }
 
 impl InternalGateway {
@@ -304,9 +305,17 @@ fn check_route_rate_limit(
     rate_limit: &common::types::RouteRateLimit,
 ) -> bool {
     let mut buckets = buckets.lock().unwrap();
-    let bucket = buckets.entry(key.to_string()).or_insert_with(|| {
-        LocalRouteBucket::new(rate_limit.requests_per_second, rate_limit.burst_capacity)
-    });
+    if buckets.len() > 1024 {
+        let now = Instant::now();
+        buckets.retain(|_, b| now.duration_since(b.last_refill) < Duration::from_secs(300));
+    }
+    let bucket = if let Some(existing) = buckets.get_mut(key) {
+        existing
+    } else {
+        buckets.entry(key.to_string()).or_insert_with(|| {
+            LocalRouteBucket::new(rate_limit.requests_per_second, rate_limit.burst_capacity)
+        })
+    };
     if (bucket.refill_rate - rate_limit.requests_per_second as f64).abs() > f64::EPSILON
         || (bucket.max_tokens - rate_limit.burst_capacity as f64).abs() > f64::EPSILON
     {
@@ -394,7 +403,17 @@ impl PendingForwardConnection {
     }
 }
 
-type H2Pool = Arc<tokio::sync::Mutex<HashMap<SocketAddr, http2::SendRequest<axum::body::Body>>>>;
+static NEXT_H2_CONN_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+type H2Pool =
+    Arc<tokio::sync::Mutex<HashMap<SocketAddr, (u64, http2::SendRequest<axum::body::Body>)>>>;
+
+async fn evict_h2_conn_if_matching(pool: &H2Pool, addr: SocketAddr, conn_id: u64) {
+    let mut guard = pool.lock().await;
+    if guard.get(&addr).is_some_and(|(id, _)| *id == conn_id) {
+        guard.remove(&addr);
+    }
+}
 
 async fn forward_request(
     h2_pool: &H2Pool,
@@ -469,27 +488,27 @@ async fn forward_with_budget_pooled(
         *forward_req.headers_mut() = headers;
 
         let response = if endpoint.h2c {
-            let mut pooled_sender = if let Some(pool) = h2_pool {
+            let mut pooled_entry = if let Some(pool) = h2_pool {
                 pool.lock().await.get(&endpoint.addr).cloned()
             } else {
                 None
             };
 
-            if let Some(ref mut sender) = pooled_sender {
+            if let Some((conn_id, ref mut sender)) = pooled_entry {
                 if sender.ready().await.is_err() {
                     if let Some(pool) = h2_pool {
-                        pool.lock().await.remove(&endpoint.addr);
+                        evict_h2_conn_if_matching(pool, endpoint.addr, conn_id).await;
                     }
-                    pooled_sender = None;
+                    pooled_entry = None;
                 }
             }
 
-            if let Some(mut sender) = pooled_sender {
+            if let Some((conn_id, mut sender)) = pooled_entry {
                 match sender.send_request(forward_req).await {
                     Ok(resp) => resp,
                     Err(_) => {
                         if let Some(pool) = h2_pool {
-                            pool.lock().await.remove(&endpoint.addr);
+                            evict_h2_conn_if_matching(pool, endpoint.addr, conn_id).await;
                         }
                         return Err(StatusCode::BAD_GATEWAY);
                     }
@@ -503,6 +522,7 @@ async fn forward_with_budget_pooled(
                 let io = TokioIo::new(stream);
                 let (mut sender, conn) = http2::Builder::new(TokioExecutor::new()).handshake(io).await
                     .map_err(|_| StatusCode::BAD_GATEWAY)?;
+                let conn_id = NEXT_H2_CONN_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let evict_pool = h2_pool.cloned();
                 let evict_addr = endpoint.addr;
                 let mut connection = PendingForwardConnection(Some(tokio::spawn(async move {
@@ -514,16 +534,16 @@ async fn forward_with_budget_pooled(
                         }
                     }
                     if let Some(pool) = evict_pool {
-                        pool.lock().await.remove(&evict_addr);
+                        evict_h2_conn_if_matching(&pool, evict_addr, conn_id).await;
                     }
                 })));
-                if let Some(pool) = h2_pool {
-                    pool.lock().await.insert(endpoint.addr, sender.clone());
-                }
                 let response = sender.send_request(forward_req).await.map_err(|_| {
                     StatusCode::BAD_GATEWAY
                 })?;
                 connection.keep_for_response_body();
+                if let Some(pool) = h2_pool {
+                    pool.lock().await.insert(endpoint.addr, (conn_id, sender));
+                }
                 response
             }
         } else {

@@ -1,14 +1,19 @@
-use std::io::Write as IoWrite;
-use std::sync::Arc;
+use std::io::{BufWriter, Write as IoWrite};
+use std::sync::mpsc::{self, SyncSender};
 
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, EnvFilter, Registry};
 
 use super::{LogFormat, LogOutput, LoggingConfig, NodeJsonFormatter, SamplingLayer};
 
+/// Bounded queue depth for non-blocking file logging. Under severe disk I/O
+/// stalls, excess log lines are dropped rather than blocking Tokio workers or
+/// growing process RSS without bound.
+const ASYNC_LOG_QUEUE_CAPACITY: usize = 8192;
+
 pub enum LogWriter {
     Stdout,
     Stderr,
-    File(Arc<std::sync::Mutex<std::fs::File>>),
+    File(SyncSender<Vec<u8>>),
 }
 
 pub fn build_log_writer(output: &LogOutput) -> Result<LogWriter, String> {
@@ -21,7 +26,30 @@ pub fn build_log_writer(output: &LogOutput) -> Result<LogWriter, String> {
                 .append(true)
                 .open(path)
                 .map_err(|e| format!("failed to open log file {}: {}", path.display(), e))?;
-            Ok(LogWriter::File(Arc::new(std::sync::Mutex::new(file))))
+            let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(ASYNC_LOG_QUEUE_CAPACITY);
+            std::thread::Builder::new()
+                .name("log-file-writer".to_string())
+                .spawn(move || {
+                    let mut writer = BufWriter::with_capacity(64 * 1024, file);
+                    while let Ok(first) = rx.recv() {
+                        let _ = writer.write_all(&first);
+                        // Drain any additional queued lines before flushing once per batch.
+                        let mut drained = 1usize;
+                        while drained < 256 {
+                            match rx.try_recv() {
+                                Ok(chunk) => {
+                                    let _ = writer.write_all(&chunk);
+                                    drained += 1;
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                        let _ = writer.flush();
+                    }
+                    let _ = writer.flush();
+                })
+                .map_err(|e| format!("failed to spawn log writer thread: {e}"))?;
+            Ok(LogWriter::File(tx))
         }
     }
 }
@@ -33,8 +61,9 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogWriter {
         match self {
             LogWriter::Stdout => LogWriterGuard::Stdout(std::io::stdout()),
             LogWriter::Stderr => LogWriterGuard::Stderr(std::io::stderr()),
-            LogWriter::File(file) => LogWriterGuard::File(FileWriterGuard {
-                guard: file.lock().unwrap_or_else(|e| e.into_inner()),
+            LogWriter::File(tx) => LogWriterGuard::File(FileWriterGuard {
+                tx,
+                buf: Vec::with_capacity(256),
             }),
         }
     }
@@ -47,16 +76,31 @@ pub enum LogWriterGuard<'a> {
 }
 
 pub struct FileWriterGuard<'a> {
-    guard: std::sync::MutexGuard<'a, std::fs::File>,
+    tx: &'a SyncSender<Vec<u8>>,
+    buf: Vec<u8>,
+}
+
+impl Drop for FileWriterGuard<'_> {
+    fn drop(&mut self) {
+        if !self.buf.is_empty() {
+            let payload = std::mem::take(&mut self.buf);
+            let _ = self.tx.try_send(payload);
+        }
+    }
 }
 
 impl<'a> IoWrite for FileWriterGuard<'a> {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.guard.write(buf)
+        self.buf.extend_from_slice(buf);
+        Ok(buf.len())
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
-        self.guard.flush()
+        if !self.buf.is_empty() {
+            let payload = std::mem::take(&mut self.buf);
+            let _ = self.tx.try_send(payload);
+        }
+        Ok(())
     }
 }
 

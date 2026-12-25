@@ -210,6 +210,8 @@ pub(super) struct P3Context {
     pub socket_check: Option<SocketAddrCheckFn>,
     pub counters: Arc<PolicyCounters>,
     pub port: u16,
+    pub warm_pool: Arc<std::sync::Mutex<std::collections::VecDeque<p3::WarmP3Slot>>>,
+    pub warm_pool_cfg: P3WarmPoolConfig,
     pub limits: Vec<Arc<Semaphore>>,
 }
 
@@ -259,16 +261,36 @@ async fn execute_p3(
     scheduled_at_ms: u64,
     node: &str,
 ) -> Result<u16, String> {
-    let state = build_store_state(
-        &context.config,
-        &context.env,
-        context.port,
-        context.socket_check.clone(),
-        Some(context.counters.clone()),
-    )
-    .map_err(|e| e.to_string())?;
-    let mut store = Store::new(&context.engine, state);
-    store.limiter(|s| &mut s.limiter);
+    let memory_limit_bytes = context.config.memory_limit.to_bytes();
+    let reused_slot = p3::pop_warm_slot(
+        &context.warm_pool,
+        context.warm_pool_cfg,
+        memory_limit_bytes,
+    );
+    let (mut store, mut active_service, slot_created_at, slot_requests) = match reused_slot {
+        Some(mut slot) => {
+            slot.store.data_mut().reset_for_next_request();
+            (
+                slot.store,
+                Some(slot.service),
+                slot.created_at,
+                slot.request_count,
+            )
+        }
+        None => {
+            let state = build_store_state(
+                &context.config,
+                &context.env,
+                context.port,
+                context.socket_check.clone(),
+                Some(context.counters.clone()),
+            )
+            .map_err(|e| e.to_string())?;
+            let mut store = Store::new(&context.engine, state);
+            store.limiter(|s| &mut s.limiter);
+            (store, None, Instant::now(), 0)
+        }
+    };
     configure_async_request_store(
         &mut store,
         context.config.fuel_quota,
@@ -298,14 +320,20 @@ async fn execute_p3(
                     .map_err(|never| -> wasmtime_wasi_http::Error { match never {} }),
             )
             .map_err(|e| e.to_string())?;
-        let service = context
-            .pre
-            .instantiate_async(&mut store)
-            .await
-            .map_err(|e| {
-                is_trap = e.downcast_ref::<wasmtime::Trap>().is_some();
-                e.to_string()
-            })?;
+        let service = match active_service.as_ref() {
+            Some(service) => service,
+            None => {
+                let created = context
+                    .pre
+                    .instantiate_async(&mut store)
+                    .await
+                    .map_err(|e| {
+                        is_trap = e.downcast_ref::<wasmtime::Trap>().is_some();
+                        e.to_string()
+                    })?;
+                active_service.insert(created)
+            }
+        };
         let (req, io) =
             wasmtime_wasi_http::p3::Request::from_http(&mut store.data_mut().http_hooks, request);
         let status = store
@@ -347,6 +375,22 @@ async fn execute_p3(
         Ok(status)
     }
     .await;
-    store.finish(result.is_err(), is_trap);
+    let failed = result.is_err();
+    let store = store.into_store(failed, is_trap);
+    if !failed && !is_trap {
+        if let Some(service) = active_service {
+            p3::push_warm_slot(
+                &context.warm_pool,
+                p3::WarmP3Slot {
+                    store,
+                    service,
+                    created_at: slot_created_at,
+                    request_count: slot_requests.saturating_add(1),
+                },
+                context.warm_pool_cfg,
+                memory_limit_bytes,
+            );
+        }
+    }
     result
 }

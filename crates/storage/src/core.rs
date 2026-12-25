@@ -4,8 +4,13 @@ use redb::Database;
 use std::path::Path;
 use std::sync::Arc;
 
+/// Cap redb's in-memory page cache at 64 MiB instead of redb's 1 GiB default
+/// so node RSS stays bounded on memory-constrained VMs and hosts.
+const REDB_CACHE_SIZE_BYTES: usize = 64 * 1024 * 1024;
+
 impl Store {
-    /// Write a health probe key to verify that redb is writable.
+    /// Write and remove a health probe key in a single redb write transaction
+    /// (1 fsync instead of 2) to verify that redb is writable.
     pub fn write_health_probe(&self) -> Result<(), PlatformError> {
         const HEALTH_PROBE_TABLE: redb::TableDefinition<&str, &str> =
             redb::TableDefinition::new("__health_probe");
@@ -22,29 +27,14 @@ impl Store {
             table
                 .insert("probe", jiff::Timestamp::now().to_string().as_str())
                 .map_err(|e| PlatformError::storage(format!("health probe insert: {}", e)))?;
-        }
-
-        write_txn
-            .commit()
-            .map_err(|e| PlatformError::storage(format!("health probe commit: {}", e)))?;
-
-        let delete_txn = self
-            .db
-            .begin_write()
-            .map_err(|e| PlatformError::storage(format!("health probe delete begin: {}", e)))?;
-
-        {
-            let mut table = delete_txn
-                .open_table(HEALTH_PROBE_TABLE)
-                .map_err(|e| PlatformError::storage(format!("health probe open: {}", e)))?;
             table
                 .remove("probe")
                 .map_err(|e| PlatformError::storage(format!("health probe remove: {}", e)))?;
         }
 
-        delete_txn
+        write_txn
             .commit()
-            .map_err(|e| PlatformError::storage(format!("health probe delete commit: {}", e)))?;
+            .map_err(|e| PlatformError::storage(format!("health probe commit: {}", e)))?;
 
         Ok(())
     }
@@ -87,7 +77,9 @@ pub(crate) fn open_store(path: &Path) -> Result<Store, redb::Error> {
         }
     }
 
-    let db = Database::create(path)?;
+    let db = Database::builder()
+        .set_cache_size(REDB_CACHE_SIZE_BYTES)
+        .create(path)?;
     let tx = db.begin_write()?;
     {
         tx.open_table(tables::SCHEMA_META)?;

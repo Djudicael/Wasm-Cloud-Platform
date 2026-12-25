@@ -762,3 +762,37 @@ fn test_egress_drain_hook_fires_once_at_soft_watermark() {
     assert!(enforcer.check_and_record_egress(200).is_ok());
     assert_eq!(fired.load(Ordering::Acquire), 1);
 }
+
+#[test]
+fn test_warm_reuse_reset_and_unwritten_egress_refund() {
+    let policy = InstancePolicy {
+        network: NetworkPolicy {
+            max_egress_bytes: 1000,
+            max_egress_bytes_per_request: 300,
+            egress_window_secs: 60,
+            ..NetworkPolicy::default()
+        },
+        filesystem: FilesystemPolicy::default(),
+    };
+    let enforcer = PolicyEnforcer::new(policy);
+
+    // Reserve 250 bytes, simulate partial write of 100 bytes (refund 150).
+    let granted = enforcer.try_reserve_egress_up_to(250).unwrap();
+    assert_eq!(granted, 250);
+    enforcer.refund_unwritten_egress(150);
+    assert_eq!(enforcer.local_egress_bytes(), 100);
+    assert_eq!(enforcer.counters.egress_bytes.load(Ordering::Acquire), 100);
+    assert_eq!(enforcer.counters.window_egress_bytes(60), 100);
+
+    // Remaining per-request budget is 200 bytes: 200 succeeds, 1 more fails.
+    assert!(enforcer.check_and_record_egress(200).is_ok());
+    assert!(enforcer.check_and_record_egress(1).is_err());
+
+    // Reset per-request counter for next warm P3 request: per-request budget
+    // starts fresh at 0 while instance window retains 300 bytes.
+    enforcer.reset_local_egress_bytes();
+    assert_eq!(enforcer.local_egress_bytes(), 0);
+    assert_eq!(enforcer.counters.window_egress_bytes(60), 300);
+    assert!(enforcer.check_and_record_egress(300).is_ok());
+    assert_eq!(enforcer.counters.window_egress_bytes(60), 600);
+}

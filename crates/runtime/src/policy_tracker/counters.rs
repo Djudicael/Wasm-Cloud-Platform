@@ -336,6 +336,37 @@ impl PolicyCounters {
         self.egress_bytes.fetch_add(grant, Ordering::AcqRel);
         Ok(grant)
     }
+
+    /// Refund bytes previously reserved via `reserve_window_egress` that were
+    /// not actually written to the kernel socket (e.g. partial write or WouldBlock).
+    pub(super) fn refund_window_egress(&self, window_secs: u64, bytes: u64) {
+        if bytes == 0 {
+            return;
+        }
+        if window_secs > 0 {
+            if let Ok(mut window) = self.egress_window.lock() {
+                let mut remaining = bytes;
+                while remaining > 0 {
+                    let Some((_, slot_bytes)) = window.buckets.back_mut() else {
+                        break;
+                    };
+                    let take = (*slot_bytes).min(remaining);
+                    *slot_bytes -= take;
+                    let empty = *slot_bytes == 0;
+                    window.total = window.total.saturating_sub(take);
+                    remaining -= take;
+                    if empty {
+                        window.buckets.pop_back();
+                    }
+                }
+            }
+        }
+        let _ = self
+            .egress_bytes
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                Some(current.saturating_sub(bytes))
+            });
+    }
 }
 
 #[cfg(test)]

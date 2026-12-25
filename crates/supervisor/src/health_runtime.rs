@@ -107,6 +107,26 @@ impl Supervisor {
             }
         }
 
+        let store_for_idle = self.store.clone();
+        let desired_by_app: HashMap<String, u32> =
+            tokio::task::spawn_blocking(move || -> Result<HashMap<String, u32>, PlatformError> {
+                let mut desired = HashMap::new();
+                for app in store_for_idle.list_deployed_apps()? {
+                    if let Some(count) = store_for_idle
+                        .load_meta(&format!("control-desired-instances:{}", app.0))
+                        .map_err(PlatformError::storage_source)?
+                        .and_then(|s| s.parse::<u32>().ok())
+                    {
+                        desired.insert(app.0, count);
+                    }
+                }
+                Ok(desired)
+            })
+            .await
+            .map_err(|e| {
+                PlatformError::runtime(format!("health_tick storage task failed: {e}"))
+            })??;
+
         for (app_id_str, app_id, idle_timeout_secs, idle_ids) in idle_by_app {
             if let Some(dead_ids) = dead_by_app.remove(&app_id_str) {
                 for id in dead_ids {
@@ -114,16 +134,15 @@ impl Supervisor {
                 }
             }
 
+            if desired_by_app
+                .get(&app_id.0)
+                .copied()
+                .is_some_and(|n| n > 0)
+            {
+                continue;
+            }
+
             for id in idle_ids {
-                if self
-                    .store
-                    .load_meta(&format!("control-desired-instances:{}", app_id.0))
-                    .map_err(PlatformError::storage_source)?
-                    .and_then(|s| s.parse::<u32>().ok())
-                    .is_some_and(|n| n > 0)
-                {
-                    break;
-                }
                 self.kill_idle_instance_internal(
                     &app_id,
                     &id,
@@ -135,21 +154,32 @@ impl Supervisor {
 
         self.sweep_egress_drain_candidates().await;
         self.reap_finished_shutdowns().await;
-        for app in self.store.list_deployed_apps()? {
-            if let Some(desired) = self
-                .store
-                .load_meta(&format!("control-desired-instances:{}", app.0))
-                .map_err(PlatformError::storage_source)?
-                .and_then(|s| s.parse::<u32>().ok())
-            {
-                if let Some(c) = self.store.load_config(&app)? {
-                    if let Err(e) = self
-                        .reconcile_desired_instances(&app, desired.min(c.max_instances))
-                        .await
+
+        let store_for_reconcile = self.store.clone();
+        let reconcile_targets: Vec<(AppId, u32)> =
+            tokio::task::spawn_blocking(move || -> Result<Vec<(AppId, u32)>, PlatformError> {
+                let mut targets = Vec::new();
+                for app in store_for_reconcile.list_deployed_apps()? {
+                    if let Some(desired) = store_for_reconcile
+                        .load_meta(&format!("control-desired-instances:{}", app.0))
+                        .map_err(PlatformError::storage_source)?
+                        .and_then(|s| s.parse::<u32>().ok())
                     {
-                        tracing::warn!(app=%app.0,error=%e,"desired instance reconciliation failed");
+                        if let Some(c) = store_for_reconcile.load_config(&app)? {
+                            targets.push((app, desired.min(c.max_instances)));
+                        }
                     }
                 }
+                Ok(targets)
+            })
+            .await
+            .map_err(|e| {
+                PlatformError::runtime(format!("health_tick reconcile task failed: {e}"))
+            })??;
+
+        for (app, target) in reconcile_targets {
+            if let Err(e) = self.reconcile_desired_instances(&app, target).await {
+                tracing::warn!(app=%app.0,error=%e,"desired instance reconciliation failed");
             }
         }
 
