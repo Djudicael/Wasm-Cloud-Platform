@@ -368,7 +368,9 @@ pub(super) fn spawn(
                             let mut h2_builder = http2::Builder::new(TokioExecutor::new());
                             h2_builder
                                 .max_concurrent_streams(256)
-                                .max_header_list_size(64 * 1024);
+                                .max_header_list_size(64 * 1024)
+                                .initial_stream_window_size(1024 * 1024)
+                                .initial_connection_window_size(8 * 1024 * 1024);
                             if let Err(error) = h2_builder.serve_connection(TokioIo::new(client), service).await {
                                 if is_benign_h2_disconnect(&error) {
                                     tracing::debug!(app_id = %conn_app_id, %error, "P3 HTTP adapter connection closed");

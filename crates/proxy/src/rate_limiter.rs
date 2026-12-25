@@ -214,16 +214,18 @@ impl RateLimiter {
             .unwrap_or_else(|| self.default_config.read().unwrap().clone())
     }
 
-    /// Check whether a request should be allowed.
-    /// Returns Ok(()) if allowed, Err(RateLimitDenied) with reason if rejected.
-    pub fn check_request(&self, app_id: &str, source_ip: IpAddr) -> Result<(), RateLimitDenied> {
+    /// Check only the per-app rate limit (no per-IP bucket).
+    ///
+    /// Used by the loopback internal mesh gateway where all callers share
+    /// `127.0.0.1` and per-IP fairness would erroneously throttle internal
+    /// service-to-service traffic to `per_ip_limit` (10x below `requests_per_second`).
+    pub fn check_app_request(&self, app_id: &str) -> Result<(), RateLimitDenied> {
         let config = self
             .configs
             .get(app_id)
             .map(|c| c.clone())
             .unwrap_or_else(|| self.default_config.read().unwrap().clone());
 
-        // 1. Check per-app limit (zero-allocation fast path for warm entries)
         let app_allowed = if let Some(mut bucket) = self.app_buckets.get_mut(app_id) {
             bucket.try_acquire()
         } else {
@@ -242,6 +244,19 @@ impl RateLimiter {
                 limit: config.requests_per_second,
             });
         }
+        Ok(())
+    }
+
+    /// Check whether a request should be allowed.
+    /// Returns Ok(()) if allowed, Err(RateLimitDenied) with reason if rejected.
+    pub fn check_request(&self, app_id: &str, source_ip: IpAddr) -> Result<(), RateLimitDenied> {
+        self.check_app_request(app_id)?;
+
+        let config = self
+            .configs
+            .get(app_id)
+            .map(|c| c.clone())
+            .unwrap_or_else(|| self.default_config.read().unwrap().clone());
 
         // 2. Check per-IP limit
         {
@@ -288,17 +303,19 @@ impl RateLimiter {
 
     /// Record a successful request for metrics and adaptive rate limiting.
     pub fn record_success(&self, app_id: &str, _source_ip: IpAddr) {
-        let counter = self
-            .success_counters
-            .entry(app_id.to_string())
-            .or_insert_with(SuccessCounter::new);
-        counter.record();
+        let total = if let Some(counter) = self.success_counters.get(app_id) {
+            counter.record();
+            counter.total()
+        } else {
+            let counter = self
+                .success_counters
+                .entry(app_id.to_string())
+                .or_insert_with(SuccessCounter::new);
+            counter.record();
+            counter.total()
+        };
 
-        tracing::debug!(
-            app_id,
-            total = counter.total(),
-            "Rate limiter recorded success"
-        );
+        tracing::debug!(app_id, total, "Rate limiter recorded success");
     }
 
     /// Get success statistics for an app.

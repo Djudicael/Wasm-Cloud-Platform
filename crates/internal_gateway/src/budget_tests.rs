@@ -34,13 +34,15 @@ async fn invalid_target_metadata_fails_before_connect_even_with_forged_budget_he
     let mut headers = HeaderMap::new();
     headers.insert("x-request-timeout-ms", "300000".parse().unwrap());
     let pool: H2Pool = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+    let connect_locks: H2ConnectLocks = Arc::new(std::sync::Mutex::new(HashMap::new()));
     let result = forward_request(
         &pool,
+        &connect_locks,
         endpoint(Some(0)),
         http::Method::GET,
         "/".into(),
         headers,
-        axum::body::Body::empty(),
+        axum::body::Bytes::new(),
         "target",
     )
     .await;

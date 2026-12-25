@@ -23,6 +23,7 @@ pub struct Metrics {
     pub prepared_modules_loaded: IntGauge,
     pub p3_warm_slots_retained: IntGauge,
     pub p3_warm_slots_memory_bytes: IntGauge,
+    pub process_vm_rss_bytes: IntGauge,
     pub process_rss_anon_bytes: IntGauge,
     pub process_rss_file_bytes: IntGauge,
 }
@@ -147,6 +148,15 @@ impl Metrics {
             .register(Box::new(p3_warm_slots_memory_bytes.clone()))
             .unwrap();
 
+        let process_vm_rss_bytes = IntGauge::new(
+            "wasm_process_vm_rss_bytes",
+            "Total resident set size (VmRSS) of wasm-node in bytes",
+        )
+        .unwrap();
+        registry
+            .register(Box::new(process_vm_rss_bytes.clone()))
+            .unwrap();
+
         let process_rss_anon_bytes = IntGauge::new(
             "wasm_process_rss_anon_bytes",
             "Anonymous resident memory (RssAnon) of wasm-node in bytes",
@@ -180,6 +190,7 @@ impl Metrics {
             prepared_modules_loaded,
             p3_warm_slots_retained,
             p3_warm_slots_memory_bytes,
+            process_vm_rss_bytes,
             process_rss_anon_bytes,
             process_rss_file_bytes,
         }

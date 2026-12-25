@@ -38,6 +38,9 @@ pub struct HealthResponse {
 pub struct DependencySnapshot {
     pub dependencies: Vec<DependencyHealth>,
     pub updated_at: Instant,
+    /// Per-checker consecutive timeout counts used to apply `failure_threshold`
+    /// hysteresis before flipping `/readyz` to 503 on transient write contention.
+    pub consecutive_timeouts: std::collections::HashMap<String, u32>,
 }
 
 /// Shared state for all health check endpoints.
@@ -97,8 +100,21 @@ impl Default for HealthCheckConfig {
 impl HealthState {
     /// Run all registered dependency checkers on blocking threads with per-checker
     /// timeouts and publish the resulting snapshot into `dependency_cache`.
+    ///
+    /// Transient checker timeouts (for example, `redb` waiting on a burst
+    /// `persist_deployment` write transaction) are classified as `Degraded`
+    /// until `config.failure_threshold` consecutive timeouts occur, preventing
+    /// spurious `/readyz` 503s while still surfacing sustained hangs.
     pub async fn refresh_dependency_snapshot(&self) -> Vec<DependencyHealth> {
         let timeout = self.config.check_timeout;
+        let failure_threshold = self.config.failure_threshold.max(1);
+        let prev_timeouts = self
+            .dependency_cache
+            .read()
+            .ok()
+            .and_then(|guard| guard.as_ref().map(|s| s.consecutive_timeouts.clone()))
+            .unwrap_or_default();
+
         let mut handles = Vec::with_capacity(self.dependency_checkers.len());
         for checker in self.dependency_checkers.iter() {
             let checker = Arc::clone(checker);
@@ -111,33 +127,81 @@ impl HealthState {
                 )
                 .await
                 {
-                    Ok(Ok(health)) => health,
-                    Ok(Err(join_err)) => DependencyHealth {
-                        name,
-                        status: common::health::DependencyStatus::Unhealthy,
-                        message: format!("dependency check task failed: {join_err}"),
-                        latency_ms: None,
-                        last_check: jiff::Timestamp::now().to_string(),
-                    },
-                    Err(_) => DependencyHealth {
-                        name,
-                        status: common::health::DependencyStatus::Unhealthy,
-                        message: format!(
-                            "dependency check timed out after {}ms",
-                            timeout.as_millis()
-                        ),
-                        latency_ms: Some(timeout.as_millis() as u64),
-                        last_check: jiff::Timestamp::now().to_string(),
-                    },
+                    Ok(Ok(health)) => (health, false),
+                    Ok(Err(join_err)) => (
+                        DependencyHealth {
+                            name,
+                            status: common::health::DependencyStatus::Unhealthy,
+                            message: format!("dependency check task failed: {join_err}"),
+                            latency_ms: None,
+                            last_check: jiff::Timestamp::now().to_string(),
+                        },
+                        false,
+                    ),
+                    Err(_) => (
+                        DependencyHealth {
+                            name,
+                            status: common::health::DependencyStatus::Unhealthy,
+                            message: format!(
+                                "dependency check timed out after {}ms",
+                                timeout.as_millis()
+                            ),
+                            latency_ms: Some(timeout.as_millis() as u64),
+                            last_check: jiff::Timestamp::now().to_string(),
+                        },
+                        true,
+                    ),
                 }
             });
         }
 
-        let dependencies = futures::future::join_all(handles).await;
+        let raw_results = futures::future::join_all(handles).await;
+        let mut next_timeouts = std::collections::HashMap::new();
+        let mut dependencies = Vec::with_capacity(raw_results.len());
+        for (mut health, timed_out) in raw_results {
+            if timed_out {
+                let count = prev_timeouts
+                    .get(&health.name)
+                    .copied()
+                    .unwrap_or(0)
+                    .saturating_add(1);
+                next_timeouts.insert(health.name.clone(), count);
+                if count < failure_threshold {
+                    health.status = common::health::DependencyStatus::Degraded;
+                    health.message = format!(
+                        "dependency check timed out after {}ms (consecutive {count}/{failure_threshold})",
+                        timeout.as_millis()
+                    );
+                    tracing::warn!(
+                        dependency = %health.name,
+                        consecutive_timeouts = count,
+                        failure_threshold,
+                        timeout_ms = timeout.as_millis() as u64,
+                        "transient dependency health check timeout; marking degraded"
+                    );
+                } else {
+                    health.status = common::health::DependencyStatus::Unhealthy;
+                    health.message = format!(
+                        "dependency check timed out after {}ms (consecutive {count}/{failure_threshold})",
+                        timeout.as_millis()
+                    );
+                    tracing::warn!(
+                        dependency = %health.name,
+                        consecutive_timeouts = count,
+                        failure_threshold,
+                        timeout_ms = timeout.as_millis() as u64,
+                        "dependency health check exceeded timeout threshold; marking unhealthy"
+                    );
+                }
+            }
+            dependencies.push(health);
+        }
+
         if let Ok(mut guard) = self.dependency_cache.write() {
             *guard = Some(DependencySnapshot {
                 dependencies: dependencies.clone(),
                 updated_at: Instant::now(),
+                consecutive_timeouts: next_timeouts,
             });
         }
         dependencies
@@ -450,6 +514,18 @@ async fn liveness_probe(State(state): State<Arc<HealthState>>) -> Response {
             (StatusCode::OK, Json(response)).into_response()
         }
         NodeHealthStatus::Unhealthy => {
+            let reasons: Vec<String> = response
+                .dependencies
+                .iter()
+                .filter(|dep| dep.status == common::health::DependencyStatus::Unhealthy)
+                .map(|dep| format!("{}: {}", dep.name, dep.message))
+                .collect();
+            tracing::warn!(
+                node_id = %response.node_id,
+                accepting_requests = response.accepting_requests,
+                unhealthy_dependencies = %reasons.join("; "),
+                "/readyz returning 503 Service Unavailable"
+            );
             (StatusCode::SERVICE_UNAVAILABLE, Json(response)).into_response()
         }
     }
@@ -508,6 +584,18 @@ async fn readiness_probe(State(state): State<Arc<HealthState>>) -> Response {
             (StatusCode::OK, Json(response)).into_response()
         }
         NodeHealthStatus::Unhealthy => {
+            let reasons: Vec<String> = response
+                .dependencies
+                .iter()
+                .filter(|dep| dep.status == common::health::DependencyStatus::Unhealthy)
+                .map(|dep| format!("{}: {}", dep.name, dep.message))
+                .collect();
+            tracing::warn!(
+                node_id = %response.node_id,
+                accepting_requests = response.accepting_requests,
+                unhealthy_dependencies = %reasons.join("; "),
+                "/readyz returning 503 Service Unavailable"
+            );
             (StatusCode::SERVICE_UNAVAILABLE, Json(response)).into_response()
         }
     }
@@ -736,6 +824,7 @@ mod tests {
                     last_check: String::new(),
                 }],
                 updated_at: Instant::now(),
+                consecutive_timeouts: std::collections::HashMap::new(),
             }))),
             app_health_registry: Arc::new(RwLock::new(AppHealthRegistry::new())),
             config: HealthCheckConfig {
@@ -829,5 +918,96 @@ mod tests {
             compute_status_for_probe(&deps, ProbeType::Liveness),
             NodeHealthStatus::Unhealthy
         );
+    }
+
+    #[tokio::test]
+    async fn transient_check_timeout_stays_degraded_until_failure_threshold_reached() {
+        struct Counts;
+        impl InstanceCountProvider for Counts {
+            fn active_instance_count(&self) -> u32 {
+                0
+            }
+            fn deployed_app_count(&self) -> u32 {
+                0
+            }
+            fn app_health_summaries(&self) -> Vec<AppHealthSummary> {
+                vec![]
+            }
+        }
+        struct ToggleSlowCheck(Arc<std::sync::atomic::AtomicBool>);
+        impl DependencyChecker for ToggleSlowCheck {
+            fn name(&self) -> &str {
+                "redb"
+            }
+            fn check(&self) -> DependencyHealth {
+                if self.0.load(std::sync::atomic::Ordering::SeqCst) {
+                    std::thread::sleep(std::time::Duration::from_millis(120));
+                }
+                DependencyHealth {
+                    name: self.name().into(),
+                    status: common::health::DependencyStatus::Healthy,
+                    message: "ok".into(),
+                    latency_ms: Some(1),
+                    last_check: String::new(),
+                }
+            }
+        }
+
+        let slow = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let state = Arc::new(HealthState {
+            node_id: "test-hysteresis".into(),
+            nats_health: Arc::new(NatsHealth::new()),
+            backpressure: Arc::new(BackpressureSignal::new()),
+            started_at: Instant::now(),
+            startup_complete: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            instance_count_provider: Arc::new(Counts),
+            dependency_checkers: Arc::new(vec![Arc::new(ToggleSlowCheck(slow.clone()))]),
+            dependency_cache: Arc::new(std::sync::RwLock::new(None)),
+            app_health_registry: Arc::new(RwLock::new(AppHealthRegistry::new())),
+            config: HealthCheckConfig {
+                failure_threshold: 3,
+                check_timeout: std::time::Duration::from_millis(30),
+                snapshot_max_age: std::time::Duration::from_secs(10),
+                ..HealthCheckConfig::default()
+            },
+        });
+
+        // 1st and 2nd consecutive timeouts -> Degraded -> /readyz stays 200 OK.
+        let deps1 = state.refresh_dependency_snapshot().await;
+        assert_eq!(deps1[0].status, common::health::DependencyStatus::Degraded);
+        assert_eq!(
+            readiness_probe(State(state.clone())).await.status(),
+            StatusCode::OK
+        );
+
+        let deps2 = state.refresh_dependency_snapshot().await;
+        assert_eq!(deps2[0].status, common::health::DependencyStatus::Degraded);
+        assert_eq!(
+            readiness_probe(State(state.clone())).await.status(),
+            StatusCode::OK
+        );
+
+        // 3rd consecutive timeout hits failure_threshold -> Unhealthy -> /readyz 503.
+        let deps3 = state.refresh_dependency_snapshot().await;
+        assert_eq!(deps3[0].status, common::health::DependencyStatus::Unhealthy);
+        assert_eq!(
+            readiness_probe(State(state.clone())).await.status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+
+        // Next healthy check resets the consecutive timeout counter.
+        slow.store(false, std::sync::atomic::Ordering::SeqCst);
+        let deps4 = state.refresh_dependency_snapshot().await;
+        assert_eq!(deps4[0].status, common::health::DependencyStatus::Healthy);
+        assert_eq!(
+            readiness_probe(State(state.clone())).await.status(),
+            StatusCode::OK
+        );
+
+        // A single new timeout starts again at 1/3 -> Degraded (200 OK).
+        slow.store(true, std::sync::atomic::Ordering::SeqCst);
+        let deps5 = state.refresh_dependency_snapshot().await;
+        assert_eq!(deps5[0].status, common::health::DependencyStatus::Degraded);
+        assert_eq!(readiness_probe(State(state)).await.status(), StatusCode::OK);
     }
 }

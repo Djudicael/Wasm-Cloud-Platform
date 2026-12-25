@@ -112,11 +112,19 @@ impl Supervisor {
         let gate = self.spawn_gate(app).await;
         let guard = gate.lock_owned().await;
         let prepared = if let Some((bytes, _)) = &compiled {
-            Arc::new(self.runtime.prepare(bytes, config.clone())?)
+            let runtime = self.runtime.clone();
+            let bytes = bytes.clone();
+            let cfg = config.clone();
+            let prepared = tokio::task::spawn_blocking(move || runtime.prepare(&bytes, cfg))
+                .await
+                .map_err(|e| PlatformError::runtime(format!("prepare task failed: {e}")))??;
+            Arc::new(prepared)
         } else {
-            let bytes = self
-                .store
-                .load_artifact(app)?
+            let store = self.store.clone();
+            let app_id = app.clone();
+            let bytes = tokio::task::spawn_blocking(move || store.load_artifact(&app_id))
+                .await
+                .map_err(|e| PlatformError::runtime(format!("load_artifact task failed: {e}")))??
                 .ok_or_else(|| PlatformError::AppNotFound(app.0.clone()))?;
             Arc::new(
                 self.prepare_or_recompile_artifact(app, &bytes, config.clone())
@@ -132,19 +140,29 @@ impl Supervisor {
             if &actual != expected {
                 return Ok(false);
             }
-            if let Some((bytes, hash)) = compiled {
-                self.store.persist_deployment(app, &bytes, &config, &hash)?;
-            } else {
-                self.store.save_config(&config)?;
-            }
-            if let Some(desired) = desired {
-                self.store
-                    .save_meta(
-                        &format!("control-desired-instances:{}", app.0),
-                        &desired.to_string(),
-                    )
-                    .map_err(PlatformError::storage_source)?;
-            }
+            let store = self.store.clone();
+            let app_id = app.clone();
+            let persist_config = config.clone();
+            tokio::task::spawn_blocking(move || -> Result<(), PlatformError> {
+                if let Some((bytes, hash)) = compiled {
+                    store.persist_deployment(&app_id, &bytes, &persist_config, &hash)?;
+                } else {
+                    store.save_config(&persist_config)?;
+                }
+                if let Some(desired) = desired {
+                    store
+                        .save_meta(
+                            &format!("control-desired-instances:{}", app_id.0),
+                            &desired.to_string(),
+                        )
+                        .map_err(PlatformError::storage_source)?;
+                }
+                Ok(())
+            })
+            .await
+            .map_err(|e| {
+                PlatformError::runtime(format!("replace_execution persist task failed: {e}"))
+            })??;
             let pool = pools
                 .entry(app.0.clone())
                 .or_insert_with(|| crate::pool::InstancePool {

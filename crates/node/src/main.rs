@@ -1173,12 +1173,38 @@ fn clear_persisted_auth_override(db_path: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
+    // Fast-path: handle internal out-of-process AOT compiler invocation BEFORE
+    // starting Tokio, Pingora, redb, or NATS so the helper exits cleanly and
+    // the OS kernel reclaims 100% of Cranelift RAM immediately.
+    if std::env::args_os().any(|arg| arg == "--internal-compile-artifact") {
+        let args = Args::parse();
+        let input = args
+            .compile_input
+            .ok_or_else(|| anyhow::anyhow!("--compile-input is required"))?;
+        let output = args
+            .compile_output
+            .ok_or_else(|| anyhow::anyhow!("--compile-output is required"))?;
+        runtime::compiler::run_compile_artifact_file(
+            &input,
+            &output,
+            args.compile_runtime_config.as_deref(),
+        )
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+        return Ok(());
+    }
+
     // Cap glibc malloc arenas early before worker/Rayon threads spawn so
     // Cranelift AOT compiles do not fragment anonymous RAM across 16+ arenas.
     runtime::tune_process_allocator();
 
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(async_main())
+}
+
+async fn async_main() -> anyhow::Result<()> {
     if rustls::crypto::CryptoProvider::get_default().is_none() {
         rustls::crypto::aws_lc_rs::default_provider()
             .install_default()
@@ -1550,6 +1576,14 @@ async fn main() -> anyhow::Result<()> {
         .expect("Failed to create WasmRuntime");
     if let Some(mmap_dir) = artifact_mmap_dir {
         runtime = runtime.with_artifact_mmap_dir(mmap_dir);
+    }
+    #[cfg(target_os = "linux")]
+    let compiler_helper_bin = Some(std::path::PathBuf::from("/proc/self/exe"));
+    #[cfg(not(target_os = "linux"))]
+    let compiler_helper_bin = std::env::current_exe().ok();
+    if let Some(helper_bin) = compiler_helper_bin {
+        runtime = runtime.with_out_of_process_compiler(helper_bin, config.runtime.clone());
+        info!("out-of-process AOT compiler enabled");
     }
     let pressure_threshold =
         common::health::effective_memory_limit_bytes(config.health.max_memory_bytes) * 3 / 4;
@@ -2151,7 +2185,8 @@ async fn main() -> anyhow::Result<()> {
     .with_bind_port(config.ebpf.gateway_port)
     .with_namespace_map(ebpf_handle.namespace_map.clone())
     .with_ebpf_active(ebpf_handle.is_ebpf_active())
-    .with_cold_start(cold_start.clone());
+    .with_cold_start(cold_start.clone())
+    .with_rate_limit_metrics(rate_limit_metrics.clone());
     let ebpf_handle = Arc::new(tokio::sync::Mutex::new(ebpf_handle));
     tokio::spawn(async move {
         if let Err(e) = internal_gw.run().await {
@@ -2310,6 +2345,9 @@ async fn main() -> anyhow::Result<()> {
                     .p3_warm_slots_memory_bytes
                     .set(mem_telemetry.p3_warm_slots_memory_bytes as i64);
                 if let Some(proc_mem) = common::health::process_memory_breakdown() {
+                    prom_metrics
+                        .process_vm_rss_bytes
+                        .set(proc_mem.vm_rss_bytes as i64);
                     prom_metrics
                         .process_rss_anon_bytes
                         .set(proc_mem.rss_anon_bytes as i64);

@@ -289,4 +289,20 @@ pub(crate) struct Args {
     /// TRACE log sampling rate
     #[arg(long, default_value = "100")]
     pub(crate) log_trace_sample_rate: u64,
+
+    /// Internal out-of-process AOT compiler mode (not for direct user invocation).
+    #[arg(long, hide = true)]
+    pub(crate) internal_compile_artifact: bool,
+
+    /// Input `.wasm` path for `--internal-compile-artifact`.
+    #[arg(long, hide = true)]
+    pub(crate) compile_input: Option<std::path::PathBuf>,
+
+    /// Output `.cwasm` path for `--internal-compile-artifact`.
+    #[arg(long, hide = true)]
+    pub(crate) compile_output: Option<std::path::PathBuf>,
+
+    /// Optional JSON-serialized `RuntimeSection` path for `--internal-compile-artifact`.
+    #[arg(long, hide = true)]
+    pub(crate) compile_runtime_config: Option<std::path::PathBuf>,
 }

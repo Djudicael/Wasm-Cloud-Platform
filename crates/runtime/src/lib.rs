@@ -132,6 +132,12 @@ fn start_epoch_thread(engine: &Engine) -> Result<(), PlatformError> {
     Ok(())
 }
 
+#[derive(Clone)]
+struct OutOfProcessCompiler {
+    helper_bin: PathBuf,
+    runtime_config: RuntimeSection,
+}
+
 /// High-level runtime handle shared across the node.
 #[derive(Clone)]
 pub struct WasmRuntime {
@@ -139,6 +145,7 @@ pub struct WasmRuntime {
     artifact_hmac_key: Option<[u8; 32]>,
     artifact_mmap_dir: Option<PathBuf>,
     p3_warm_pool: executor::P3WarmPoolConfig,
+    out_of_process_compiler: Option<OutOfProcessCompiler>,
     /// Serialize AOT Cranelift compilations so burst deployments of many
     /// components cannot stack multiple 200-400 MiB compiler IR heaps at once.
     compile_lock: Arc<Mutex<()>>,
@@ -168,6 +175,7 @@ impl WasmRuntime {
             artifact_hmac_key: None,
             artifact_mmap_dir,
             p3_warm_pool,
+            out_of_process_compiler: None,
             compile_lock: Arc::new(Mutex::new(())),
         })
     }
@@ -185,6 +193,21 @@ impl WasmRuntime {
         self
     }
 
+    /// Enable out-of-process AOT compilation via a short-lived helper binary
+    /// (typically `wasm-node --internal-compile-artifact`) so the OS kernel
+    /// reclaims 100% of Cranelift IR and glibc arena memory on child exit.
+    pub fn with_out_of_process_compiler(
+        mut self,
+        helper_bin: PathBuf,
+        runtime_config: RuntimeSection,
+    ) -> Self {
+        self.out_of_process_compiler = Some(OutOfProcessCompiler {
+            helper_bin,
+            runtime_config,
+        });
+        self
+    }
+
     /// Release resident unused Wasmtime pooling memory and trim glibc arenas.
     pub fn release_idle_memory(&self) -> usize {
         let released = self.engine.release_idle_pool_memory();
@@ -196,6 +219,19 @@ impl WasmRuntime {
     /// Run this in `tokio::task::spawn_blocking` — it is CPU-intensive.
     pub fn compile(&self, wasm_bytes: &[u8]) -> Result<Vec<u8>, PlatformError> {
         let _guard = self.compile_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref oop) = self.out_of_process_compiler {
+            let key = self
+                .artifact_hmac_key
+                .as_ref()
+                .unwrap_or_else(|| compiler::default_process_artifact_key_ref());
+            return compiler::compile_out_of_process(
+                &oop.helper_bin,
+                &oop.runtime_config,
+                wasm_bytes,
+                key,
+                self.artifact_mmap_dir.as_deref(),
+            );
+        }
         match self.artifact_hmac_key.as_ref() {
             Some(key) => compiler::compile_authenticated(&self.engine, wasm_bytes, key),
             None => compiler::compile(&self.engine, wasm_bytes),

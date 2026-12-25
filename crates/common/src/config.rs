@@ -567,7 +567,7 @@ fn default_key_vault_transit_mount() -> String {
 }
 
 fn default_pooling_total_component_instances() -> u32 {
-    128
+    256
 }
 
 fn default_p3_warm_instance_pool_size() -> u32 {

@@ -207,6 +207,9 @@ pub struct InternalGateway {
     /// Callback to trigger a cold-start when the target app has no running instances.
     pub cold_start: Option<Arc<ColdStartFn>>,
 
+    /// Optional Prometheus counter for rate-limit rejections on internal mesh traffic.
+    pub rate_limit_metrics: Option<Arc<proxy::metrics::RateLimitMetrics>>,
+
     /// Local token buckets for route- and endpoint-level rate limiting.
     route_rate_buckets: Arc<std::sync::Mutex<HashMap<String, LocalRouteBucket>>>,
 
@@ -214,6 +217,10 @@ pub struct InternalGateway {
     /// tagged with a monotonic connection generation ID so a retiring connection
     /// driver never evicts a newer connection bound to the same port.
     h2_pool: H2Pool,
+
+    /// Per-address connect locks to coalesce concurrent cold h2c handshakes
+    /// onto a single multiplexed connection instead of opening N connections.
+    h2_connect_locks: H2ConnectLocks,
 }
 
 impl InternalGateway {
@@ -233,8 +240,10 @@ impl InternalGateway {
             bind_port: common::INTERNAL_GATEWAY_PORT,
             max_body_size_bytes: DEFAULT_MAX_BODY_SIZE_BYTES,
             cold_start: None,
+            rate_limit_metrics: None,
             route_rate_buckets: Arc::new(std::sync::Mutex::new(HashMap::new())),
             h2_pool: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            h2_connect_locks: Arc::new(std::sync::Mutex::new(HashMap::new())),
         }
     }
 
@@ -263,6 +272,14 @@ impl InternalGateway {
 
     pub fn with_cold_start(mut self, cold_start: Arc<ColdStartFn>) -> Self {
         self.cold_start = Some(cold_start);
+        self
+    }
+
+    pub fn with_rate_limit_metrics(
+        mut self,
+        metrics: Arc<proxy::metrics::RateLimitMetrics>,
+    ) -> Self {
+        self.rate_limit_metrics = Some(metrics);
         self
     }
 
@@ -408,6 +425,43 @@ static NEXT_H2_CONN_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomic
 type H2Pool =
     Arc<tokio::sync::Mutex<HashMap<SocketAddr, (u64, http2::SendRequest<axum::body::Body>)>>>;
 
+type H2ConnectLocks = Arc<std::sync::Mutex<HashMap<SocketAddr, Arc<tokio::sync::Mutex<()>>>>>;
+
+fn h2_connect_lock_for(locks: &H2ConnectLocks, addr: SocketAddr) -> Arc<tokio::sync::Mutex<()>> {
+    let mut guard = locks.lock().unwrap();
+    if guard.len() > 1024 {
+        guard.retain(|_, lock| Arc::strong_count(lock) > 1);
+    }
+    guard
+        .entry(addr)
+        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+        .clone()
+}
+
+enum ForwardBody {
+    Bytes(axum::body::Bytes),
+    #[cfg(test)]
+    Stream(axum::body::Body),
+}
+
+impl ForwardBody {
+    fn into_axum_body(self) -> axum::body::Body {
+        match self {
+            ForwardBody::Bytes(b) => axum::body::Body::from(b),
+            #[cfg(test)]
+            ForwardBody::Stream(b) => b,
+        }
+    }
+
+    fn try_clone_body(&self) -> Option<axum::body::Body> {
+        match self {
+            ForwardBody::Bytes(b) => Some(axum::body::Body::from(b.clone())),
+            #[cfg(test)]
+            ForwardBody::Stream(_) => None,
+        }
+    }
+}
+
 async fn evict_h2_conn_if_matching(pool: &H2Pool, addr: SocketAddr, conn_id: u64) {
     let mut guard = pool.lock().await;
     if guard.get(&addr).is_some_and(|(id, _)| *id == conn_id) {
@@ -415,24 +469,27 @@ async fn evict_h2_conn_if_matching(pool: &H2Pool, addr: SocketAddr, conn_id: u64
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn forward_request(
     h2_pool: &H2Pool,
+    h2_connect_locks: &H2ConnectLocks,
     endpoint: supervisor::network::RegisteredEndpoint,
     method: http::Method,
     path_and_query: String,
     headers: HeaderMap,
-    body: axum::body::Body,
+    body_bytes: axum::body::Bytes,
     target_app_name: &str,
 ) -> Result<Response<axum::body::Body>, StatusCode> {
     // Only supervisor-registered target metadata can select a larger budget.
     let budget = forwarding_budget(&endpoint)?;
     forward_with_budget_pooled(
         Some(h2_pool),
+        Some(h2_connect_locks),
         endpoint,
         method,
         path_and_query,
         headers,
-        body,
+        ForwardBody::Bytes(body_bytes),
         target_app_name,
         budget,
     )
@@ -452,11 +509,12 @@ async fn forward_with_budget(
 ) -> Result<Response<axum::body::Body>, StatusCode> {
     forward_with_budget_pooled(
         None,
+        None,
         endpoint,
         method,
         path_and_query,
         headers,
-        body,
+        ForwardBody::Stream(body),
         target_app_name,
         budget,
     )
@@ -466,11 +524,12 @@ async fn forward_with_budget(
 #[allow(clippy::too_many_arguments)]
 async fn forward_with_budget_pooled(
     h2_pool: Option<&H2Pool>,
+    h2_connect_locks: Option<&H2ConnectLocks>,
     endpoint: supervisor::network::RegisteredEndpoint,
     method: http::Method,
     path_and_query: String,
     mut headers: HeaderMap,
-    body: axum::body::Body,
+    body: ForwardBody,
     target_app_name: &str,
     budget: Duration,
 ) -> Result<Response<axum::body::Body>, StatusCode> {
@@ -478,14 +537,19 @@ async fn forward_with_budget_pooled(
     // headers. It is never reset between phases. The caller can cancel earlier.
     let deadline = tokio::time::Instant::now() + budget;
     tokio::time::timeout_at(deadline, async {
-        let req_builder = Request::builder().method(method).uri(
-            path_and_query.parse::<Uri>().map_err(|_| StatusCode::BAD_REQUEST)?,
-        );
+        let uri: Uri = path_and_query.parse().map_err(|_| StatusCode::BAD_REQUEST)?;
         let real_host = format!("{}:{}", target_app_name, endpoint.addr.port());
         headers.insert(http::header::HOST, real_host.parse().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?);
-        let mut forward_req = req_builder.body(body)
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-        *forward_req.headers_mut() = headers;
+
+        let build_req = |req_body: axum::body::Body| -> Result<Request<axum::body::Body>, StatusCode> {
+            let mut req = Request::builder()
+                .method(method.clone())
+                .uri(uri.clone())
+                .body(req_body)
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            *req.headers_mut() = headers.clone();
+            Ok(req)
+        };
 
         let response = if endpoint.h2c {
             let mut pooled_entry = if let Some(pool) = h2_pool {
@@ -503,7 +567,64 @@ async fn forward_with_budget_pooled(
                 }
             }
 
+            let mut body = Some(body);
+            let mut retry_needed = false;
             if let Some((conn_id, mut sender)) = pooled_entry {
+                let (first_body, can_retry) = match body.as_ref().and_then(|b| b.try_clone_body()) {
+                    Some(cloned) => (cloned, true),
+                    None => (body.take().unwrap().into_axum_body(), false),
+                };
+                let forward_req = build_req(first_body)?;
+                match sender.send_request(forward_req).await {
+                    Ok(resp) => return Ok(map_hyper_response(resp)),
+                    Err(err) => {
+                        if let Some(pool) = h2_pool {
+                            evict_h2_conn_if_matching(pool, endpoint.addr, conn_id).await;
+                        }
+                        if (err.is_closed() || err.is_canceled()) && can_retry {
+                            tracing::debug!(
+                                error = %err,
+                                addr = %endpoint.addr,
+                                "[INTERNAL-GW] stale pooled h2 connection closed; retrying once on fresh connection"
+                            );
+                            retry_needed = true;
+                        } else {
+                            return Err(StatusCode::BAD_GATEWAY);
+                        }
+                    }
+                }
+            }
+
+            // Coalesce concurrent cold h2c handshakes to the same target address.
+            let _connect_guard = if let Some(locks) = h2_connect_locks {
+                let lock = h2_connect_lock_for(locks, endpoint.addr);
+                Some(lock.lock_owned().await)
+            } else {
+                None
+            };
+
+            // Re-check pool after acquiring the connect lock in case a sibling
+            // request just established a fresh pooled connection.
+            let coalesced = if !retry_needed {
+                if let Some(pool) = h2_pool {
+                    let mut entry = pool.lock().await.get(&endpoint.addr).cloned();
+                    if let Some((conn_id, ref mut sender)) = entry {
+                        if sender.ready().await.is_err() {
+                            evict_h2_conn_if_matching(pool, endpoint.addr, conn_id).await;
+                            entry = None;
+                        }
+                    }
+                    entry
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            if let Some((conn_id, mut sender)) = coalesced {
+                drop(_connect_guard);
+                let forward_req = build_req(body.take().unwrap().into_axum_body())?;
                 match sender.send_request(forward_req).await {
                     Ok(resp) => resp,
                     Err(_) => {
@@ -520,7 +641,11 @@ async fn forward_with_budget_pooled(
                     .map_err(|_| StatusCode::BAD_GATEWAY)?;
                 let _ = stream.set_nodelay(true);
                 let io = TokioIo::new(stream);
-                let (mut sender, conn) = http2::Builder::new(TokioExecutor::new()).handshake(io).await
+                let mut h2_builder = http2::Builder::new(TokioExecutor::new());
+                h2_builder
+                    .initial_stream_window_size(1024 * 1024)
+                    .initial_connection_window_size(8 * 1024 * 1024);
+                let (mut sender, conn) = h2_builder.handshake(io).await
                     .map_err(|_| StatusCode::BAD_GATEWAY)?;
                 let conn_id = NEXT_H2_CONN_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let evict_pool = h2_pool.cloned();
@@ -537,16 +662,21 @@ async fn forward_with_budget_pooled(
                         evict_h2_conn_if_matching(&pool, evict_addr, conn_id).await;
                     }
                 })));
+                if let Some(pool) = h2_pool {
+                    pool.lock().await.insert(endpoint.addr, (conn_id, sender.clone()));
+                }
+                // Release connect lock BEFORE awaiting response so waiting
+                // sibling requests can immediately multiplex over this h2 conn.
+                drop(_connect_guard);
+                let forward_req = build_req(body.take().unwrap().into_axum_body())?;
                 let response = sender.send_request(forward_req).await.map_err(|_| {
                     StatusCode::BAD_GATEWAY
                 })?;
                 connection.keep_for_response_body();
-                if let Some(pool) = h2_pool {
-                    pool.lock().await.insert(endpoint.addr, (conn_id, sender));
-                }
                 response
             }
         } else {
+            let forward_req = build_req(body.into_axum_body())?;
             let connect_deadline = deadline.min(tokio::time::Instant::now() + FORWARDING_TIMEOUT);
             let stream = tokio::time::timeout_at(connect_deadline, tokio::net::TcpStream::connect(endpoint.addr))
                 .await.map_err(|_| StatusCode::GATEWAY_TIMEOUT)?
@@ -736,11 +866,14 @@ async fn proxy_handler(
         );
     }
 
-    let source_ip = peer_addr.ip();
-    if let Err(e) = gw
-        .rate_limiter
-        .check_request(&caller_identity.app_id, source_ip)
-    {
+    if let Err(e) = gw.rate_limiter.check_app_request(&caller_identity.app_id) {
+        if let Some(ref metrics) = gw.rate_limit_metrics {
+            let reason = match &e {
+                proxy::rate_limiter::RateLimitDenied::AppLimitExceeded { .. } => "app_limit",
+                proxy::rate_limiter::RateLimitDenied::IpLimitExceeded { .. } => "ip_limit",
+            };
+            metrics.record_rejection(&caller_identity.app_id, reason);
+        }
         tracing::warn!(
             caller_app = %caller_identity.app_id,
             error = %e,
@@ -929,6 +1062,9 @@ async fn proxy_handler(
         };
 
         if !check_route_rate_limit(&gw.route_rate_buckets, &rate_limit_key, rl) {
+            if let Some(ref metrics) = gw.rate_limit_metrics {
+                metrics.record_rejection(&target_app_id.0, "route_limit");
+            }
             tracing::warn!(
                 app_id = %target_app_id.0,
                 key = %rate_limit_key,
@@ -943,6 +1079,9 @@ async fn proxy_handler(
             let limiters = gw.gateway_config.distributed_limiters.read().await;
             if let Some(limiter) = limiters.get(&target_app_id.0) {
                 if !limiter.check_request().await {
+                    if let Some(ref metrics) = gw.rate_limit_metrics {
+                        metrics.record_rejection(&target_app_id.0, "distributed_route_limit");
+                    }
                     tracing::warn!(
                         app_id = %target_app_id.0,
                         requests_per_second = rl.requests_per_second,
@@ -966,7 +1105,6 @@ async fn proxy_handler(
             );
             StatusCode::PAYLOAD_TOO_LARGE
         })?;
-    let bounded_body = axum::body::Body::from(bounded_body_bytes);
 
     let path_and_query = path_with_query(&path, parts.uri.query());
 
@@ -993,11 +1131,12 @@ async fn proxy_handler(
         .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
     let result: Result<Response<axum::body::Body>, StatusCode> = match forward_request(
         &gw.h2_pool,
+        &gw.h2_connect_locks,
         target_endpoint,
         method.clone(),
         path_and_query,
         forwarded_headers,
-        bounded_body,
+        bounded_body_bytes,
         target_app_name,
     )
     .await

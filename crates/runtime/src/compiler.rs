@@ -11,6 +11,10 @@ use wasmtime::{
 const ARTIFACT_ENVELOPE_MAGIC: &[u8; 4] = b"WCPA";
 const ARTIFACT_MAC_LEN: usize = 32;
 
+pub(crate) fn default_process_artifact_key_ref() -> &'static [u8; 32] {
+    default_process_artifact_key()
+}
+
 fn default_process_artifact_key() -> &'static [u8; 32] {
     static KEY: OnceLock<[u8; 32]> = OnceLock::new();
     KEY.get_or_init(|| {
@@ -124,7 +128,7 @@ fn configure_pooling_allocator(config: &mut Config, runtime: Option<&RuntimeSect
     let instances = runtime.pooling_total_component_instances;
     let total_core_instances = runtime
         .pooling_total_core_instances
-        .unwrap_or_else(|| instances.saturating_mul(4));
+        .unwrap_or_else(|| instances.saturating_mul(6));
     let total_memories = runtime
         .pooling_total_memories
         .unwrap_or_else(|| instances.saturating_mul(2));
@@ -209,6 +213,206 @@ pub fn build_engine(runtime: Option<&RuntimeSection>) -> Result<Engine, Platform
 
     Engine::new(&config)
         .map_err(|e| PlatformError::runtime(format!("Failed to create Wasmtime Engine: {}", e)))
+}
+
+/// Compile a `.wasm` file on disk to a raw serialized `.cwasm` file on disk
+/// using an explicit JSON-serialized `RuntimeSection`.
+///
+/// Designed to run inside a short-lived out-of-process compiler helper
+/// (`wasm-node --internal-compile-artifact ...`) so that 100% of Cranelift IR,
+/// Rayon worker threads, and glibc malloc arenas are reclaimed by the OS kernel
+/// immediately when the child process exits.
+pub fn run_compile_artifact_file(
+    input_wasm: &std::path::Path,
+    output_cwasm: &std::path::Path,
+    runtime_config_json: Option<&std::path::Path>,
+) -> Result<(), PlatformError> {
+    let runtime_section: Option<RuntimeSection> = match runtime_config_json {
+        Some(path) => {
+            let text = std::fs::read_to_string(path).map_err(|e| {
+                PlatformError::runtime(format!(
+                    "failed to read compiler runtime config {}: {e}",
+                    path.display()
+                ))
+            })?;
+            let mut section: RuntimeSection = serde_json::from_str(&text).map_err(|e| {
+                PlatformError::runtime(format!("failed to parse compiler runtime config: {e}"))
+            })?;
+            // The short-lived compiler subprocess only compiles and serializes
+            // the component; it never instantiates it. Disabling the pooling
+            // allocator in the child avoids reserving hundreds of GiB of
+            // virtual address space on every compile while producing a `.cwasm`
+            // fully compatible with a pooling-enabled parent `Engine`.
+            section.pooling_allocator = false;
+            Some(section)
+        }
+        None => None,
+    };
+
+    let wasm_bytes = std::fs::read(input_wasm).map_err(|e| {
+        PlatformError::runtime(format!(
+            "failed to read compiler input {}: {e}",
+            input_wasm.display()
+        ))
+    })?;
+
+    let engine = build_engine(runtime_section.as_ref())?;
+    let component = Component::new(&engine, &wasm_bytes)
+        .map_err(|e| PlatformError::runtime(format!("compile error: {e}")))?;
+    drop(wasm_bytes);
+    let artifact = component
+        .serialize()
+        .map_err(|e| PlatformError::runtime(format!("serialize error: {e}")))?;
+    drop(component);
+
+    std::fs::write(output_cwasm, &artifact).map_err(|e| {
+        PlatformError::runtime(format!(
+            "failed to write compiled artifact {}: {e}",
+            output_cwasm.display()
+        ))
+    })?;
+    Ok(())
+}
+
+/// Spawn the out-of-process compiler helper to compile `wasm_bytes` without
+/// touching the parent process's glibc malloc arenas, then HMAC-wrap the
+/// resulting `.cwasm` in the parent so the signing key never crosses process
+/// boundaries.
+pub fn compile_out_of_process(
+    helper_bin: &std::path::Path,
+    runtime_config: &RuntimeSection,
+    wasm_bytes: &[u8],
+    hmac_key: &[u8; 32],
+    work_dir: Option<&std::path::Path>,
+) -> Result<Vec<u8>, PlatformError> {
+    use std::io::Write;
+
+    let dir = work_dir.map(PathBuf::from).unwrap_or_else(|| {
+        #[cfg(unix)]
+        {
+            default_artifact_mmap_dir()
+        }
+        #[cfg(not(unix))]
+        {
+            std::env::temp_dir().join(format!("wcp-compile-{}", std::process::id()))
+        }
+    });
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| PlatformError::runtime(format!("compile work dir create failed: {e}")))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+    }
+
+    let id = uuid::Uuid::new_v4();
+    let input_path = dir.join(format!("compile-in-{id}.wasm"));
+    let output_path = dir.join(format!("compile-out-{id}.cwasm"));
+    let config_path = dir.join(format!("compile-cfg-{id}.json"));
+
+    struct CleanupGuard(Vec<PathBuf>);
+    impl Drop for CleanupGuard {
+        fn drop(&mut self) {
+            for path in &self.0 {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+    let _cleanup = CleanupGuard(vec![
+        input_path.clone(),
+        output_path.clone(),
+        config_path.clone(),
+    ]);
+
+    let write_private = |path: &std::path::Path, bytes: &[u8]| -> Result<(), PlatformError> {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(path).map_err(|e| {
+            PlatformError::runtime(format!("failed to create {}: {e}", path.display()))
+        })?;
+        file.write_all(bytes).map_err(|e| {
+            PlatformError::runtime(format!("failed to write {}: {e}", path.display()))
+        })?;
+        Ok(())
+    };
+
+    write_private(&input_path, wasm_bytes)?;
+    let cfg_json = serde_json::to_vec(runtime_config)
+        .map_err(|e| PlatformError::runtime(format!("failed to serialize RuntimeSection: {e}")))?;
+    write_private(&config_path, &cfg_json)?;
+
+    let mut child = std::process::Command::new(helper_bin)
+        .arg("--internal-compile-artifact")
+        .arg("--compile-input")
+        .arg(&input_path)
+        .arg("--compile-output")
+        .arg(&output_path)
+        .arg("--compile-runtime-config")
+        .arg(&config_path)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| {
+            PlatformError::runtime(format!(
+                "failed to spawn out-of-process AOT compiler {}: {e}",
+                helper_bin.display()
+            ))
+        })?;
+
+    const COMPILE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
+    let started = std::time::Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if started.elapsed() >= COMPILE_TIMEOUT {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(PlatformError::runtime(format!(
+                        "out-of-process AOT compilation timed out after {}s",
+                        COMPILE_TIMEOUT.as_secs()
+                    )));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(PlatformError::runtime(format!(
+                    "failed waiting for out-of-process AOT compiler: {e}"
+                )));
+            }
+        }
+    };
+
+    if !status.success() {
+        let mut stderr = String::new();
+        if let Some(mut err_pipe) = child.stderr.take() {
+            use std::io::Read;
+            let _ = err_pipe.read_to_string(&mut stderr);
+        }
+        return Err(PlatformError::runtime(format!(
+            "out-of-process AOT compiler exited with {status}: {}",
+            stderr.trim()
+        )));
+    }
+
+    let artifact = std::fs::read(&output_path).map_err(|e| {
+        PlatformError::runtime(format!(
+            "failed to read compiled artifact {}: {e}",
+            output_path.display()
+        ))
+    })?;
+    let wrapped = wrap_authenticated_artifact(&artifact, hmac_key);
+    drop(artifact);
+    crate::trim_process_heap();
+    Ok(wrapped)
 }
 
 /// Compile raw `.wasm` bytes into an HMAC-authenticated native artifact.
@@ -420,5 +624,43 @@ mod tests {
                 entries.len()
             );
         }
+    }
+
+    #[test]
+    fn run_compile_artifact_file_produces_valid_preparable_artifact() {
+        let dir = tempfile::tempdir().unwrap();
+        let input_path = dir.path().join("input.wasm");
+        let output_path = dir.path().join("output.cwasm");
+        let config_path = dir.path().join("runtime.json");
+
+        let wasm_bytes = wat::parse_str(
+            r#"
+            (component
+                (core module $m (func (export "run") nop))
+                (core instance $i (instantiate $m))
+                (type $run-func (func))
+                (func $run (type $run-func) (canon lift (core func $i "run")))
+                (instance $cli-run (export "run" (func $run)))
+                (export "wasi:cli/run@0.2.6" (instance $cli-run))
+            )
+            "#,
+        )
+        .unwrap();
+        std::fs::write(&input_path, &wasm_bytes).unwrap();
+        let rt_cfg = RuntimeSection {
+            pooling_allocator: true,
+            ..RuntimeSection::default()
+        };
+        std::fs::write(&config_path, serde_json::to_vec(&rt_cfg).unwrap()).unwrap();
+
+        run_compile_artifact_file(&input_path, &output_path, Some(&config_path)).unwrap();
+        let raw_cwasm = std::fs::read(&output_path).unwrap();
+        assert!(!raw_cwasm.is_empty());
+
+        let runtime = crate::WasmRuntime::new_with_runtime_config(Some(&rt_cfg)).unwrap();
+        let envelope = wrap_authenticated_artifact(&raw_cwasm, default_process_artifact_key_ref());
+        let config =
+            common::types::AppConfig::default_for(common::types::AppId::new("oop-test", "v1"));
+        let _prepared = runtime.prepare(&envelope, config).unwrap();
     }
 }

@@ -609,3 +609,92 @@ async fn p3_warm_pool_drops_oversized_spike_store_while_succeeding_request() {
     .await
     .expect("P3 spike retention cap test timed out");
 }
+
+/// Requires `cargo build --target wasm32-wasip3 -p http-p3-probe` first.
+#[tokio::test]
+#[ignore = "requires the explicitly built P3 WASI probe"]
+async fn p3_redeploy_cycles_do_not_leak_modules_or_warm_slots() {
+    let artifact = compiled_p3_probe();
+    tokio::time::timeout(std::time::Duration::from_secs(90), async {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = WasmRuntime::new()
+            .unwrap()
+            .with_artifact_mmap_dir(dir.path().join("cwasm-mmap"));
+
+        let before = runtime::memory_telemetry();
+        for cycle in 0..10u32 {
+            let mut config = AppConfig::default_for(AppId(format!("test/p3-redeploy:v{cycle}")));
+            config.fuel_quota = FuelQuota(2_000_000_000);
+            config.memory_limit = MemoryPages(2048);
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            drop(listener);
+            let prepared = runtime.prepare(artifact, config).unwrap();
+            let server = prepared
+                .spawn_http_server(vec![], addr, None, None)
+                .unwrap();
+
+            assert_eq!(
+                request(addr, "/health").await,
+                (200, "platform-p3-probe".into())
+            );
+            let _ = server.shutdown_tx.send(());
+            assert!(server.task.await.unwrap().trap.is_none());
+        }
+        let after = runtime::memory_telemetry();
+        assert_eq!(
+            after.prepared_modules_loaded, before.prepared_modules_loaded,
+            "prepared_modules_loaded leaked across 10 redeploy cycles"
+        );
+        assert_eq!(
+            after.p3_warm_slots_retained, before.p3_warm_slots_retained,
+            "p3_warm_slots_retained leaked across 10 redeploy cycles"
+        );
+        assert_eq!(
+            after.p3_warm_slots_memory_bytes, before.p3_warm_slots_memory_bytes,
+            "p3_warm_slots_memory_bytes leaked across 10 redeploy cycles"
+        );
+    })
+    .await
+    .expect("P3 redeploy cycle leak test timed out");
+}
+
+/// Requires `cargo build --target wasm32-wasip3 -p http-p3-probe` first.
+#[tokio::test]
+#[ignore = "requires the explicitly built P3 WASI probe"]
+async fn p3_pooling_allocator_64_concurrent_requests_default_sizing() {
+    tokio::time::timeout(std::time::Duration::from_secs(120), async {
+        let rt_cfg = common::config::RuntimeSection {
+            pooling_allocator: true,
+            ..Default::default()
+        };
+        assert_eq!(rt_cfg.pooling_total_component_instances, 256);
+        let runtime = WasmRuntime::new_with_runtime_config(Some(&rt_cfg)).unwrap();
+        let wasm_bytes = std::fs::read(find_p3_probe_wasm()).unwrap();
+        let artifact = runtime.compile(&wasm_bytes).unwrap();
+
+        let mut config = AppConfig::default_for(AppId("test/p3-pool-64:v1".into()));
+        config.fuel_quota = FuelQuota(2_000_000_000);
+        config.memory_limit = MemoryPages(2048);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        let prepared = runtime.prepare(&artifact, config).unwrap();
+        let server = prepared
+            .spawn_http_server(vec![], addr, None, None)
+            .unwrap();
+
+        let mut tasks = tokio::task::JoinSet::new();
+        for _ in 0..64 {
+            tasks.spawn(async move { request(addr, "/health").await });
+        }
+        while let Some(res) = tasks.join_next().await {
+            assert_eq!(res.unwrap(), (200, "platform-p3-probe".into()));
+        }
+
+        let _ = server.shutdown_tx.send(());
+        assert!(server.task.await.unwrap().trap.is_none());
+    })
+    .await
+    .expect("P3 64-concurrent pooling allocator test timed out");
+}
