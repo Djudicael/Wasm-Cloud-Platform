@@ -20,7 +20,8 @@ use axum::body::Bytes;
 use common::types::AppId;
 #[cfg(test)]
 use helpers::canonical_host;
-use helpers::{extract_request_host, strip_uri_prefix};
+pub(crate) use helpers::replace_uri_path_and_query;
+use helpers::{extract_raw_authority, extract_request_host, strip_uri_prefix};
 use pingora_core::upstreams::peer::HttpPeer;
 use pingora_core::Result as PingoraResult;
 use pingora_proxy::{ProxyHttp, Session};
@@ -174,11 +175,25 @@ impl ProxyHttp for WasmProxy {
         upstream_request: &mut pingora::http::RequestHeader,
         ctx: &mut Self::CTX,
     ) -> PingoraResult<()> {
-        let peer_cert = session
+        let ssl_digest = session
             .digest()
-            .and_then(|digest| digest.ssl_digest.as_ref())
-            .and_then(|ssl| ssl.extension.get::<crate::tls::PeerClientCert>());
-        forwarding::upstream_request_filter(upstream_request, ctx, &self.mtls_forwarding, peer_cert)
+            .and_then(|digest| digest.ssl_digest.as_ref());
+        let peer_cert =
+            ssl_digest.and_then(|ssl| ssl.extension.get::<crate::tls::PeerClientCert>());
+        let downstream = forwarding::DownstreamForwardMeta {
+            is_tls: ssl_digest.is_some(),
+            client_ip: session
+                .client_addr()
+                .and_then(|addr| addr.as_inet().map(|inet| inet.ip())),
+            forwarded_host: extract_raw_authority(session),
+        };
+        forwarding::upstream_request_filter(
+            upstream_request,
+            ctx,
+            &self.mtls_forwarding,
+            peer_cert,
+            Some(&downstream),
+        )
     }
 
     /// Step 4 (optional): Modify response headers from upstream.

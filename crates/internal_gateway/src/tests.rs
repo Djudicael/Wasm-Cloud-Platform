@@ -1080,3 +1080,45 @@ async fn internal_gateway_enforces_rfc8705_cnf_x5t_s256_against_caller_workload_
         .await
         .is_err());
 }
+
+#[test]
+fn h2c_header_sanitization_strips_hop_by_hop_and_preserves_identity_and_te_trailers() {
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        "connection",
+        HeaderValue::from_static("keep-alive, x-source-app"),
+    );
+    headers.insert("keep-alive", HeaderValue::from_static("timeout=5"));
+    headers.insert("proxy-connection", HeaderValue::from_static("keep-alive"));
+    headers.insert("transfer-encoding", HeaderValue::from_static("chunked"));
+    headers.insert("upgrade", HeaderValue::from_static("h2c"));
+    headers.insert("te", HeaderValue::from_static("gzip"));
+    headers.insert(
+        "x-source-app",
+        HeaderValue::from_static("default/caller:v1"),
+    );
+    headers.insert("client-cert", HeaderValue::from_static(":AQID:"));
+
+    sanitize_h2c_request_headers(&mut headers);
+
+    for stripped in [
+        "connection",
+        "keep-alive",
+        "proxy-connection",
+        "transfer-encoding",
+        "upgrade",
+        "te",
+    ] {
+        assert!(
+            !headers.contains_key(stripped),
+            "{stripped} must be stripped for h2c"
+        );
+    }
+    assert_eq!(headers["x-source-app"], "default/caller:v1");
+    assert_eq!(headers["client-cert"], ":AQID:");
+
+    // RFC 9113 §8.2.2: `te: trailers` is explicitly permitted in HTTP/2.
+    headers.insert("te", HeaderValue::from_static("trailers"));
+    sanitize_h2c_request_headers(&mut headers);
+    assert_eq!(headers["te"], "trailers");
+}

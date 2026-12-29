@@ -327,6 +327,7 @@ fn edge_forwards_verified_identity_without_a_route_transform() {
             &mut ctx,
             &crate::tls::MtlsForwardingPolicy::default(),
             None,
+            None,
         )
         .unwrap();
         assert_eq!(request.headers["x-app-id"], "target:v1");

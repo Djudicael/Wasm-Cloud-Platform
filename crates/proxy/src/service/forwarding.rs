@@ -12,7 +12,7 @@ use pingora_core::upstreams::peer::HttpPeer;
 use pingora_core::Result as PingoraResult;
 use pingora_proxy::Session;
 
-use super::{strip_uri_prefix, RequestCtx, WasmProxy};
+use super::{replace_uri_path_and_query, strip_uri_prefix, RequestCtx, WasmProxy};
 use crate::gateway::path::path_with_query;
 use tracing_opentelemetry::OpenTelemetrySpanExt as _;
 
@@ -85,24 +85,33 @@ fn selection_error(error: super::upstream_selection::SelectionError) -> Box<ping
     }
 }
 
+/// Verified downstream connection metadata used to inject authoritative
+/// `X-Forwarded-Proto`, `X-Forwarded-Host`, `X-Forwarded-For`, and `X-Real-IP`
+/// headers after untrusted caller values have been stripped.
+pub(super) struct DownstreamForwardMeta {
+    pub is_tls: bool,
+    pub client_ip: Option<std::net::IpAddr>,
+    pub forwarded_host: Option<String>,
+}
+
 pub(super) fn upstream_request_filter(
     upstream_request: &mut RequestHeader,
     ctx: &mut RequestCtx,
     mtls_forwarding: &crate::tls::MtlsForwardingPolicy,
     peer_cert: Option<&crate::tls::PeerClientCert>,
+    downstream: Option<&DownstreamForwardMeta>,
 ) -> PingoraResult<()> {
     remove_untrusted_platform_headers(upstream_request);
     upstream_request.remove_header(&mtls_forwarding.cert_header_name);
     upstream_request.remove_header(&mtls_forwarding.verify_header_name);
 
     // Ensure the upstream receives the exact normalized path evaluated by the
-    // router and gateway auth/authz rules (preserving the raw query string).
+    // router and gateway auth/authz rules while preserving the raw query string
+    // as well as any HTTP/2 URI scheme and authority.
     if let Some(ref normalized_path) = ctx.normalized_path {
         let query = upstream_request.uri.query().map(str::to_string);
         let canonical_uri = path_with_query(normalized_path, query.as_deref());
-        if let Ok(parsed) = canonical_uri.parse() {
-            upstream_request.set_uri(parsed);
-        }
+        replace_uri_path_and_query(upstream_request, &canonical_uri);
     }
 
     if let Some(id) = &ctx.app_id {
@@ -124,7 +133,11 @@ pub(super) fn upstream_request_filter(
 
     if ctx.strip_prefix {
         if let Some(ref prefix) = ctx.matched_prefix {
-            let original_uri = upstream_request.uri.to_string();
+            let original_uri = upstream_request
+                .uri
+                .path_and_query()
+                .map(|pq| pq.as_str().to_string())
+                .unwrap_or_else(|| "/".to_string());
             let path = upstream_request.uri.path().to_string();
             let query = upstream_request.uri.query().map(str::to_string);
             if let Some(new_uri) = strip_uri_prefix(&path, query.as_deref(), prefix) {
@@ -134,9 +147,7 @@ pub(super) fn upstream_request_filter(
                 let _ = upstream_request
                     .insert_header("X-Original-Uri", &original_uri)
                     .map(|_| ());
-                if let Ok(parsed) = new_uri.parse() {
-                    upstream_request.set_uri(parsed);
-                }
+                replace_uri_path_and_query(upstream_request, &new_uri);
             }
         }
     }
@@ -154,8 +165,30 @@ pub(super) fn upstream_request_filter(
     // Authentication is independent of whether a route has a transform.
     crate::gateway::identity::write_user_identity_req(upstream_request, ctx.user_identity.as_ref());
 
-    // Defense-in-depth: strip custom mTLS header names again after route
-    // transforms so a transform rule can never spoof a custom cert header.
+    // Defense-in-depth: strip untrusted forwarding and custom mTLS header names
+    // again after route transforms so a transform rule can never spoof them.
+    for header in [
+        "forwarded",
+        "x-forwarded-for",
+        "x-forwarded-host",
+        "x-forwarded-proto",
+        "x-real-ip",
+    ] {
+        upstream_request.remove_header(header);
+    }
+    if let Some(meta) = downstream {
+        let proto = if meta.is_tls { "https" } else { "http" };
+        let _ = upstream_request.insert_header("X-Forwarded-Proto", proto);
+        if let Some(ref host) = meta.forwarded_host {
+            let _ = upstream_request.insert_header("X-Forwarded-Host", host.as_str());
+        }
+        if let Some(ip) = meta.client_ip {
+            let ip_str = ip.to_string();
+            let _ = upstream_request.insert_header("X-Forwarded-For", ip_str.as_str());
+            let _ = upstream_request.insert_header("X-Real-IP", ip_str.as_str());
+        }
+    }
+
     upstream_request.remove_header(&mtls_forwarding.cert_header_name);
     upstream_request.remove_header(&mtls_forwarding.verify_header_name);
 
@@ -315,7 +348,7 @@ mod admission_error_tests {
         let policy_off =
             crate::tls::MtlsForwardingPolicy::new(false, "x-custom-cert", "x-ssl-client-verify")
                 .unwrap();
-        upstream_request_filter(&mut req, &mut ctx, &policy_off, None).unwrap();
+        upstream_request_filter(&mut req, &mut ctx, &policy_off, None, None).unwrap();
         for stripped in [
             "client-cert",
             "client-cert-chain",
@@ -338,7 +371,7 @@ mod admission_error_tests {
             forward_client_cert_header: true,
             ..Default::default()
         };
-        upstream_request_filter(&mut req, &mut ctx, &policy_on, Some(&peer)).unwrap();
+        upstream_request_filter(&mut req, &mut ctx, &policy_on, Some(&peer), None).unwrap();
         assert!(!req.headers.contains_key("client-cert-chain"));
         let forwarded_cert = req.headers["client-cert"].to_str().unwrap();
         assert_eq!(
@@ -346,5 +379,79 @@ mod admission_error_tests {
             b"real-der-bytes"
         );
         assert_eq!(req.headers["x-ssl-client-verify"], "NONE");
+    }
+
+    #[test]
+    fn h2_uri_scheme_and_authority_preserved_across_normalization_and_strip_prefix() {
+        let mut ctx = RequestCtx {
+            app_id: Some(common::types::AppId("agents/oidc-hub:v1".into())),
+            upstream_addr: None,
+            start: std::time::Instant::now(),
+            strip_prefix: true,
+            matched_prefix: Some("/api".into()),
+            normalized_path: Some("/api/token".into()),
+            body_bytes_received: 0,
+            trace_id: None,
+            request_span: tracing::Span::none(),
+            route_config: None,
+            circuit_admission: None,
+            circuit_response_status: None,
+            user_identity: None,
+        };
+
+        // Simulate an HTTP/2 downstream request: URI has scheme+authority, NO Host header.
+        let mut req =
+            RequestHeader::build(http::Method::POST, b"/api/foo/../token?a=1", None).unwrap();
+        req.set_version(http::Version::HTTP_2);
+        req.set_uri(
+            "https://hub.example.com:8443/api/foo/../token?a=1"
+                .parse()
+                .unwrap(),
+        );
+        assert!(req.headers.get(http::header::HOST).is_none());
+
+        upstream_request_filter(
+            &mut req,
+            &mut ctx,
+            &crate::tls::MtlsForwardingPolicy::default(),
+            None,
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(req.uri.scheme_str(), Some("https"));
+        assert_eq!(
+            req.uri.authority().map(|a| a.as_str()),
+            Some("hub.example.com:8443")
+        );
+        assert_eq!(
+            req.uri.path_and_query().map(|pq| pq.as_str()),
+            Some("/token?a=1")
+        );
+        assert_eq!(req.headers["x-forwarded-prefix"], "/api");
+        assert_eq!(req.headers["x-original-uri"], "/api/token?a=1");
+
+        // Exact prefix match (/api -> /) must still preserve scheme and authority.
+        ctx.normalized_path = Some("/api".into());
+        let mut exact_req = RequestHeader::build(http::Method::GET, b"/api?x=1", None).unwrap();
+        exact_req.set_version(http::Version::HTTP_2);
+        exact_req.set_uri("https://hub.example.com/api?x=1".parse().unwrap());
+        upstream_request_filter(
+            &mut exact_req,
+            &mut ctx,
+            &crate::tls::MtlsForwardingPolicy::default(),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(exact_req.uri.scheme_str(), Some("https"));
+        assert_eq!(
+            exact_req.uri.authority().map(|a| a.as_str()),
+            Some("hub.example.com")
+        );
+        assert_eq!(
+            exact_req.uri.path_and_query().map(|pq| pq.as_str()),
+            Some("/?x=1")
+        );
     }
 }

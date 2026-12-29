@@ -1,4 +1,30 @@
+use pingora::http::RequestHeader;
 use pingora_proxy::Session;
+use std::borrow::Cow;
+
+/// Replace only the path and query of `request.uri` while preserving any
+/// existing `scheme` and `authority` (for example, HTTP/2 `:scheme` /
+/// `:authority` pseudo-headers when `Host` is absent).
+pub(crate) fn replace_uri_path_and_query(request: &mut RequestHeader, path_and_query: &str) {
+    let normalized = if path_and_query.is_empty() {
+        Cow::Borrowed("/")
+    } else if path_and_query.starts_with('?') {
+        Cow::Owned(format!("/{path_and_query}"))
+    } else {
+        Cow::Borrowed(path_and_query)
+    };
+    let Ok(pq) = normalized.parse::<http::uri::PathAndQuery>() else {
+        return;
+    };
+    let mut parts = request.uri.clone().into_parts();
+    parts.path_and_query = Some(pq);
+    if parts.authority.is_some() && parts.scheme.is_none() {
+        parts.scheme = Some(http::uri::Scheme::HTTP);
+    }
+    if let Ok(uri) = http::Uri::from_parts(parts) {
+        request.set_uri(uri);
+    }
+}
 
 pub(super) fn strip_uri_prefix(path: &str, query: Option<&str>, prefix: &str) -> Option<String> {
     let stripped = path.strip_prefix(prefix)?;
@@ -30,8 +56,8 @@ pub(super) fn canonical_host(host: &str) -> &str {
     host
 }
 
-pub(super) fn extract_request_host(session: &Session) -> String {
-    let raw_host = session
+pub(super) fn extract_raw_authority(session: &Session) -> Option<String> {
+    session
         .req_header()
         .headers
         .get("host")
@@ -45,7 +71,9 @@ pub(super) fn extract_request_host(session: &Session) -> String {
                 .authority()
                 .map(|authority| authority.as_str().to_string())
         })
-        .unwrap_or_default();
+}
 
-    canonical_host(&raw_host).to_string()
+pub(super) fn extract_request_host(session: &Session) -> String {
+    let raw_host = extract_raw_authority(session).unwrap_or_default();
+    canonical_host(&raw_host).to_ascii_lowercase()
 }

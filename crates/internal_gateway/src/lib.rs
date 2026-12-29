@@ -542,6 +542,32 @@ async fn forward_with_budget(
     .await
 }
 
+/// Strip HTTP/1.1 connection-specific (hop-by-hop) headers forbidden by
+/// RFC 9113 §8.2.2 before forwarding over an HTTP/2 (`h2c`) connection.
+///
+/// Deliberately does NOT honor arbitrary `Connection` header nominations after
+/// platform identity injection so callers cannot trick the gateway into
+/// stripping `X-Source-*`, `X-User-*`, or `Client-Cert` headers.
+fn sanitize_h2c_request_headers(headers: &mut HeaderMap) {
+    for hop in [
+        "connection",
+        "keep-alive",
+        "proxy-connection",
+        "transfer-encoding",
+        "upgrade",
+    ] {
+        headers.remove(hop);
+    }
+    if let Some(te) = headers.get(http::header::TE) {
+        if !te
+            .to_str()
+            .is_ok_and(|v| v.trim().eq_ignore_ascii_case("trailers"))
+        {
+            headers.remove(http::header::TE);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn forward_with_budget_pooled(
     h2_pool: Option<&H2Pool>,
@@ -558,9 +584,31 @@ async fn forward_with_budget_pooled(
     // headers. It is never reset between phases. The caller can cancel earlier.
     let deadline = tokio::time::Instant::now() + budget;
     tokio::time::timeout_at(deadline, async {
-        let uri: Uri = path_and_query.parse().map_err(|_| StatusCode::BAD_REQUEST)?;
         let real_host = format!("{}:{}", target_app_name, endpoint.addr.port());
-        headers.insert(http::header::HOST, real_host.parse().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?);
+        let uri: Uri = if endpoint.h2c {
+            // RFC 9113 §8.2.2 / §8.3.1: strip hop-by-hop headers and supply
+            // `:scheme` + `:authority` via the HTTP/2 request URI instead of `Host`.
+            sanitize_h2c_request_headers(&mut headers);
+            headers.remove(http::header::HOST);
+            let pq = if path_and_query.is_empty() {
+                "/"
+            } else {
+                path_and_query.as_str()
+            };
+            format!("http://{real_host}{pq}")
+                .parse()
+                .map_err(|_| StatusCode::BAD_REQUEST)?
+        } else {
+            headers.insert(
+                http::header::HOST,
+                real_host
+                    .parse()
+                    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+            );
+            path_and_query
+                .parse()
+                .map_err(|_| StatusCode::BAD_REQUEST)?
+        };
 
         let build_req = |req_body: axum::body::Body| -> Result<Request<axum::body::Body>, StatusCode> {
             let mut req = Request::builder()

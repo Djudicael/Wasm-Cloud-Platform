@@ -66,6 +66,7 @@ pub async fn handle_cors_preflight(
             cors.expose_headers.join(", "),
         );
     }
+    let _ = resp.insert_header("Content-Length", "0");
 
     // Send the preflight response
     session.write_response_header(Box::new(resp), true).await?;

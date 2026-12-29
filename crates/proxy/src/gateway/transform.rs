@@ -20,26 +20,32 @@ pub fn apply_request_transform(
         }
     }
 
-    // Remove headers from route config
+    // Remove headers from route config (never allow stripping Host, which
+    // would break upstream HTTP/1.1 and HTTP/2 authority framing).
     for key in &transform.remove_headers {
         if let Ok(name) = http::header::HeaderName::from_bytes(key.as_bytes()) {
+            if name == http::header::HOST {
+                continue;
+            }
             request.remove_header(&name);
         }
     }
 
-    // Path prefix injection
+    // Path prefix injection (preserving any HTTP/2 scheme and authority)
     if let Some(ref prefix) = transform.path_prefix {
-        let original = request.uri.to_string();
+        let original = request
+            .uri
+            .path_and_query()
+            .map(|pq| pq.as_str())
+            .unwrap_or("/");
         let new_path = format!("{}{}", prefix.trim_end_matches('/'), original);
-        if let Ok(parsed) = new_path.parse() {
-            request.set_uri(parsed);
-        }
+        crate::service::replace_uri_path_and_query(request, &new_path);
     }
 
-    // Strip query parameters
+    // Strip query parameters (preserving any HTTP/2 scheme and authority)
     if !transform.strip_query_params.is_empty() {
-        let original = request.uri.to_string();
-        if let Some((path, query)) = original.split_once('?') {
+        if let Some(query) = request.uri.query() {
+            let path = request.uri.path();
             let remaining: Vec<&str> = query
                 .split('&')
                 .filter(|pair| {
@@ -52,9 +58,7 @@ pub fn apply_request_transform(
             } else {
                 format!("{}?{}", path, remaining.join("&"))
             };
-            if let Ok(parsed) = new_uri.parse() {
-                request.set_uri(parsed);
-            }
+            crate::service::replace_uri_path_and_query(request, &new_uri);
         }
     }
     super::identity::write_user_identity_req(request, user_identity);
@@ -159,5 +163,39 @@ mod tests {
         assert_eq!(req.headers["x-user-id"], "verified-user");
         assert!(!req.headers.contains_key("x-user-roles"));
         assert!(!req.headers.contains_key("x-source-app"));
+    }
+
+    #[test]
+    fn h2_transform_preserves_scheme_authority_and_never_removes_host() {
+        let mut req =
+            RequestHeader::build(http::Method::GET, b"/users?q=rust&drop=1", None).unwrap();
+        req.set_version(http::Version::HTTP_2);
+        req.set_uri(
+            "https://hub.example.com:8443/users?q=rust&drop=1"
+                .parse()
+                .unwrap(),
+        );
+        let _ = req.insert_header("Host", "hub.example.com:8443");
+
+        let transform = RequestTransform {
+            remove_headers: vec!["Host".into(), "X-Drop".into()],
+            path_prefix: Some("/api/v2".into()),
+            strip_query_params: vec!["drop".into()],
+            ..Default::default()
+        };
+        let _ = req.insert_header("X-Drop", "bye");
+        apply_request_transform(&mut req, &transform, None);
+
+        assert_eq!(req.uri.scheme_str(), Some("https"));
+        assert_eq!(
+            req.uri.authority().map(|a| a.as_str()),
+            Some("hub.example.com:8443")
+        );
+        assert_eq!(
+            req.uri.path_and_query().map(|pq| pq.as_str()),
+            Some("/api/v2/users?q=rust")
+        );
+        assert_eq!(req.headers["host"], "hub.example.com:8443");
+        assert!(!req.headers.contains_key("x-drop"));
     }
 }

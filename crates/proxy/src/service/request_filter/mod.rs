@@ -52,8 +52,13 @@ pub(super) async fn request_filter(
     };
     ctx.normalized_path = Some(path.clone());
 
-    if normalized_host.is_empty() || path == "/_platform/health" {
+    if path == "/_platform/health" {
         return Ok(false);
+    }
+    if normalized_host.is_empty() {
+        tracing::warn!(path, "rejecting request without Host or :authority");
+        session.respond_error(400).await?;
+        return Ok(true);
     }
 
     initialize_request_span(session, &normalized_host, &path, ctx);

@@ -81,6 +81,46 @@ mod guest {
                     .and_then(|v| v.to_str().ok())
                     .unwrap_or("none")
                     .into(),
+                "/probe/inspect" => {
+                    let authority = request
+                        .uri()
+                        .authority()
+                        .map(|a| a.as_str())
+                        .unwrap_or("none");
+                    let host = request
+                        .headers()
+                        .get("host")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("none");
+                    let path = request
+                        .uri()
+                        .path_and_query()
+                        .map(|pq| pq.as_str())
+                        .unwrap_or("/");
+                    let client_cert = request
+                        .headers()
+                        .get("client-cert")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("none");
+                    let client_cert_chain = request
+                        .headers()
+                        .get("client-cert-chain")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("none");
+                    let ssl_verify = request
+                        .headers()
+                        .get("x-ssl-client-verify")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("none");
+                    let app_id = request
+                        .headers()
+                        .get("x-app-id")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("none");
+                    format!(
+                        "authority={authority}\nhost={host}\npath={path}\nclient_cert={client_cert}\nclient_cert_chain={client_cert_chain}\nssl_verify={ssl_verify}\napp_id={app_id}"
+                    )
+                }
                 "/probe/once-count" | "/_platform/triggers/once-count" => {
                     let init =
                         *ONCE_INIT.get_or_init(|| INIT_CALLS.fetch_add(1, Ordering::SeqCst) + 1);

@@ -138,7 +138,7 @@ jobs:
           key: ${{ runner.os }}-cargo-gateway-supervisor-${{ hashFiles('**/Cargo.lock') }}
 
       - name: Run proxy gateway integration tests
-        run: cargo test -p proxy --test gateway_integration
+        run: cargo test -p proxy --tests
         timeout-minutes: 10
 
       - name: Run supervisor integration tests

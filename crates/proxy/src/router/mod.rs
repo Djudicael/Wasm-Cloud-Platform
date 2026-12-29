@@ -65,6 +65,7 @@ impl HostRouter {
             path_prefix
         };
 
+        let host = host.to_ascii_lowercase();
         let mut routes = self.routes.write().await;
         let entries = routes.entry(host).or_default();
 
@@ -83,23 +84,24 @@ impl HostRouter {
 
     /// Remove a route by host and path_prefix.
     pub async fn remove_route(&self, host: &str, path_prefix: &str) {
+        let host = host.to_ascii_lowercase();
         let mut routes = self.routes.write().await;
         let path_prefix = if path_prefix.is_empty() {
             "/"
         } else {
             path_prefix
         };
-        if let Some(entries) = routes.get_mut(host) {
+        if let Some(entries) = routes.get_mut(&host) {
             entries.retain(|e| e.path_prefix != path_prefix);
             if entries.is_empty() {
-                routes.remove(host);
+                routes.remove(&host);
             }
         }
     }
 
     /// Remove all routes for a given host.
     pub async fn remove_host(&self, host: &str) {
-        self.routes.write().await.remove(host);
+        self.routes.write().await.remove(&host.to_ascii_lowercase());
     }
 
     /// Resolve a request to its target app by host and path.
@@ -117,10 +119,12 @@ impl HostRouter {
         host: &str,
         normalized_path: &str,
     ) -> Option<ResolvedRoute> {
+        let host_lower = host.to_ascii_lowercase();
         let routes = self.routes.read().await;
 
-        // Try exact host match, then www-stripped
-        let host_candidates = std::iter::once(host).chain(host.strip_prefix("www."));
+        // Try exact host match, then www-stripped (RFC 9110 §7.2 case-insensitive DNS host)
+        let host_candidates =
+            std::iter::once(host_lower.as_str()).chain(host_lower.strip_prefix("www."));
 
         for h in host_candidates {
             if let Some(entries) = routes.get(h) {
@@ -153,7 +157,7 @@ impl HostRouter {
                     } else {
                         r.path_prefix
                     };
-                    let entries = map.entry(r.host).or_default();
+                    let entries = map.entry(r.host.to_ascii_lowercase()).or_default();
                     entries.push(RouteEntry {
                         app_id: r.app_id,
                         path_prefix: prefix,
@@ -418,5 +422,39 @@ mod tests {
 
         let r = router.resolve("app.com", "/anything").await.unwrap();
         assert_eq!(r.app_id.0, "root:v1");
+    }
+
+    #[tokio::test]
+    async fn host_routing_is_case_insensitive_per_rfc_9110() {
+        let router = HostRouter::default();
+        router
+            .add_route(
+                "Hub.Example.COM".to_string(),
+                "/".to_string(),
+                AppId("hub:v1".to_string()),
+                false,
+            )
+            .await;
+
+        assert_eq!(
+            router
+                .resolve("hub.example.com", "/")
+                .await
+                .unwrap()
+                .app_id
+                .0,
+            "hub:v1"
+        );
+        assert_eq!(
+            router
+                .resolve("WWW.HUB.EXAMPLE.COM", "/")
+                .await
+                .unwrap()
+                .app_id
+                .0,
+            "hub:v1"
+        );
+        router.remove_route("HUB.example.com", "/").await;
+        assert!(router.resolve("hub.example.com", "/").await.is_none());
     }
 }

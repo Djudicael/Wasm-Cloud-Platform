@@ -44,3 +44,7 @@ tower = "0.5.3"
 e2e = { version = "0.1.9", path = "../e2e" }
 pkcs8 = "0.11.0"
 tokio-rustls = "0.26.6"
+hyper = { version = "1.13.1", features = ["client", "server", "http1", "http2"] }
+hyper-util = { version = "0.1.22", features = ["http1", "http2", "tokio"] }
+http-body-util = "0.1.5"
+bytes = "1.12.2"
