@@ -7,6 +7,7 @@ pub mod distributed_limiter;
 pub mod errors;
 pub mod identity;
 pub mod metrics;
+pub mod mtls;
 pub mod oidc;
 pub mod path;
 pub mod transform;
@@ -170,21 +171,45 @@ impl Gateway {
             .await
     }
 
-    /// Authenticate a request with a specific auth policy.
+    /// Authenticate a request with a specific auth policy, automatically enforcing
+    /// RFC 8705 §3 `cnf["x5t#S256"]` confirmation against the TLS peer certificate
+    /// when the JWT is certificate-bound.
     pub async fn authenticate_with_policy(
         &self,
         session: &pingora_proxy::Session,
         policy: &config::AuthPolicy,
     ) -> Result<oidc::UserIdentity, GatewayError> {
-        self.authenticate_header_map_with_policy(&session.req_header().headers, policy)
-            .await
+        let peer_x5t_s256 = session
+            .digest()
+            .and_then(|d| d.ssl_digest.as_ref())
+            .and_then(|ssl| ssl.extension.get::<crate::tls::PeerClientCert>())
+            .map(crate::tls::PeerClientCert::x5t_s256);
+        self.authenticate_header_map_with_policy_and_mtls(
+            &session.req_header().headers,
+            policy,
+            peer_x5t_s256,
+        )
+        .await
     }
 
-    /// Authenticate request headers with a specific auth policy.
+    /// Authenticate request headers with a specific auth policy (without mTLS peer cert).
+    /// Certificate-bound JWTs (`cnf.x5t#S256`) fail closed with 401 when no peer cert is bound.
     pub async fn authenticate_header_map_with_policy(
         &self,
         headers: &http::HeaderMap,
         policy: &config::AuthPolicy,
+    ) -> Result<oidc::UserIdentity, GatewayError> {
+        self.authenticate_header_map_with_policy_and_mtls(headers, policy, None)
+            .await
+    }
+
+    /// Authenticate request headers with a specific auth policy and optional mTLS
+    /// client certificate thumbprint (`x5t#S256`) for RFC 8705 §3 enforcement.
+    pub async fn authenticate_header_map_with_policy_and_mtls(
+        &self,
+        headers: &http::HeaderMap,
+        policy: &config::AuthPolicy,
+        peer_x5t_s256: Option<&str>,
     ) -> Result<oidc::UserIdentity, GatewayError> {
         // For None policy, return an anonymous identity instead of an error
         if *policy == config::AuthPolicy::None {
@@ -204,7 +229,10 @@ impl Gateway {
                 "missing Authorization header".to_string(),
             ))?;
 
-        provider.validate_token(token).await
+        let identity = provider.validate_token(token).await?;
+        mtls::verify_jwt_cnf_thumbprint(&identity.raw_claims, peer_x5t_s256)
+            .map_err(|err| GatewayError::Auth(err.to_string()))?;
+        Ok(identity)
     }
 
     /// Check if the circuit breaker is open for an app.

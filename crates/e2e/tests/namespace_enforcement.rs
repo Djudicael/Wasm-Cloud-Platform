@@ -245,6 +245,7 @@ async fn test_internal_gateway_rate_limiting() {
                 burst_capacity: 1,
                 distributed: false,
             }),
+            mtls: None,
         }],
         ..Default::default()
     };

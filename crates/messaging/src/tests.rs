@@ -605,6 +605,7 @@ mod test_helpers {
                 auth: EndpointAuth::None,
                 required_scopes: vec![],
                 rate_limit: None,
+                mtls: None,
             }],
             ..Default::default()
         };

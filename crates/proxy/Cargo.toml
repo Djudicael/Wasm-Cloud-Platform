@@ -31,11 +31,16 @@ jsonwebtoken = { workspace = true }
 async-nats = { workspace = true }
 http = "1.6.0"
 sha2 = { workspace = true }
+subtle = { workspace = true }
 rustls = { workspace = true }
+aws-lc-rs = { workspace = true }
+base64 = "0.23.1"
+rustls-pemfile = "2.2.0"
+rustls-webpki = "0.103.17"
+x509-parser = "0.18.1"
 
 [dev-dependencies]
 tower = "0.5.3"
 e2e = { version = "0.1.0", path = "../e2e" }
-aws-lc-rs = { workspace = true }
-base64 = "0.23.1"
 pkcs8 = "0.11.0"
+tokio-rustls = "0.26.6"

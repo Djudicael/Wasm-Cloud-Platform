@@ -56,6 +56,7 @@ pub(super) struct Context {
     pub env: Arc<Vec<(String, String)>>,
     pub socket_check: Option<SocketAddrCheckFn>,
     pub counters: Arc<PolicyCounters>,
+    pub outbound_mtls: Option<Arc<http_policy::OutboundMtlsClient>>,
     pub port: u16,
     pub limits: Vec<Arc<Semaphore>>,
 }
@@ -112,6 +113,7 @@ async fn execute(
         context.port,
         context.socket_check.clone(),
         Some(context.counters.clone()),
+        context.outbound_mtls.clone(),
     )
     .map_err(|e| e.to_string())?;
     let mut store = Store::new(&context.engine, state);
@@ -209,6 +211,7 @@ pub(super) struct P3Context {
     pub env: Arc<Vec<(String, String)>>,
     pub socket_check: Option<SocketAddrCheckFn>,
     pub counters: Arc<PolicyCounters>,
+    pub outbound_mtls: Option<Arc<http_policy::OutboundMtlsClient>>,
     pub port: u16,
     pub warm_pool: Arc<std::sync::Mutex<std::collections::VecDeque<p3::WarmP3Slot>>>,
     pub warm_pool_cfg: P3WarmPoolConfig,
@@ -284,6 +287,7 @@ async fn execute_p3(
                 context.port,
                 context.socket_check.clone(),
                 Some(context.counters.clone()),
+                context.outbound_mtls.clone(),
             )
             .map_err(|e| e.to_string())?;
             let mut store = Store::new(&context.engine, state);

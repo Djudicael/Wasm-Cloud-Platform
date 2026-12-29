@@ -78,6 +78,22 @@ pub(crate) fn merge_config(base: NodeConfig, overlay: NodeConfig) -> NodeConfig 
             https_port: overlay.proxy.https_port,
             tls_cert: overlay.proxy.tls_cert.or(base.proxy.tls_cert),
             tls_key: overlay.proxy.tls_key.or(base.proxy.tls_key),
+            client_ca_cert: overlay.proxy.client_ca_cert.or(base.proxy.client_ca_cert),
+            client_auth: overlay.proxy.client_auth,
+            forward_client_cert_header: overlay.proxy.forward_client_cert_header,
+            cert_header_name: overlay.proxy.cert_header_name,
+            verify_header_name: overlay.proxy.verify_header_name,
+            mtls_bind: overlay.proxy.mtls_bind,
+            mtls_port: overlay.proxy.mtls_port,
+            mtls_tls_cert: overlay.proxy.mtls_tls_cert.or(base.proxy.mtls_tls_cert),
+            mtls_tls_key: overlay.proxy.mtls_tls_key.or(base.proxy.mtls_tls_key),
+            mtls_client_ca_cert: overlay
+                .proxy
+                .mtls_client_ca_cert
+                .or(base.proxy.mtls_client_ca_cert),
+            mtls_client_auth: overlay.proxy.mtls_client_auth,
+            mtls_forward_client_cert_header: overlay.proxy.mtls_forward_client_cert_header,
+            workload_trust_domain: overlay.proxy.workload_trust_domain,
         },
         admin: AdminSection {
             port: overlay.admin.port,
@@ -457,6 +473,59 @@ pub(crate) fn apply_env_overrides(mut config: NodeConfig) -> NodeConfig {
     if let Ok(v) = std::env::var("WASM_NODE_PROXY_TLS_KEY") {
         config.proxy.tls_key = Some(v);
     }
+    if let Ok(v) = std::env::var("WASM_NODE_PROXY_CLIENT_CA_CERT") {
+        config.proxy.client_ca_cert = Some(v);
+    }
+    if let Ok(v) = std::env::var("WASM_NODE_PROXY_CLIENT_AUTH") {
+        if let Some(mode) = common::config::ClientAuthMode::parse_str(&v) {
+            config.proxy.client_auth = mode;
+        } else {
+            tracing::warn!(value = %v, "ignoring invalid WASM_NODE_PROXY_CLIENT_AUTH");
+        }
+    }
+    if let Ok(v) = std::env::var("WASM_NODE_PROXY_FORWARD_CLIENT_CERT_HEADER") {
+        if let Ok(enabled) = v.parse() {
+            config.proxy.forward_client_cert_header = enabled;
+        }
+    }
+    if let Ok(v) = std::env::var("WASM_NODE_PROXY_CERT_HEADER_NAME") {
+        config.proxy.cert_header_name = v;
+    }
+    if let Ok(v) = std::env::var("WASM_NODE_PROXY_VERIFY_HEADER_NAME") {
+        config.proxy.verify_header_name = v;
+    }
+    if let Ok(v) = std::env::var("WASM_NODE_PROXY_MTLS_BIND") {
+        config.proxy.mtls_bind = v;
+    }
+    if let Ok(v) = std::env::var("WASM_NODE_PROXY_MTLS_PORT") {
+        if let Ok(port) = v.parse() {
+            config.proxy.mtls_port = port;
+        }
+    }
+    if let Ok(v) = std::env::var("WASM_NODE_PROXY_MTLS_TLS_CERT") {
+        config.proxy.mtls_tls_cert = Some(v);
+    }
+    if let Ok(v) = std::env::var("WASM_NODE_PROXY_MTLS_TLS_KEY") {
+        config.proxy.mtls_tls_key = Some(v);
+    }
+    if let Ok(v) = std::env::var("WASM_NODE_PROXY_MTLS_CLIENT_CA_CERT") {
+        config.proxy.mtls_client_ca_cert = Some(v);
+    }
+    if let Ok(v) = std::env::var("WASM_NODE_PROXY_MTLS_CLIENT_AUTH") {
+        if let Some(mode) = common::config::ClientAuthMode::parse_str(&v) {
+            config.proxy.mtls_client_auth = mode;
+        } else {
+            tracing::warn!(value = %v, "ignoring invalid WASM_NODE_PROXY_MTLS_CLIENT_AUTH");
+        }
+    }
+    if let Ok(v) = std::env::var("WASM_NODE_PROXY_MTLS_FORWARD_CLIENT_CERT_HEADER") {
+        if let Ok(enabled) = v.parse() {
+            config.proxy.mtls_forward_client_cert_header = enabled;
+        }
+    }
+    if let Ok(v) = std::env::var("WASM_NODE_PROXY_WORKLOAD_TRUST_DOMAIN") {
+        config.proxy.workload_trust_domain = v;
+    }
     if let Ok(v) = std::env::var("WASM_NODE_ADMIN_PORT") {
         if let Ok(port) = v.parse() {
             config.admin.port = port;
@@ -681,6 +750,45 @@ pub(crate) fn apply_cli_overrides(mut config: NodeConfig, cli: &CliOverrides) ->
     }
     if let Some(v) = &cli.tls_key {
         config.proxy.tls_key = Some(v.clone());
+    }
+    if let Some(v) = &cli.proxy_client_ca_cert {
+        config.proxy.client_ca_cert = Some(v.clone());
+    }
+    if let Some(v) = cli.proxy_client_auth {
+        config.proxy.client_auth = v;
+    }
+    if let Some(v) = cli.proxy_forward_client_cert_header {
+        config.proxy.forward_client_cert_header = v;
+    }
+    if let Some(v) = &cli.proxy_cert_header_name {
+        config.proxy.cert_header_name = v.clone();
+    }
+    if let Some(v) = &cli.proxy_verify_header_name {
+        config.proxy.verify_header_name = v.clone();
+    }
+    if let Some(v) = &cli.proxy_mtls_bind {
+        config.proxy.mtls_bind = v.clone();
+    }
+    if let Some(v) = cli.proxy_mtls_port {
+        config.proxy.mtls_port = v;
+    }
+    if let Some(v) = &cli.proxy_mtls_tls_cert {
+        config.proxy.mtls_tls_cert = Some(v.clone());
+    }
+    if let Some(v) = &cli.proxy_mtls_tls_key {
+        config.proxy.mtls_tls_key = Some(v.clone());
+    }
+    if let Some(v) = &cli.proxy_mtls_client_ca_cert {
+        config.proxy.mtls_client_ca_cert = Some(v.clone());
+    }
+    if let Some(v) = cli.proxy_mtls_client_auth {
+        config.proxy.mtls_client_auth = v;
+    }
+    if let Some(v) = cli.proxy_mtls_forward_client_cert_header {
+        config.proxy.mtls_forward_client_cert_header = v;
+    }
+    if let Some(v) = &cli.proxy_workload_trust_domain {
+        config.proxy.workload_trust_domain = v.clone();
     }
     if let Some(v) = cli.admin_port {
         config.admin.port = v;

@@ -408,6 +408,123 @@ pub(crate) fn validate_config(config: &NodeConfig) -> Result<(), PlatformError> 
     if config.proxy.https_port > 0 && config.proxy.tls_cert.is_none() {
         errors.push("https_port requires tls_cert and tls_key".to_string());
     }
+    if config.proxy.mtls_tls_cert.is_some() != config.proxy.mtls_tls_key.is_some() {
+        errors.push(
+            "proxy.mtls_tls_cert and proxy.mtls_tls_key must both be set or both be unset"
+                .to_string(),
+        );
+    }
+    for (label, value) in [
+        (
+            "proxy.client_ca_cert",
+            config.proxy.client_ca_cert.as_deref(),
+        ),
+        (
+            "proxy.mtls_client_ca_cert",
+            config.proxy.mtls_client_ca_cert.as_deref(),
+        ),
+        ("proxy.mtls_tls_cert", config.proxy.mtls_tls_cert.as_deref()),
+        ("proxy.mtls_tls_key", config.proxy.mtls_tls_key.as_deref()),
+    ] {
+        if value.is_some_and(|path| path.trim().is_empty()) {
+            errors.push(format!("{label} must not be empty when configured"));
+        }
+    }
+    for (label, name) in [
+        (
+            "proxy.cert_header_name",
+            config.proxy.cert_header_name.as_str(),
+        ),
+        (
+            "proxy.verify_header_name",
+            config.proxy.verify_header_name.as_str(),
+        ),
+    ] {
+        let valid_header = !name.is_empty()
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'));
+        if !valid_header {
+            errors.push(format!("{label} must be a valid HTTP header name"));
+        }
+    }
+    match config.proxy.client_auth {
+        common::config::ClientAuthMode::None => {}
+        common::config::ClientAuthMode::Optional | common::config::ClientAuthMode::Required => {
+            if config.proxy.https_port == 0 {
+                errors.push("proxy.client_auth requires proxy.https_port > 0".to_string());
+            }
+            if config.proxy.client_ca_cert.is_none() {
+                errors.push(
+                    "proxy.client_auth = optional|required requires proxy.client_ca_cert"
+                        .to_string(),
+                );
+            }
+        }
+        common::config::ClientAuthMode::OptionalUnverified => {
+            if config.proxy.https_port == 0 {
+                errors.push("proxy.client_auth requires proxy.https_port > 0".to_string());
+            }
+        }
+    }
+    if config.proxy.mtls_port > 0 {
+        validate_bind_address("proxy.mtls_bind", &config.proxy.mtls_bind, &mut errors);
+        if config.proxy.mtls_port == config.proxy.http_port {
+            errors.push("proxy.mtls_port must differ from proxy.http_port".to_string());
+        }
+        if config.proxy.https_port > 0 && config.proxy.mtls_port == config.proxy.https_port {
+            errors.push("proxy.mtls_port must differ from proxy.https_port".to_string());
+        }
+        let has_mtls_server_tls = (config.proxy.mtls_tls_cert.is_some()
+            && config.proxy.mtls_tls_key.is_some())
+            || (config.proxy.tls_cert.is_some() && config.proxy.tls_key.is_some());
+        if !has_mtls_server_tls {
+            errors.push(
+                "proxy.mtls_port requires proxy.mtls_tls_cert/mtls_tls_key or proxy.tls_cert/tls_key"
+                    .to_string(),
+            );
+        }
+        let effective_ca = config
+            .proxy
+            .mtls_client_ca_cert
+            .as_deref()
+            .or(config.proxy.client_ca_cert.as_deref());
+        match config.proxy.mtls_client_auth {
+            common::config::ClientAuthMode::None => {
+                errors.push("proxy.mtls_port requires proxy.mtls_client_auth != none".to_string());
+            }
+            common::config::ClientAuthMode::Optional | common::config::ClientAuthMode::Required => {
+                if effective_ca.is_none() {
+                    errors.push(
+                        "proxy.mtls_client_auth = optional|required requires proxy.mtls_client_ca_cert or proxy.client_ca_cert"
+                            .to_string(),
+                    );
+                }
+            }
+            common::config::ClientAuthMode::OptionalUnverified => {}
+        }
+    }
+
+    if config.proxy.workload_trust_domain.trim().is_empty()
+        || !config
+            .proxy
+            .workload_trust_domain
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+    {
+        errors.push(
+            "proxy.workload_trust_domain must be a non-empty valid SPIFFE trust domain".to_string(),
+        );
+    }
+    if let Some(oidc) = config.gateway.oidc.as_ref() {
+        if oidc
+            .ca_cert
+            .as_deref()
+            .is_some_and(|path| path.trim().is_empty())
+        {
+            errors.push("gateway.oidc.ca_cert must not be empty when configured".to_string());
+        }
+    }
 
     if config.admin.tls_cert.is_some() != config.admin.tls_key.is_some() {
         errors

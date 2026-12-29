@@ -1272,6 +1272,29 @@ async fn async_main() -> anyhow::Result<()> {
         return Ok(());
     }
 
+    let proxy_client_auth = args
+        .proxy_client_auth
+        .as_deref()
+        .map(|raw| {
+            common::config::ClientAuthMode::parse_str(raw).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "invalid --proxy-client-auth '{raw}'; expected none|optional|required|optional_unverified"
+                )
+            })
+        })
+        .transpose()?;
+    let proxy_mtls_client_auth = args
+        .proxy_mtls_client_auth
+        .as_deref()
+        .map(|raw| {
+            common::config::ClientAuthMode::parse_str(raw).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "invalid --proxy-mtls-client-auth '{raw}'; expected none|optional|required|optional_unverified"
+                )
+            })
+        })
+        .transpose()?;
+
     // Convert CLI args to overrides for the config system
     let has_config_file = args.config.is_some();
     let cli_overrides = CliOverrides {
@@ -1289,6 +1312,19 @@ async fn async_main() -> anyhow::Result<()> {
         https_port: Some(args.proxy_https_port),
         tls_cert: args.tls_cert.clone(),
         tls_key: args.tls_key.clone(),
+        proxy_client_ca_cert: args.proxy_client_ca_cert.clone(),
+        proxy_client_auth,
+        proxy_forward_client_cert_header: args.proxy_forward_client_cert_header,
+        proxy_cert_header_name: args.proxy_cert_header_name.clone(),
+        proxy_verify_header_name: args.proxy_verify_header_name.clone(),
+        proxy_mtls_bind: args.proxy_mtls_bind.clone(),
+        proxy_mtls_port: args.proxy_mtls_port,
+        proxy_mtls_tls_cert: args.proxy_mtls_tls_cert.clone(),
+        proxy_mtls_tls_key: args.proxy_mtls_tls_key.clone(),
+        proxy_mtls_client_ca_cert: args.proxy_mtls_client_ca_cert.clone(),
+        proxy_mtls_client_auth,
+        proxy_mtls_forward_client_cert_header: args.proxy_mtls_forward_client_cert_header,
+        proxy_workload_trust_domain: args.proxy_workload_trust_domain.clone(),
         admin_port: Some(args.admin_port),
         artifact_port: Some(args.artifact_port),
         deploy_ingress_port: Some(args.deploy_ingress_port),
@@ -1366,6 +1402,35 @@ async fn async_main() -> anyhow::Result<()> {
         config.proxy.tls_key.as_deref(),
     )
     .await?;
+    validate_tls_material(
+        "proxy mTLS",
+        config.proxy.mtls_tls_cert.as_deref(),
+        config.proxy.mtls_tls_key.as_deref(),
+    )
+    .await?;
+    for (label, ca_path) in [
+        (
+            "proxy.client_ca_cert",
+            config.proxy.client_ca_cert.as_deref(),
+        ),
+        (
+            "proxy.mtls_client_ca_cert",
+            config.proxy.mtls_client_ca_cert.as_deref(),
+        ),
+        (
+            "gateway.oidc.ca_cert",
+            config
+                .gateway
+                .oidc
+                .as_ref()
+                .and_then(|o| o.ca_cert.as_deref()),
+        ),
+    ] {
+        if let Some(path) = ca_path {
+            proxy::tls::load_ca_root_store(std::path::Path::new(path))
+                .map_err(|e| anyhow::anyhow!("{label} validation failed: {e}"))?;
+        }
+    }
     validate_tls_material(
         "admin, deploy-ingress, and artifact",
         config.admin.tls_cert.as_deref(),
@@ -2186,7 +2251,10 @@ async fn async_main() -> anyhow::Result<()> {
     .with_namespace_map(ebpf_handle.namespace_map.clone())
     .with_ebpf_active(ebpf_handle.is_ebpf_active())
     .with_cold_start(cold_start.clone())
-    .with_rate_limit_metrics(rate_limit_metrics.clone());
+    .with_rate_limit_metrics(rate_limit_metrics.clone())
+    .with_workload_trust_domain(&config.proxy.workload_trust_domain)
+    .map_err(|e| anyhow::anyhow!("invalid proxy.workload_trust_domain: {e}"))?;
+    let workload_identity_ca = internal_gw.workload_identity().clone();
     let ebpf_handle = Arc::new(tokio::sync::Mutex::new(ebpf_handle));
     tokio::spawn(async move {
         if let Err(e) = internal_gw.run().await {
@@ -2197,6 +2265,13 @@ async fn async_main() -> anyhow::Result<()> {
         port = config.ebpf.gateway_port,
         "internal gateway started for East-West traffic"
     );
+
+    let base_mtls_forwarding = proxy::tls::MtlsForwardingPolicy::new(
+        false,
+        &config.proxy.cert_header_name,
+        &config.proxy.verify_header_name,
+    )
+    .map_err(|e| anyhow::anyhow!("invalid proxy mTLS header configuration: {e}"))?;
 
     let wasm_proxy = proxy::service::WasmProxy {
         router: host_router.clone(),
@@ -2209,24 +2284,76 @@ async fn async_main() -> anyhow::Result<()> {
         metrics: Some(rate_limit_metrics),
         gateway: gateway.clone(),
         max_body_size_bytes: 10 * 1024 * 1024, // 10 MB
+        mtls_forwarding: base_mtls_forwarding,
     };
 
-    let tls = match (&config.proxy.tls_cert, &config.proxy.tls_key) {
-        (Some(cert), Some(key)) => Some(proxy::tls::tls_settings(
-            std::path::Path::new(cert),
-            std::path::Path::new(key),
-        )),
-        _ => None,
-    };
+    let mut tls_listeners = Vec::new();
+    if config.proxy.https_port > 0 {
+        if let (Some(cert), Some(key)) = (&config.proxy.tls_cert, &config.proxy.tls_key) {
+            let (cert_path, key_path) =
+                proxy::tls::tls_settings(std::path::Path::new(cert), std::path::Path::new(key));
+            let forwarding = proxy::tls::MtlsForwardingPolicy::new(
+                config.proxy.forward_client_cert_header
+                    && config.proxy.client_auth != common::config::ClientAuthMode::None,
+                &config.proxy.cert_header_name,
+                &config.proxy.verify_header_name,
+            )
+            .map_err(|e| anyhow::anyhow!("invalid HTTPS mTLS header config: {e}"))?;
+            tls_listeners.push(proxy::tls::ProxyTlsListenerConfig {
+                bind_addr: "0.0.0.0".to_string(),
+                port: config.proxy.https_port,
+                cert_path,
+                key_path,
+                client_auth: config.proxy.client_auth,
+                client_ca_cert: config.proxy.client_ca_cert.clone(),
+                forwarding,
+            });
+        }
+    }
+    if config.proxy.mtls_port > 0 {
+        let cert = config
+            .proxy
+            .mtls_tls_cert
+            .as_deref()
+            .or(config.proxy.tls_cert.as_deref())
+            .ok_or_else(|| anyhow::anyhow!("proxy.mtls_port requires server TLS cert"))?;
+        let key = config
+            .proxy
+            .mtls_tls_key
+            .as_deref()
+            .or(config.proxy.tls_key.as_deref())
+            .ok_or_else(|| anyhow::anyhow!("proxy.mtls_port requires server TLS key"))?;
+        let (cert_path, key_path) =
+            proxy::tls::tls_settings(std::path::Path::new(cert), std::path::Path::new(key));
+        let forwarding = proxy::tls::MtlsForwardingPolicy::new(
+            config.proxy.mtls_forward_client_cert_header,
+            &config.proxy.cert_header_name,
+            &config.proxy.verify_header_name,
+        )
+        .map_err(|e| anyhow::anyhow!("invalid dedicated mTLS header config: {e}"))?;
+        tls_listeners.push(proxy::tls::ProxyTlsListenerConfig {
+            bind_addr: config.proxy.mtls_bind.clone(),
+            port: config.proxy.mtls_port,
+            cert_path,
+            key_path,
+            client_auth: config.proxy.mtls_client_auth,
+            client_ca_cert: config
+                .proxy
+                .mtls_client_ca_cert
+                .clone()
+                .or_else(|| config.proxy.client_ca_cert.clone()),
+            forwarding,
+        });
+    }
 
     let proxy_timeouts = proxy::config::ProxyTimeouts::default();
-    let proxy_server = proxy::ProxyServer::build(
+    let (proxy_server, mtls_ca_reloaders) = proxy::ProxyServer::build_with_tls_listeners(
         wasm_proxy,
         config.proxy.http_port,
-        Some(config.proxy.https_port).filter(|&p| p > 0),
-        tls,
+        tls_listeners,
         proxy_timeouts,
-    );
+    )
+    .map_err(|e| anyhow::anyhow!("failed to configure proxy TLS/mTLS listeners: {e}"))?;
 
     // Admin API with pgBouncer status endpoint and Prometheus metrics
     let pgbouncer_check_addr = config.database.pgbouncer_addr.clone();
@@ -2842,6 +2969,21 @@ async fn async_main() -> anyhow::Result<()> {
             }),
         )
         // -- Gateway Configuration Endpoints -----------------------------
+        .route(
+            "/admin/mtls/workload-ca",
+            axum::routing::get({
+                let ca = workload_identity_ca.clone();
+                move || {
+                    let ca = ca.clone();
+                    async move {
+                        axum::Json(serde_json::json!({
+                            "trust_domain": ca.trust_domain(),
+                            "ca_cert_pem": ca.ca_cert_pem(),
+                        }))
+                    }
+                }
+            }),
+        )
         .route(
             "/admin/gateway",
             axum::routing::get({
@@ -3999,7 +4141,11 @@ async fn async_main() -> anyhow::Result<()> {
     // SIGHUP, the node reads the updated file and applies the new tokens
     // immediately. Old tokens are invalidated as soon as the new config
     // is loaded into the RwLock.
-    setup_sighup_handler(auth_config_shared.clone(), args.config.clone());
+    setup_sighup_handler(
+        auth_config_shared.clone(),
+        args.config.clone(),
+        mtls_ca_reloaders,
+    );
 
     // -- Periodic Rate Limiter Pruning ----------------------------------
     // Prune stale IP buckets every 60 seconds to prevent memory leaks

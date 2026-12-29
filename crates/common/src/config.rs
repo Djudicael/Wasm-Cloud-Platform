@@ -169,6 +169,36 @@ impl Default for NatsSection {
     }
 }
 
+/// Client certificate authentication policy for TLS proxy listeners (RFC 8705 / RFC 9440).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ClientAuthMode {
+    /// Do not request a client certificate during TLS handshake.
+    #[default]
+    None,
+    /// Request a client certificate; if presented, it MUST chain to `client_ca_cert`.
+    Optional,
+    /// Require a client certificate chaining to `client_ca_cert` (`tls_client_auth`).
+    Required,
+    /// Request a client certificate and verify X.509 syntax, validity window, and TLS
+    /// private-key proof-of-possession, allowing self-signed certificates
+    /// (`self_signed_tls_client_auth`). Certificates chaining to `client_ca_cert`
+    /// receive `X-Ssl-Client-Verify: SUCCESS`; others receive `NONE`.
+    OptionalUnverified,
+}
+
+impl ClientAuthMode {
+    pub fn parse_str(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "none" => Some(Self::None),
+            "optional" => Some(Self::Optional),
+            "required" => Some(Self::Required),
+            "optional_unverified" | "optional-unverified" => Some(Self::OptionalUnverified),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProxySection {
     #[serde(default = "default_http_port")]
@@ -179,6 +209,48 @@ pub struct ProxySection {
     pub tls_cert: Option<String>,
     #[serde(default)]
     pub tls_key: Option<String>,
+    /// Optional PEM CA bundle path for verifying client certificates on HTTPS/mTLS listeners.
+    #[serde(default)]
+    pub client_ca_cert: Option<String>,
+    /// Client certificate authentication mode on the primary `https_port` listener.
+    #[serde(default)]
+    pub client_auth: ClientAuthMode,
+    /// Forward the RFC 9440 `Client-Cert` and `X-Ssl-Client-Verify` headers from
+    /// the primary `https_port` listener (defaults to `false`).
+    #[serde(default)]
+    pub forward_client_cert_header: bool,
+    /// Header name used to forward the RFC 9440 client leaf certificate (default: `client-cert`).
+    #[serde(default = "default_cert_header_name")]
+    pub cert_header_name: String,
+    /// Header name used to forward client verification status (default: `x-ssl-client-verify`).
+    #[serde(default = "default_verify_header_name")]
+    pub verify_header_name: String,
+    /// Bind address for the optional dedicated mTLS listener (RFC 8705 §5 `mtls_endpoint_aliases`).
+    #[serde(default = "default_mtls_bind")]
+    pub mtls_bind: String,
+    /// Dedicated mTLS listener port (`0` disables the dedicated mTLS listener).
+    #[serde(default)]
+    pub mtls_port: u16,
+    /// Optional server certificate PEM path for the dedicated mTLS listener (defaults to `tls_cert`).
+    #[serde(default)]
+    pub mtls_tls_cert: Option<String>,
+    /// Optional server private key PEM path for the dedicated mTLS listener (defaults to `tls_key`).
+    #[serde(default)]
+    pub mtls_tls_key: Option<String>,
+    /// Optional PEM CA bundle path for the dedicated mTLS listener (defaults to `client_ca_cert`).
+    #[serde(default)]
+    pub mtls_client_ca_cert: Option<String>,
+    /// Client authentication mode on the dedicated mTLS listener (default: `required`).
+    #[serde(default = "default_mtls_client_auth")]
+    pub mtls_client_auth: ClientAuthMode,
+    /// Forward RFC 9440 `Client-Cert` and `X-Ssl-Client-Verify` headers on the dedicated mTLS
+    /// listener (defaults to `true`).
+    #[serde(default = "default_true")]
+    pub mtls_forward_client_cert_header: bool,
+    /// SPIFFE trust domain used by `internal_gateway` when minting host-managed
+    /// X.509 workload certificates (`spiffe://<trust_domain>/ns/<ns>/app/<name>:<ver>`).
+    #[serde(default = "default_workload_trust_domain")]
+    pub workload_trust_domain: String,
 }
 
 fn default_http_port() -> u16 {
@@ -189,6 +261,26 @@ fn default_https_port() -> u16 {
     0
 }
 
+fn default_cert_header_name() -> String {
+    "client-cert".to_string()
+}
+
+fn default_verify_header_name() -> String {
+    "x-ssl-client-verify".to_string()
+}
+
+fn default_mtls_bind() -> String {
+    "0.0.0.0".to_string()
+}
+
+fn default_mtls_client_auth() -> ClientAuthMode {
+    ClientAuthMode::Required
+}
+
+fn default_workload_trust_domain() -> String {
+    "cluster.local".to_string()
+}
+
 impl Default for ProxySection {
     fn default() -> Self {
         ProxySection {
@@ -196,6 +288,19 @@ impl Default for ProxySection {
             https_port: default_https_port(),
             tls_cert: None,
             tls_key: None,
+            client_ca_cert: None,
+            client_auth: ClientAuthMode::None,
+            forward_client_cert_header: false,
+            cert_header_name: default_cert_header_name(),
+            verify_header_name: default_verify_header_name(),
+            mtls_bind: default_mtls_bind(),
+            mtls_port: 0,
+            mtls_tls_cert: None,
+            mtls_tls_key: None,
+            mtls_client_ca_cert: None,
+            mtls_client_auth: default_mtls_client_auth(),
+            mtls_forward_client_cert_header: true,
+            workload_trust_domain: default_workload_trust_domain(),
         }
     }
 }

@@ -50,10 +50,17 @@ fn validate_oidc_url(raw: &str, label: &str) -> Result<reqwest::Url, GatewayErro
     }
 }
 
+/// Cached JWK decoding key paired with its strictly allowed asymmetric algorithms.
+/// Prevents algorithm-confusion attacks (e.g. HS256 using an RSA/EC public key).
+struct CachedJwk {
+    key: jsonwebtoken::DecodingKey,
+    allowed_algs: Vec<jsonwebtoken::Algorithm>,
+}
+
 /// Cached JWKS with the last fetch time.
 struct JwksCache {
-    /// Map from key ID (kid) to the decoded public key.
-    keys: HashMap<String, jsonwebtoken::DecodingKey>,
+    /// Map from key ID (kid) to the decoded public key and allowed algorithms.
+    keys: HashMap<String, CachedJwk>,
 
     /// When the JWKS was last fetched.
     fetched_at: Instant,
@@ -74,8 +81,114 @@ struct JsonWebKeySet {
 struct JsonWebKey {
     kid: Option<String>,
     kty: Option<String>,
+    #[serde(rename = "use")]
+    key_use: Option<String>,
+    alg: Option<String>,
+    crv: Option<String>,
     n: Option<String>,
     e: Option<String>,
+    x: Option<String>,
+    y: Option<String>,
+}
+
+fn parse_jwk(key: &JsonWebKey) -> Option<(String, CachedJwk)> {
+    use jsonwebtoken::{Algorithm, DecodingKey};
+
+    if let Some(use_val) = key.key_use.as_deref() {
+        if use_val != "sig" {
+            return None;
+        }
+    }
+    let kid = key.kid.as_deref()?.to_string();
+    let kty = key.kty.as_deref()?;
+    let explicit_alg = match key.alg.as_deref() {
+        None => None,
+        Some("RS256") => Some(Algorithm::RS256),
+        Some("RS384") => Some(Algorithm::RS384),
+        Some("RS512") => Some(Algorithm::RS512),
+        Some("PS256") => Some(Algorithm::PS256),
+        Some("PS384") => Some(Algorithm::PS384),
+        Some("PS512") => Some(Algorithm::PS512),
+        Some("ES256") => Some(Algorithm::ES256),
+        Some("ES384") => Some(Algorithm::ES384),
+        Some("EdDSA") => Some(Algorithm::EdDSA),
+        // Reject symmetric (HS*) or unknown algorithms fail-closed.
+        Some(_) => return None,
+    };
+
+    match kty {
+        "RSA" => {
+            let (n, e) = (key.n.as_deref()?, key.e.as_deref()?);
+            let decoding_key = DecodingKey::from_rsa_components(n, e).ok()?;
+            let allowed_algs = match explicit_alg {
+                Some(
+                    alg @ (Algorithm::RS256
+                    | Algorithm::RS384
+                    | Algorithm::RS512
+                    | Algorithm::PS256
+                    | Algorithm::PS384
+                    | Algorithm::PS512),
+                ) => vec![alg],
+                Some(_) => return None,
+                None => vec![
+                    Algorithm::RS256,
+                    Algorithm::RS384,
+                    Algorithm::RS512,
+                    Algorithm::PS256,
+                    Algorithm::PS384,
+                    Algorithm::PS512,
+                ],
+            };
+            Some((
+                kid,
+                CachedJwk {
+                    key: decoding_key,
+                    allowed_algs,
+                },
+            ))
+        }
+        "EC" => {
+            let (crv, x, y) = (key.crv.as_deref()?, key.x.as_deref()?, key.y.as_deref()?);
+            let curve_alg = match crv {
+                "P-256" => Algorithm::ES256,
+                "P-384" => Algorithm::ES384,
+                _ => return None,
+            };
+            if let Some(alg) = explicit_alg {
+                if alg != curve_alg {
+                    return None;
+                }
+            }
+            let decoding_key = DecodingKey::from_ec_components(x, y).ok()?;
+            Some((
+                kid,
+                CachedJwk {
+                    key: decoding_key,
+                    allowed_algs: vec![curve_alg],
+                },
+            ))
+        }
+        "OKP" => {
+            let (crv, x) = (key.crv.as_deref()?, key.x.as_deref()?);
+            if crv != "Ed25519" {
+                return None;
+            }
+            if let Some(alg) = explicit_alg {
+                if alg != Algorithm::EdDSA {
+                    return None;
+                }
+            }
+            let decoding_key = DecodingKey::from_ed_components(x).ok()?;
+            Some((
+                kid,
+                CachedJwk {
+                    key: decoding_key,
+                    allowed_algs: vec![Algorithm::EdDSA],
+                },
+            ))
+        }
+        _ => None,
+    }
 }
 
 /// Cached OIDC provider state.
@@ -99,12 +212,46 @@ pub struct OidcProvider {
 
 impl OidcProvider {
     pub fn new(config: OidcConfig) -> Self {
-        let http_client = reqwest::Client::builder()
+        let mut builder = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(15))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .expect("valid OIDC HTTP client");
+            .redirect(reqwest::redirect::Policy::none());
+
+        if let Some(ref ca_path) = config.ca_cert {
+            match std::fs::read(ca_path) {
+                Ok(pem) => {
+                    let mut reader = std::io::BufReader::new(pem.as_slice());
+                    let mut added = 0usize;
+                    for cert_der in rustls_pemfile::certs(&mut reader).flatten() {
+                        if let Ok(cert) = reqwest::Certificate::from_der(cert_der.as_ref()) {
+                            builder = builder.add_root_certificate(cert);
+                            added += 1;
+                        }
+                    }
+                    if added == 0 {
+                        tracing::error!(
+                            ca_cert = %ca_path,
+                            "gateway.oidc.ca_cert contained no valid PEM certificates"
+                        );
+                    } else {
+                        tracing::info!(
+                            ca_cert = %ca_path,
+                            ca_certs_loaded = added,
+                            "loaded private CA bundle for OIDC JWKS client"
+                        );
+                    }
+                }
+                Err(err) => {
+                    tracing::error!(
+                        ca_cert = %ca_path,
+                        error = %err,
+                        "failed to read gateway.oidc.ca_cert"
+                    );
+                }
+            }
+        }
+
+        let http_client = builder.build().expect("valid OIDC HTTP client");
 
         OidcProvider {
             config,
@@ -181,17 +328,8 @@ impl OidcProvider {
 
         let mut keys = HashMap::new();
         for key in jwks.keys {
-            if let (Some(kid), Some(kty), Some(n), Some(e)) = (
-                key.kid.as_deref(),
-                key.kty.as_deref(),
-                key.n.as_deref(),
-                key.e.as_deref(),
-            ) {
-                if kty == "RSA" {
-                    if let Ok(decoding_key) = jsonwebtoken::DecodingKey::from_rsa_components(n, e) {
-                        keys.insert(kid.to_string(), decoding_key);
-                    }
-                }
+            if let Some((kid, cached)) = parse_jwk(&key) {
+                keys.insert(kid, cached);
             }
         }
 
@@ -285,28 +423,36 @@ impl OidcProvider {
         }
 
         let cache = self.jwks.read().await;
-        self.validate_with_cache(token, kid, &cache).await
+        self.validate_with_cache(token, header.alg, kid, &cache)
+            .await
     }
 
     async fn validate_with_cache(
         &self,
         token: &str,
+        alg: jsonwebtoken::Algorithm,
         kid: String,
         cache: &JwksCache,
     ) -> Result<UserIdentity, GatewayError> {
-        let decoding_key = cache
+        let cached_key = cache
             .keys
             .get(&kid)
             .ok_or_else(|| GatewayError::Auth(format!("unknown key ID: {}", kid)))?;
 
-        let mut validation = jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::RS256);
+        if !cached_key.allowed_algs.contains(&alg) {
+            return Err(GatewayError::Auth(format!(
+                "JWT algorithm {alg:?} not permitted for key ID '{kid}'"
+            )));
+        }
+
+        let mut validation = jsonwebtoken::Validation::new(alg);
         validation.set_audience(&[&self.config.audience]);
         validation.set_issuer(&[&self.config.issuer_url]);
         validation.leeway = self.config.clock_skew_secs;
         validation.validate_nbf = true;
 
         let token_data =
-            jsonwebtoken::decode::<serde_json::Value>(token, decoding_key, &validation)
+            jsonwebtoken::decode::<serde_json::Value>(token, &cached_key.key, &validation)
                 .map_err(|e| GatewayError::Auth(format!("JWT validation failed: {e}")))?;
 
         let claims = &token_data.claims;
@@ -368,10 +514,21 @@ impl OidcProvider {
 }
 
 impl OidcProvider {
-    /// Inject a JWKS key directly into the cache (test helper).
+    /// Inject an RSA JWKS key directly into the cache (test helper).
     pub async fn inject_jwks_key(&self, kid: String, key: jsonwebtoken::DecodingKey) {
+        self.inject_jwks_key_with_algs(kid, key, vec![jsonwebtoken::Algorithm::RS256])
+            .await;
+    }
+
+    /// Inject a JWKS key with explicit allowed asymmetric algorithms into the cache.
+    pub async fn inject_jwks_key_with_algs(
+        &self,
+        kid: String,
+        key: jsonwebtoken::DecodingKey,
+        allowed_algs: Vec<jsonwebtoken::Algorithm>,
+    ) {
         let mut cache = self.jwks.write().await;
-        cache.keys.insert(kid, key);
+        cache.keys.insert(kid, CachedJwk { key, allowed_algs });
         cache.fetched_at = Instant::now();
     }
 
@@ -426,6 +583,7 @@ mod tests {
             issuer_url: "https://keycloak.example.com/realms/test".to_string(),
             audience: "my-app".to_string(),
             jwks_url: None,
+            ca_cert: None,
             jwks_refresh_secs: 3600,
             clock_skew_secs: 30,
         };
@@ -439,6 +597,7 @@ mod tests {
             issuer_url: "https://keycloak.example.com/realms/test".to_string(),
             audience: "my-app".to_string(),
             jwks_url: Some("https://keycloak.internal/jwks".to_string()),
+            ca_cert: None,
             jwks_refresh_secs: 1800,
             clock_skew_secs: 60,
         };
@@ -536,6 +695,7 @@ mod tests {
             issuer_url: format!("{}/issuer", base_url),
             audience: "my-app".to_string(),
             jwks_url: None,
+            ca_cert: None,
             jwks_refresh_secs: 3600,
             clock_skew_secs: 30,
         });
@@ -598,6 +758,7 @@ mod tests {
             issuer_url: format!("{base_url}/issuer"),
             audience: "my-app".to_string(),
             jwks_url: Some(format!("{base_url}/private/jwks")),
+            ca_cert: None,
             jwks_refresh_secs: 3600,
             clock_skew_secs: 30,
         });
@@ -605,6 +766,195 @@ mod tests {
 
         assert_eq!(state.discovery_hits.load(Ordering::SeqCst), 0);
         assert_eq!(state.jwks_hits.load(Ordering::SeqCst), 1);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn jwks_supports_es256_and_eddsa_and_rejects_algorithm_confusion() {
+        use aws_lc_rs::rand::SystemRandom;
+        use aws_lc_rs::signature::{
+            EcdsaKeyPair, Ed25519KeyPair, KeyPair, ECDSA_P256_SHA256_FIXED_SIGNING,
+        };
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        use base64::Engine as _;
+
+        let rng = SystemRandom::new();
+        let ec_pkcs8 =
+            EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).unwrap();
+        let ec_kp =
+            EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, ec_pkcs8.as_ref()).unwrap();
+        let ec_pub = ec_kp.public_key().as_ref();
+        assert_eq!(ec_pub.len(), 65); // 0x04 || X(32) || Y(32)
+        let ec_x = URL_SAFE_NO_PAD.encode(&ec_pub[1..33]);
+        let ec_y = URL_SAFE_NO_PAD.encode(&ec_pub[33..65]);
+
+        let ed_pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let ed_kp = Ed25519KeyPair::from_pkcs8(ed_pkcs8.as_ref()).unwrap();
+        let ed_x = URL_SAFE_NO_PAD.encode(ed_kp.public_key().as_ref());
+
+        let jwks_doc = serde_json::json!({
+            "keys": [
+                { "kid": "ec-1", "kty": "EC", "use": "sig", "alg": "ES256", "crv": "P-256", "x": ec_x, "y": ec_y },
+                { "kid": "ed-1", "kty": "OKP", "use": "sig", "alg": "EdDSA", "crv": "Ed25519", "x": ed_x },
+                { "kid": "hs-bad", "kty": "oct", "use": "sig", "alg": "HS256", "k": "c2VjcmV0" }
+            ]
+        });
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let jwks_clone = jwks_doc.clone();
+        let app = Router::new().route("/jwks", get(move || async move { Json(jwks_clone) }));
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let issuer = "https://oidc-hub.example";
+        let provider = OidcProvider::new(OidcConfig {
+            issuer_url: issuer.to_string(),
+            audience: "sm-api".to_string(),
+            jwks_url: Some(format!("http://{addr}/jwks")),
+            ca_cert: None,
+            jwks_refresh_secs: 3600,
+            clock_skew_secs: 30,
+        });
+        provider.refresh_jwks().await.unwrap();
+
+        let exp = (jiff::Timestamp::now().as_second() + 600) as u64;
+        let claims = serde_json::json!({
+            "iss": issuer,
+            "aud": "sm-api",
+            "sub": "spiffe://cluster.local/ns/agents/app/worker:v4",
+            "exp": exp,
+        });
+
+        // 1. ES256 token validates cleanly against EC P-256 JWK.
+        let mut ec_header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::ES256);
+        ec_header.kid = Some("ec-1".into());
+        let ec_jwt = jsonwebtoken::encode(
+            &ec_header,
+            &claims,
+            &jsonwebtoken::EncodingKey::from_ec_der(ec_pkcs8.as_ref()),
+        )
+        .unwrap();
+        let ec_id = provider.validate_token(&ec_jwt).await.unwrap();
+        assert_eq!(ec_id.sub, "spiffe://cluster.local/ns/agents/app/worker:v4");
+
+        // 2. EdDSA token validates cleanly against OKP Ed25519 JWK.
+        let mut ed_header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::EdDSA);
+        ed_header.kid = Some("ed-1".into());
+        let ed_jwt = jsonwebtoken::encode(
+            &ed_header,
+            &claims,
+            &jsonwebtoken::EncodingKey::from_ed_der(ed_pkcs8.as_ref()),
+        )
+        .unwrap();
+        let ed_id = provider.validate_token(&ed_jwt).await.unwrap();
+        assert_eq!(ed_id.sub, "spiffe://cluster.local/ns/agents/app/worker:v4");
+
+        // 3. Symmetric HS256 key in JWKS is ignored (rejected).
+        let mut hs_header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256);
+        hs_header.kid = Some("hs-bad".into());
+        let hs_jwt = jsonwebtoken::encode(
+            &hs_header,
+            &claims,
+            &jsonwebtoken::EncodingKey::from_secret(b"secret").unwrap(),
+        )
+        .unwrap();
+        assert!(provider.validate_token(&hs_jwt).await.is_err());
+
+        // 4. Algorithm confusion: HS256 token referencing an EC kid is rejected.
+        let mut conf_header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256);
+        conf_header.kid = Some("ec-1".into());
+        let conf_jwt = jsonwebtoken::encode(
+            &conf_header,
+            &claims,
+            &jsonwebtoken::EncodingKey::from_secret(b"anything").unwrap(),
+        )
+        .unwrap();
+        assert!(provider.validate_token(&conf_jwt).await.is_err());
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn oidc_provider_trusts_private_ca_cert_for_https_jwks_and_rejects_without_it() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let pki = crate::tls::tests::issue_test_localhost_pki();
+        let ca_path = std::env::temp_dir().join(format!(
+            "wasm-cloud-oidc-ca-{}-{}.pem",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        std::fs::write(&ca_path, &pki.ca_pem).unwrap();
+
+        let provider_crypto = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let server_cfg = rustls::ServerConfig::builder_with_provider(provider_crypto)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![rustls::pki_types::CertificateDer::from(pki.server_cert_der)],
+                rustls::pki_types::PrivateKeyDer::Pkcs8(
+                    rustls::pki_types::PrivatePkcs8KeyDer::from(pki.server_key_pkcs8),
+                ),
+            )
+            .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_cfg));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for _ in 0..4 {
+                if let Ok((stream, _)) = listener.accept().await {
+                    let acceptor = acceptor.clone();
+                    tokio::spawn(async move {
+                        if let Ok(mut tls) = acceptor.accept(stream).await {
+                            let mut buf = [0u8; 1024];
+                            let _ = tls.read(&mut buf).await;
+                            let body = r#"{"keys":[]}"#;
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                            let _ = tls.write_all(resp.as_bytes()).await;
+                            let _ = tls.shutdown().await;
+                        }
+                    });
+                }
+            }
+        });
+
+        let jwks_url = format!("https://localhost:{}/jwks", addr.port());
+
+        // Without ca_cert, private-CA HTTPS JWKS fetch MUST fail TLS verification.
+        let untrusted_provider = OidcProvider::new(OidcConfig {
+            issuer_url: "https://localhost".to_string(),
+            audience: "sm-api".to_string(),
+            jwks_url: Some(jwks_url.clone()),
+            ca_cert: None,
+            jwks_refresh_secs: 3600,
+            clock_skew_secs: 30,
+        });
+        assert!(
+            untrusted_provider.refresh_jwks().await.is_err(),
+            "HTTPS JWKS signed by untrusted private CA must fail without ca_cert"
+        );
+
+        // With ca_cert configured, private-CA HTTPS JWKS fetch succeeds cleanly.
+        let trusted_provider = OidcProvider::new(OidcConfig {
+            issuer_url: "https://localhost".to_string(),
+            audience: "sm-api".to_string(),
+            jwks_url: Some(jwks_url),
+            ca_cert: Some(ca_path.to_str().unwrap().to_string()),
+            jwks_refresh_secs: 3600,
+            clock_skew_secs: 30,
+        });
+        trusted_provider.refresh_jwks().await.expect(
+            "HTTPS JWKS fetch must succeed when gateway.oidc.ca_cert trusts the private CA",
+        );
+
+        let _ = std::fs::remove_file(&ca_path);
         server.abort();
     }
 }

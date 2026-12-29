@@ -15,6 +15,56 @@ fn is_zero_u64(value: &u64) -> bool {
     *value == 0
 }
 
+/// Optional host-managed outbound mTLS client identity for external HTTPS calls.
+///
+/// The referenced secret keys are resolved strictly on the host by the runtime
+/// from `SecretProvider`; private key bytes are never injected into the WASI
+/// guest environment.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct OutboundMtlsPolicy {
+    /// Secret key holding the client certificate chain in PEM format.
+    pub client_cert_secret: String,
+    /// Secret key holding the client private key in PEM format.
+    pub client_key_secret: String,
+    /// Optional secret key holding a PEM CA bundle used to verify remote servers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_ca_secret: Option<String>,
+    /// Optional canonical HTTPS hostnames allowed to receive this client identity.
+    /// When non-empty, other HTTPS hosts use standard TLS without client auth.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_hosts: Vec<String>,
+}
+
+impl OutboundMtlsPolicy {
+    fn validate_secret_key(label: &str, key: &str) -> Result<(), String> {
+        if key.is_empty()
+            || key.len() > 256
+            || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            return Err(format!("invalid outbound_mtls.{label} secret key"));
+        }
+        Ok(())
+    }
+
+    pub fn validate_and_canonicalize(&self) -> Result<Self, String> {
+        Self::validate_secret_key("client_cert_secret", &self.client_cert_secret)?;
+        Self::validate_secret_key("client_key_secret", &self.client_key_secret)?;
+        if let Some(ca) = self.server_ca_secret.as_deref() {
+            Self::validate_secret_key("server_ca_secret", ca)?;
+        }
+        let mut allowed_hosts = Vec::with_capacity(self.allowed_hosts.len());
+        for host in &self.allowed_hosts {
+            allowed_hosts.push(canonical_http_host(host)?);
+        }
+        Ok(Self {
+            client_cert_secret: self.client_cert_secret.clone(),
+            client_key_secret: self.client_key_secret.clone(),
+            server_ca_secret: self.server_ca_secret.clone(),
+            allowed_hosts,
+        })
+    }
+}
+
 /// Network policy for a single Wasm app instance.
 /// Enforced at the WASI host layer before any network operation.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -77,6 +127,10 @@ pub struct NetworkPolicy {
     /// Allow inbound connections (for the app's HTTP server).
     /// This should always be true for apps that receive requests.
     pub allow_inbound: bool,
+
+    /// Optional host-managed outbound mTLS client identity for HTTPS requests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outbound_mtls: Option<OutboundMtlsPolicy>,
 }
 
 impl Default for NetworkPolicy {
@@ -98,6 +152,7 @@ impl Default for NetworkPolicy {
             egress_drain_timeout_secs: None,
             allowed_bind_ports: Vec::new(), // populated at spawn time
             allow_inbound: true,
+            outbound_mtls: None,
         }
     }
 }
@@ -248,6 +303,8 @@ pub struct NetworkPolicyConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub egress_drain_timeout_secs: Option<u64>,
     pub allow_inbound: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outbound_mtls: Option<OutboundMtlsPolicy>,
 }
 
 /// Operator-facing filesystem policy config.
@@ -346,6 +403,11 @@ impl PolicyConfig {
                         .or(net_default.egress_drain_timeout_secs),
                     allowed_bind_ports: vec![assigned_port],
                     allow_inbound: cfg.allow_inbound.unwrap_or(net_default.allow_inbound),
+                    outbound_mtls: cfg
+                        .outbound_mtls
+                        .as_ref()
+                        .map(OutboundMtlsPolicy::validate_and_canonicalize)
+                        .transpose()?,
                 }
             }
             None => NetworkPolicy {

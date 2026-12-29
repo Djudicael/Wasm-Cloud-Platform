@@ -167,6 +167,12 @@ pub struct GatewayManifestSection {
 
     #[serde(default)]
     pub endpoints: Vec<EndpointRuleManifest>,
+
+    #[serde(default)]
+    pub forward_workload_mtls: bool,
+
+    #[serde(default)]
+    pub mtls: common::types::MtlsRequirement,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
@@ -194,6 +200,8 @@ pub struct EndpointRuleManifest {
     pub client_id: Option<String>,
     #[serde(default)]
     pub rate_limit: Option<common::types::RouteRateLimit>,
+    #[serde(default)]
+    pub mtls: Option<common::types::MtlsRequirement>,
 }
 
 fn default_auth_policy() -> String {

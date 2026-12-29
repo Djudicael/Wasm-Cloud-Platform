@@ -329,6 +329,12 @@ impl Supervisor {
             .clone();
         let secret_env =
             crate::secret_environment::resolve_declared(&config, provider.as_deref()).await?;
+        let outbound_mtls =
+            crate::secret_environment::resolve_outbound_mtls(&config, provider.as_deref()).await?;
+        let prepared = match outbound_mtls {
+            Some(material) => Arc::new(prepared.clone_with_outbound_mtls(material)?),
+            None => prepared,
+        };
 
         // 3. Allocate a host port
         let host_port = self.port_alloc.allocate()?;

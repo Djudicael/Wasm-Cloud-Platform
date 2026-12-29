@@ -86,8 +86,11 @@ impl DeployManifest {
                     },
                     required_scopes: e.required_scopes.clone(),
                     rate_limit: e.rate_limit.clone(),
+                    mtls: e.mtls,
                 })
                 .collect(),
+            forward_workload_mtls: gw.forward_workload_mtls,
+            mtls: gw.mtls,
         })
     }
 
@@ -222,8 +225,11 @@ pub fn manifest_from_config(
                     _ => None,
                 },
                 rate_limit: e.rate_limit.clone(),
+                mtls: e.mtls,
             })
             .collect(),
+        forward_workload_mtls: cfg.forward_workload_mtls,
+        mtls: cfg.mtls,
     });
 
     DeployManifest {

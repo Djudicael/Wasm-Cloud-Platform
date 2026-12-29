@@ -22,6 +22,17 @@ pub(super) async fn request_filter(
     session: &mut Session,
     ctx: &mut RequestCtx,
 ) -> PingoraResult<bool> {
+    // Fail-closed anti-spoofing: strip any caller-supplied client certificate
+    // headers immediately before routing or gateway auth evaluates the request.
+    {
+        let req = session.req_header_mut();
+        req.remove_header("client-cert");
+        req.remove_header("client-cert-chain");
+        req.remove_header("x-ssl-client-verify");
+        req.remove_header(&proxy.mtls_forwarding.cert_header_name);
+        req.remove_header(&proxy.mtls_forwarding.verify_header_name);
+    }
+
     let host = session
         .req_header()
         .headers
@@ -88,6 +99,9 @@ pub(super) async fn request_filter(
 
     let endpoint_rule =
         find_endpoint_rule(ctx, &path, session.req_header().method.as_str()).cloned();
+    if auth::enforce_mtls_policy(proxy, session, ctx, endpoint_rule.as_ref()).await? {
+        return Ok(true);
+    }
     let Some(effective_auth) =
         resolve_effective_auth(proxy, session, ctx, endpoint_rule.as_ref()).await?
     else {

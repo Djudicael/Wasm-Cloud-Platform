@@ -961,7 +961,8 @@ mod tests {
     }
     fn state() -> StoreState {
         let config = AppConfig::default_for(AppId::new("deadlines", "v1"));
-        let mut state = super::super::build_store_state(&config, &[], 8080, None, None).unwrap();
+        let mut state =
+            super::super::build_store_state(&config, &[], 8080, None, None, None).unwrap();
         state.io_deadlines.io = Duration::from_millis(15);
         state.io_deadlines.connect = Duration::from_millis(15);
         state

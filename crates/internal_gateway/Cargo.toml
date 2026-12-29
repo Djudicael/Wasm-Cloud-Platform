@@ -21,9 +21,11 @@ hyper-util = { version = "0.1.22", features = ["tokio"] }
 tower = "0.5.3"
 tower-http = { version = "0.7.1", features = ["trace"] }
 futures = "0.3.34"
+aws-lc-rs = { workspace = true }
+base64 = "0.23.1"
 
 [dev-dependencies]
 jsonwebtoken = { workspace = true }
-aws-lc-rs = { workspace = true }
-base64 = "0.23.1"
 pkcs8 = "0.11.0"
+x509-parser = "0.18.1"
+rustls = { workspace = true }

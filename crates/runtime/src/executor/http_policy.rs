@@ -67,11 +67,132 @@ impl Default for HttpLimits {
 }
 
 #[derive(Clone)]
+pub struct OutboundMtlsMaterial {
+    pub client_cert_pem: Vec<u8>,
+    pub client_key_pem: Vec<u8>,
+    pub server_ca_pem: Option<Vec<u8>>,
+    pub allowed_hosts: Vec<String>,
+}
+
+impl std::fmt::Debug for OutboundMtlsMaterial {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Never print raw private key or certificate bytes in logs.
+        f.debug_struct("OutboundMtlsMaterial")
+            .field("client_cert_len", &self.client_cert_pem.len())
+            .field("has_client_key", &(!self.client_key_pem.is_empty()))
+            .field("has_server_ca", &self.server_ca_pem.is_some())
+            .field("allowed_hosts", &self.allowed_hosts)
+            .finish()
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct OutboundMtlsClient {
+    tls: Arc<rustls::ClientConfig>,
+    allowed_hosts: Vec<String>,
+}
+
+impl OutboundMtlsClient {
+    pub(super) fn from_material(
+        material: &OutboundMtlsMaterial,
+    ) -> Result<Self, common::error::PlatformError> {
+        let mut cert_reader = std::io::BufReader::new(material.client_cert_pem.as_slice());
+        let cert_chain: Vec<rustls::pki_types::CertificateDer<'static>> =
+            rustls_pemfile::certs(&mut cert_reader)
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| {
+                    common::error::PlatformError::ConfigValidation(format!(
+                        "invalid outbound mTLS client certificate PEM: {e}"
+                    ))
+                })?;
+        if cert_chain.is_empty() {
+            return Err(common::error::PlatformError::ConfigValidation(
+                "outbound mTLS client certificate PEM contains no certificates".into(),
+            ));
+        }
+
+        let mut key_reader = std::io::BufReader::new(material.client_key_pem.as_slice());
+        let private_key = rustls_pemfile::private_key(&mut key_reader)
+            .map_err(|e| {
+                common::error::PlatformError::ConfigValidation(format!(
+                    "invalid outbound mTLS client private key PEM: {e}"
+                ))
+            })?
+            .ok_or_else(|| {
+                common::error::PlatformError::ConfigValidation(
+                    "outbound mTLS client private key PEM contains no private key".into(),
+                )
+            })?;
+
+        let roots = match material.server_ca_pem.as_deref() {
+            Some(ca_pem) => {
+                let mut ca_reader = std::io::BufReader::new(ca_pem);
+                let ca_certs: Vec<rustls::pki_types::CertificateDer<'static>> =
+                    rustls_pemfile::certs(&mut ca_reader)
+                        .collect::<Result<Vec<_>, _>>()
+                        .map_err(|e| {
+                            common::error::PlatformError::ConfigValidation(format!(
+                                "invalid outbound mTLS server CA PEM: {e}"
+                            ))
+                        })?;
+                let mut store = rustls::RootCertStore::empty();
+                let (added, _) = store.add_parsable_certificates(ca_certs);
+                if added == 0 {
+                    return Err(common::error::PlatformError::ConfigValidation(
+                        "outbound mTLS server CA PEM contains no valid certificates".into(),
+                    ));
+                }
+                store
+            }
+            None => rustls::RootCertStore {
+                roots: webpki_roots::TLS_SERVER_ROOTS.into(),
+            },
+        };
+
+        let mut allowed_hosts = Vec::with_capacity(material.allowed_hosts.len());
+        for host in &material.allowed_hosts {
+            allowed_hosts.push(
+                canonical_http_host(host)
+                    .map_err(common::error::PlatformError::ConfigValidation)?,
+            );
+        }
+
+        let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .map_err(|e| common::error::PlatformError::runtime(format!("TLS protocol init: {e}")))?
+        .with_root_certificates(roots)
+        .with_client_auth_cert(cert_chain, private_key)
+        .map_err(|e| {
+            common::error::PlatformError::ConfigValidation(format!(
+                "invalid outbound mTLS client cert/key pair: {e}"
+            ))
+        })?;
+
+        Ok(Self {
+            tls: Arc::new(tls),
+            allowed_hosts,
+        })
+    }
+
+    fn matches_host(&self, host: &str) -> bool {
+        if self.allowed_hosts.is_empty() {
+            return true;
+        }
+        canonical_http_host(host)
+            .map(|canonical| self.allowed_hosts.contains(&canonical))
+            .unwrap_or(false)
+    }
+}
+
+#[derive(Clone)]
 pub(super) struct PolicyHttpHooks {
     enforcer: PolicyEnforcer,
     check: SocketAddrCheckFn,
     resolver: Resolver,
     tls: Arc<rustls::ClientConfig>,
+    outbound_mtls: Option<Arc<OutboundMtlsClient>>,
     limits: HttpLimits,
 }
 
@@ -131,8 +252,14 @@ impl PolicyHttpHooks {
                 })
             }),
             tls: shared_default_tls_config(),
+            outbound_mtls: None,
             limits: HttpLimits::default(),
         }
+    }
+
+    pub(super) fn with_outbound_mtls(mut self, client: Option<Arc<OutboundMtlsClient>>) -> Self {
+        self.outbound_mtls = client;
+        self
     }
 
     async fn connect(&self, host: &str, port: u16) -> Result<PolicyStream, Error> {
@@ -289,7 +416,13 @@ impl PolicyHttpHooks {
         let stream: Box<dyn HttpStream> = if tls {
             let name = rustls::pki_types::ServerName::try_from(host.to_owned())
                 .map_err(|_| Error::HttpRequestUriInvalid)?;
-            let connector = tokio_rustls::TlsConnector::from(self.tls.clone());
+            let tls_config = self
+                .outbound_mtls
+                .as_ref()
+                .filter(|mtls| mtls.matches_host(host))
+                .map(|mtls| mtls.tls.clone())
+                .unwrap_or_else(|| self.tls.clone());
+            let connector = tokio_rustls::TlsConnector::from(tls_config);
             Box::new(
                 timeout_at(connect_deadline, connector.connect(name, stream))
                     .await

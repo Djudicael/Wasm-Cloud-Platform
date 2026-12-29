@@ -42,6 +42,7 @@ instructions.
 ## Gateway
 
 - [OIDC setup](gateway/oidc-setup.md)
+- [mTLS setup (RFC 8705 / RFC 9440)](gateway/mtls-setup.md)
 - [CORS examples](gateway/cors-examples.md)
 - [Circuit-breaker tuning](gateway/circuit-breaker-tuning.md)
 

@@ -87,6 +87,10 @@ pub struct WasmProxy {
     /// `Content-Length` or streaming body chunks are rejected with 413.
     /// Default: 10 MB (10 * 1024 * 1024 = 10_485_760).
     pub max_body_size_bytes: usize,
+
+    /// Per-listener RFC 9440 `Client-Cert` / `X-Ssl-Client-Verify` sanitization
+    /// and forwarding policy.
+    pub mtls_forwarding: crate::tls::MtlsForwardingPolicy,
 }
 
 impl WasmProxy {
@@ -170,9 +174,11 @@ impl ProxyHttp for WasmProxy {
         upstream_request: &mut pingora::http::RequestHeader,
         ctx: &mut Self::CTX,
     ) -> PingoraResult<()> {
-        let _ = self;
-        let _ = session;
-        forwarding::upstream_request_filter(upstream_request, ctx)
+        let peer_cert = session
+            .digest()
+            .and_then(|digest| digest.ssl_digest.as_ref())
+            .and_then(|ssl| ssl.extension.get::<crate::tls::PeerClientCert>());
+        forwarding::upstream_request_filter(upstream_request, ctx, &self.mtls_forwarding, peer_cert)
     }
 
     /// Step 4 (optional): Modify response headers from upstream.

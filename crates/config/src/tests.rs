@@ -979,3 +979,50 @@ async fn hot_config_notifies_subscribers_after_update_and_reset() {
     handle.reset().await.unwrap();
     assert!(changes.has_changed().unwrap());
 }
+
+#[test]
+fn proxy_mtls_config_validation_enforces_ca_ports_and_headers() {
+    use common::config::ClientAuthMode;
+
+    // Default config remains valid with mTLS disabled.
+    assert!(validate_config(&NodeConfig::default()).is_ok());
+
+    // Primary HTTPS client_auth=required without https_port or CA fails.
+    let mut cfg = NodeConfig::default();
+    cfg.proxy.client_auth = ClientAuthMode::Required;
+    assert!(validate_config(&cfg).is_err());
+
+    cfg.proxy.https_port = 8443;
+    cfg.proxy.tls_cert = Some("/tmp/server.crt".into());
+    cfg.proxy.tls_key = Some("/tmp/server.key".into());
+    assert!(validate_config(&cfg).is_err()); // missing client_ca_cert
+
+    cfg.proxy.client_ca_cert = Some("/tmp/ca.crt".into());
+    assert!(validate_config(&cfg).is_ok());
+
+    // OptionalUnverified works even without client_ca_cert (self_signed_tls_client_auth).
+    let mut unverified = NodeConfig::default();
+    unverified.proxy.https_port = 8443;
+    unverified.proxy.tls_cert = Some("/tmp/server.crt".into());
+    unverified.proxy.tls_key = Some("/tmp/server.key".into());
+    unverified.proxy.client_auth = ClientAuthMode::OptionalUnverified;
+    assert!(validate_config(&unverified).is_ok());
+
+    // Dedicated mTLS listener (RFC 8705 §5) validation.
+    let mut dedicated = NodeConfig::default();
+    dedicated.proxy.tls_cert = Some("/tmp/server.crt".into());
+    dedicated.proxy.tls_key = Some("/tmp/server.key".into());
+    dedicated.proxy.mtls_port = 8080; // collides with http_port
+    dedicated.proxy.mtls_client_ca_cert = Some("/tmp/ca.crt".into());
+    assert!(validate_config(&dedicated).is_err());
+
+    dedicated.proxy.mtls_port = 8444;
+    assert!(validate_config(&dedicated).is_ok());
+
+    dedicated.proxy.mtls_client_auth = ClientAuthMode::None;
+    assert!(validate_config(&dedicated).is_err());
+
+    dedicated.proxy.mtls_client_auth = ClientAuthMode::Required;
+    dedicated.proxy.cert_header_name = "bad header name".into();
+    assert!(validate_config(&dedicated).is_err());
+}

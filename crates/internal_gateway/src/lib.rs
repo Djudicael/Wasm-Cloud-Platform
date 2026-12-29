@@ -27,6 +27,7 @@ use tower_http::trace::TraceLayer;
 mod budget_tests;
 #[cfg(test)]
 mod tests;
+pub mod workload_identity;
 
 /// Default request timeout for forwarded requests (30 seconds).
 const FORWARDING_TIMEOUT: Duration = Duration::from_secs(30);
@@ -221,6 +222,10 @@ pub struct InternalGateway {
     /// Per-address connect locks to coalesce concurrent cold h2c handshakes
     /// onto a single multiplexed connection instead of opening N connections.
     h2_connect_locks: H2ConnectLocks,
+
+    /// Host-managed ephemeral CA minting X.509 workload identities for
+    /// RFC 8705 / RFC 9440 forwarding on internal mesh routes.
+    workload_identity: Arc<workload_identity::WorkloadCertAuthority>,
 }
 
 impl InternalGateway {
@@ -244,6 +249,10 @@ impl InternalGateway {
             route_rate_buckets: Arc::new(std::sync::Mutex::new(HashMap::new())),
             h2_pool: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             h2_connect_locks: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            workload_identity: Arc::new(
+                workload_identity::WorkloadCertAuthority::new("cluster.local")
+                    .expect("internal workload CA initialization must succeed"),
+            ),
         }
     }
 
@@ -281,6 +290,18 @@ impl InternalGateway {
     ) -> Self {
         self.rate_limit_metrics = Some(metrics);
         self
+    }
+
+    /// Access the host-managed workload CA (for inspection or testing).
+    pub fn workload_identity(&self) -> &Arc<workload_identity::WorkloadCertAuthority> {
+        &self.workload_identity
+    }
+
+    /// Override the SPIFFE trust domain for host-managed workload X.509 certificates.
+    pub fn with_workload_trust_domain(mut self, trust_domain: &str) -> Result<Self, String> {
+        self.workload_identity =
+            Arc::new(workload_identity::WorkloadCertAuthority::new(trust_domain)?);
+        Ok(self)
     }
 
     /// Start the internal gateway.
@@ -975,6 +996,39 @@ async fn proxy_handler(
         .as_ref()
         .and_then(|cfg| find_most_specific_endpoint_rule(&cfg.endpoints, &path, req_method_str));
 
+    // Lazy host-managed workload certificate for the eBPF-authenticated caller.
+    // Only minted when mTLS policy, RFC 8705 cnf.x5t#S256 JWT binding, or
+    // forward_workload_mtls requires it; cached per app_id afterwards.
+    let mut cached_caller_cert: Option<workload_identity::WorkloadCert> = None;
+    let mut ensure_caller_cert = || -> Result<workload_identity::WorkloadCert, StatusCode> {
+        if let Some(ref cert) = cached_caller_cert {
+            return Ok(cert.clone());
+        }
+        let cert = gw
+            .workload_identity
+            .cert_for_app(&caller_identity.app_id)
+            .map_err(|err| {
+                tracing::error!(
+                    caller_app = %caller_identity.app_id,
+                    error = %err,
+                    "[INTERNAL-GW] failed to mint workload X.509 certificate"
+                );
+                StatusCode::INTERNAL_SERVER_ERROR
+            })?;
+        cached_caller_cert = Some(cert.clone());
+        Ok(cert)
+    };
+
+    // Enforce route/endpoint mTLS policy: on InternalGateway, the eBPF-verified
+    // caller receives a host-signed workload X.509 certificate (verified = true).
+    let effective_mtls = endpoint_rule
+        .and_then(|rule| rule.mtls)
+        .or_else(|| route_config.as_ref().map(|cfg| cfg.mtls))
+        .unwrap_or(common::types::MtlsRequirement::None);
+    if effective_mtls != common::types::MtlsRequirement::None {
+        let _ = ensure_caller_cert()?;
+    }
+
     let mut user_identity: Option<proxy::gateway::oidc::UserIdentity> = None;
 
     if let Some(rule) = endpoint_rule {
@@ -1005,9 +1059,14 @@ async fn proxy_handler(
             _ => {
                 if let Some(policy) = endpoint_auth_policy(&route_auth, &rule.auth) {
                     if policy != proxy::gateway::config::AuthPolicy::None {
+                        let caller_x5t = ensure_caller_cert()?.x5t_s256.clone();
                         let identity = gw
                             .gateway_config
-                            .authenticate_header_map_with_policy(&sanitized_headers, &policy)
+                            .authenticate_header_map_with_policy_and_mtls(
+                                &sanitized_headers,
+                                &policy,
+                                Some(&caller_x5t),
+                            )
                             .await
                             .map_err(|_| StatusCode::UNAUTHORIZED)?;
 
@@ -1031,9 +1090,14 @@ async fn proxy_handler(
             }
         }
     } else if route_auth != proxy::gateway::config::AuthPolicy::None {
+        let caller_x5t = ensure_caller_cert()?.x5t_s256.clone();
         let identity = gw
             .gateway_config
-            .authenticate_header_map_with_policy(&sanitized_headers, &route_auth)
+            .authenticate_header_map_with_policy_and_mtls(
+                &sanitized_headers,
+                &route_auth,
+                Some(&caller_x5t),
+            )
             .await
             .map_err(|_| StatusCode::UNAUTHORIZED)?;
         if !proxy::gateway::authz::authorize(&identity, &route_auth) {
@@ -1112,6 +1176,23 @@ async fn proxy_handler(
     strip_hop_by_hop_headers(&mut forwarded_headers);
     proxy::gateway::identity::write_user_identity(&mut forwarded_headers, user_identity.as_ref());
     write_caller_identity(&mut forwarded_headers, &caller_identity)?;
+
+    if route_config
+        .as_ref()
+        .is_some_and(|cfg| cfg.forward_workload_mtls)
+    {
+        let cert = ensure_caller_cert()?;
+        let cert_val = http::HeaderValue::from_str(&cert.rfc9440_header)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        forwarded_headers.insert(
+            HeaderName::from_static(proxy::tls::DEFAULT_CLIENT_CERT_HEADER),
+            cert_val,
+        );
+        forwarded_headers.insert(
+            HeaderName::from_static(proxy::tls::DEFAULT_CLIENT_VERIFY_HEADER),
+            http::HeaderValue::from_static("SUCCESS"),
+        );
+    }
 
     // Authentication/rate checks can await I/O. Revalidate after those waits
     // so a stale selected endpoint cannot use another revision's admission.

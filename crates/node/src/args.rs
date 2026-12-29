@@ -59,6 +59,58 @@ pub(crate) struct Args {
     #[arg(long)]
     pub(crate) tls_key: Option<String>,
 
+    /// PEM CA bundle for client certificate verification on proxy HTTPS/mTLS listeners.
+    #[arg(long, env = "WASM_NODE_PROXY_CLIENT_CA_CERT")]
+    pub(crate) proxy_client_ca_cert: Option<String>,
+
+    /// Client auth mode on the primary HTTPS listener: none | optional | required | optional_unverified.
+    #[arg(long, env = "WASM_NODE_PROXY_CLIENT_AUTH")]
+    pub(crate) proxy_client_auth: Option<String>,
+
+    /// Forward RFC 9440 Client-Cert / X-Ssl-Client-Verify headers on the primary HTTPS listener.
+    #[arg(long, env = "WASM_NODE_PROXY_FORWARD_CLIENT_CERT_HEADER")]
+    pub(crate) proxy_forward_client_cert_header: Option<bool>,
+
+    /// Header name for forwarding RFC 9440 Client-Cert (default: client-cert).
+    #[arg(long, env = "WASM_NODE_PROXY_CERT_HEADER_NAME")]
+    pub(crate) proxy_cert_header_name: Option<String>,
+
+    /// Header name for forwarding client cert verification status (default: x-ssl-client-verify).
+    #[arg(long, env = "WASM_NODE_PROXY_VERIFY_HEADER_NAME")]
+    pub(crate) proxy_verify_header_name: Option<String>,
+
+    /// Bind address for the optional dedicated mTLS listener (RFC 8705 §5).
+    #[arg(long, env = "WASM_NODE_PROXY_MTLS_BIND")]
+    pub(crate) proxy_mtls_bind: Option<String>,
+
+    /// Port for the optional dedicated mTLS listener (0 disables it).
+    #[arg(long, env = "WASM_NODE_PROXY_MTLS_PORT")]
+    pub(crate) proxy_mtls_port: Option<u16>,
+
+    /// Optional dedicated server TLS cert PEM for the mTLS listener (falls back to --tls-cert).
+    #[arg(long, env = "WASM_NODE_PROXY_MTLS_TLS_CERT")]
+    pub(crate) proxy_mtls_tls_cert: Option<String>,
+
+    /// Optional dedicated server TLS key PEM for the mTLS listener (falls back to --tls-key).
+    #[arg(long, env = "WASM_NODE_PROXY_MTLS_TLS_KEY")]
+    pub(crate) proxy_mtls_tls_key: Option<String>,
+
+    /// Optional dedicated CA bundle PEM for the mTLS listener (falls back to --proxy-client-ca-cert).
+    #[arg(long, env = "WASM_NODE_PROXY_MTLS_CLIENT_CA_CERT")]
+    pub(crate) proxy_mtls_client_ca_cert: Option<String>,
+
+    /// Client auth mode on the dedicated mTLS listener: optional | required | optional_unverified.
+    #[arg(long, env = "WASM_NODE_PROXY_MTLS_CLIENT_AUTH")]
+    pub(crate) proxy_mtls_client_auth: Option<String>,
+
+    /// Forward RFC 9440 Client-Cert headers on the dedicated mTLS listener (default: true).
+    #[arg(long, env = "WASM_NODE_PROXY_MTLS_FORWARD_CLIENT_CERT_HEADER")]
+    pub(crate) proxy_mtls_forward_client_cert_header: Option<bool>,
+
+    /// SPIFFE trust domain for host-managed internal workload X.509 certificates (default: cluster.local).
+    #[arg(long, env = "WASM_NODE_PROXY_WORKLOAD_TRUST_DOMAIN")]
+    pub(crate) proxy_workload_trust_domain: Option<String>,
+
     #[arg(long, default_value = "9090")]
     pub(crate) admin_port: u16,
 

@@ -88,8 +88,12 @@ fn selection_error(error: super::upstream_selection::SelectionError) -> Box<ping
 pub(super) fn upstream_request_filter(
     upstream_request: &mut RequestHeader,
     ctx: &mut RequestCtx,
+    mtls_forwarding: &crate::tls::MtlsForwardingPolicy,
+    peer_cert: Option<&crate::tls::PeerClientCert>,
 ) -> PingoraResult<()> {
     remove_untrusted_platform_headers(upstream_request);
+    upstream_request.remove_header(&mtls_forwarding.cert_header_name);
+    upstream_request.remove_header(&mtls_forwarding.verify_header_name);
 
     // Ensure the upstream receives the exact normalized path evaluated by the
     // router and gateway auth/authz rules (preserving the raw query string).
@@ -149,6 +153,26 @@ pub(super) fn upstream_request_filter(
 
     // Authentication is independent of whether a route has a transform.
     crate::gateway::identity::write_user_identity_req(upstream_request, ctx.user_identity.as_ref());
+
+    // Defense-in-depth: strip custom mTLS header names again after route
+    // transforms so a transform rule can never spoof a custom cert header.
+    upstream_request.remove_header(&mtls_forwarding.cert_header_name);
+    upstream_request.remove_header(&mtls_forwarding.verify_header_name);
+
+    // Inject RFC 9440 Client-Cert + X-Ssl-Client-Verify strictly from the TLS
+    // layer when mTLS forwarding is enabled for this listener.
+    if mtls_forwarding.forward_client_cert_header {
+        if let Some(cert) = peer_cert {
+            if let Some(rfc9440_value) = cert.rfc9440_header_value() {
+                let _ = upstream_request
+                    .insert_header(mtls_forwarding.cert_header_name.clone(), rfc9440_value);
+                let _ = upstream_request.insert_header(
+                    mtls_forwarding.verify_header_name.clone(),
+                    cert.verify_header_value(),
+                );
+            }
+        }
+    }
 
     Ok(())
 }
@@ -262,5 +286,65 @@ mod admission_error_tests {
             );
         }
         assert_eq!(req.headers["accept"], "application/json");
+    }
+
+    #[test]
+    fn anti_spoofing_strips_forged_client_cert_and_injects_verified_rfc9440() {
+        let mut ctx = RequestCtx {
+            app_id: Some(common::types::AppId("agents/oidc-hub:v1".into())),
+            upstream_addr: None,
+            start: std::time::Instant::now(),
+            strip_prefix: false,
+            matched_prefix: None,
+            normalized_path: None,
+            body_bytes_received: 0,
+            trace_id: None,
+            request_span: tracing::Span::none(),
+            route_config: None,
+            circuit_admission: None,
+            circuit_response_status: None,
+            user_identity: None,
+        };
+
+        // 1. Without mTLS forwarding enabled (e.g. HTTP or plain HTTPS), forged headers are stripped.
+        let mut req = RequestHeader::build(http::Method::POST, b"/token", None).unwrap();
+        let _ = req.insert_header("Client-Cert", ":Zm9yZ2Vk:");
+        let _ = req.insert_header("Client-Cert-Chain", ":Zm9yZ2Vk:");
+        let _ = req.insert_header("X-Ssl-Client-Verify", "SUCCESS");
+        let _ = req.insert_header("X-Custom-Cert", ":Zm9yZ2Vk:");
+        let policy_off =
+            crate::tls::MtlsForwardingPolicy::new(false, "x-custom-cert", "x-ssl-client-verify")
+                .unwrap();
+        upstream_request_filter(&mut req, &mut ctx, &policy_off, None).unwrap();
+        for stripped in [
+            "client-cert",
+            "client-cert-chain",
+            "x-ssl-client-verify",
+            "x-custom-cert",
+        ] {
+            assert!(
+                !req.headers.contains_key(stripped),
+                "{stripped} must be stripped"
+            );
+        }
+
+        // 2. With mTLS forwarding enabled + verified TLS peer cert: forged values are replaced.
+        let mut req = RequestHeader::build(http::Method::POST, b"/token", None).unwrap();
+        let _ = req.insert_header("Client-Cert", ":Zm9yZ2Vk:");
+        let _ = req.insert_header("Client-Cert-Chain", ":Zm9yZ2Vk:");
+        let _ = req.insert_header("X-Ssl-Client-Verify", "SUCCESS");
+        let peer = crate::tls::PeerClientCert::new(b"real-der-bytes".to_vec(), false);
+        let policy_on = crate::tls::MtlsForwardingPolicy {
+            forward_client_cert_header: true,
+            ..Default::default()
+        };
+        upstream_request_filter(&mut req, &mut ctx, &policy_on, Some(&peer)).unwrap();
+        assert!(!req.headers.contains_key("client-cert-chain"));
+        let forwarded_cert = req.headers["client-cert"].to_str().unwrap();
+        assert_eq!(
+            crate::tls::parse_rfc9440_client_cert(forwarded_cert).unwrap(),
+            b"real-der-bytes"
+        );
+        assert_eq!(req.headers["x-ssl-client-verify"], "NONE");
     }
 }

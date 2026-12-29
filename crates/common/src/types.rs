@@ -510,6 +510,22 @@ impl DnsConfig {
 /// Stored per-route in the route table. All fields are optional —
 /// a route with no gateway config is fully public (no auth, no CORS,
 /// default rate limits).
+/// Client certificate requirement enforced by the API Gateway on a route or endpoint
+/// (RFC 8705 / RFC 9440).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum MtlsRequirement {
+    /// No client certificate is required on this route/endpoint.
+    #[default]
+    None,
+    /// A client certificate must be presented (either CA-verified or self-signed
+    /// with verified TLS Proof-of-Possession, e.g. RFC 8705 §2.2).
+    Present,
+    /// A CA-verified client certificate is required (`X-Ssl-Client-Verify: SUCCESS`
+    /// on Edge, or host-authenticated workload identity on `InternalGateway`).
+    Verified,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 pub struct GatewayRouteConfig {
     /// Exact namespace/application:version identities allowed on the mesh.
@@ -541,6 +557,17 @@ pub struct GatewayRouteConfig {
     /// Evaluated top-to-bottom; first match wins.
     #[serde(default)]
     pub endpoints: Vec<EndpointRule>,
+
+    /// When `true`, `internal_gateway` injects the authenticated caller's
+    /// host-managed X.509 workload certificate as RFC 9440 `Client-Cert` and
+    /// `X-Ssl-Client-Verify: SUCCESS` for RFC 8705 certificate-bound tokens.
+    #[serde(default)]
+    pub forward_workload_mtls: bool,
+
+    /// Optional mTLS client certificate requirement enforced by the API Gateway
+    /// for this route (can be overridden per endpoint).
+    #[serde(default)]
+    pub mtls: MtlsRequirement,
 }
 
 impl GatewayRouteConfig {
@@ -577,7 +604,10 @@ impl GatewayRouteConfig {
     }
 
     pub fn requires_mesh_gateway(&self) -> bool {
-        self.allowed_callers.is_some() || !self.endpoints.is_empty()
+        self.allowed_callers.is_some()
+            || !self.endpoints.is_empty()
+            || self.forward_workload_mtls
+            || self.mtls != MtlsRequirement::None
     }
 }
 
@@ -757,6 +787,11 @@ pub struct EndpointRule {
 
     /// Optional rate limit override.
     pub rate_limit: Option<RouteRateLimit>,
+
+    /// Optional per-endpoint mTLS client certificate requirement.
+    /// `None` inherits the route-level `GatewayRouteConfig::mtls` policy.
+    #[serde(default)]
+    pub mtls: Option<MtlsRequirement>,
 }
 
 /// Authentication methods supported at the endpoint level.
@@ -812,6 +847,12 @@ pub struct OidcConfig {
     /// `issuer_url`.
     #[serde(default)]
     pub jwks_url: Option<String>,
+
+    /// Optional PEM CA bundle path trusted when fetching OIDC discovery and
+    /// JWKS over HTTPS from a private-PKI IdP (for example, a platform-hosted
+    /// `OpenID-Connect-WASI-Hub` instance).
+    #[serde(default)]
+    pub ca_cert: Option<String>,
 
     /// How often to refresh the JWKS cache (seconds).
     /// Default: 3600 (1 hour). Keycloak rotates keys infrequently.

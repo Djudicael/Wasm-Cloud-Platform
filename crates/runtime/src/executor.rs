@@ -5,6 +5,7 @@ use crate::limits::{
 };
 use crate::policy_tracker::{PolicyCounters, PolicyEnforcer};
 mod http_policy;
+pub use http_policy::OutboundMtlsMaterial;
 mod http_resources;
 mod observations;
 mod p3;
@@ -118,6 +119,7 @@ fn build_store_state(
     port: u16,
     socket_addr_check: Option<SocketAddrCheckFn>,
     shared_policy_counters: Option<Arc<PolicyCounters>>,
+    outbound_mtls: Option<Arc<http_policy::OutboundMtlsClient>>,
 ) -> Result<StoreState, PlatformError> {
     let policy = resolve_instance_policy(config, port)?;
 
@@ -141,6 +143,7 @@ fn build_store_state(
     let http_enforcer =
         PolicyEnforcer::with_counters(policy.clone(), policy_enforcer.counters.clone());
     let http_hooks = http_policy::PolicyHttpHooks::new(http_enforcer, socket_addr_check.clone())
+        .with_outbound_mtls(outbound_mtls)
         .with_request_timeout(config.request_timeout_ms)?;
     let combined_socket_check = socket_policy::compose_resource_socket_addr_check(
         policy_socket_check,
@@ -361,7 +364,8 @@ pub struct PreparedModule {
     pub config: AppConfig,
     pub execution_model: ComponentExecutionModel,
     pub p3_warm_pool: P3WarmPoolConfig,
-    _telemetry_guard: PreparedModuleCounter,
+    outbound_mtls: Option<Arc<http_policy::OutboundMtlsClient>>,
+    _telemetry_guard: Arc<PreparedModuleCounter>,
 }
 
 struct ManagedOutgoingBody {
@@ -558,13 +562,44 @@ impl PreparedModule {
             config,
             execution_model,
             p3_warm_pool: P3WarmPoolConfig::default(),
-            _telemetry_guard: PreparedModuleCounter::new(),
+            outbound_mtls: None,
+            _telemetry_guard: Arc::new(PreparedModuleCounter::new()),
         })
     }
 
     pub fn with_p3_warm_pool(mut self, p3_warm_pool: P3WarmPoolConfig) -> Self {
         self.p3_warm_pool = p3_warm_pool;
         self
+    }
+
+    /// Configure host-managed outbound mTLS identity for HTTPS calls made by this module.
+    pub fn with_outbound_mtls(
+        mut self,
+        material: OutboundMtlsMaterial,
+    ) -> Result<Self, PlatformError> {
+        self.outbound_mtls = Some(Arc::new(http_policy::OutboundMtlsClient::from_material(
+            &material,
+        )?));
+        Ok(self)
+    }
+
+    /// Create a lightweight handle clone sharing the compiled module while
+    /// attaching fresh per-spawn host-managed outbound mTLS material.
+    pub fn clone_with_outbound_mtls(
+        &self,
+        material: OutboundMtlsMaterial,
+    ) -> Result<Self, PlatformError> {
+        Ok(PreparedModule {
+            engine: self.engine.clone(),
+            module: self.module.clone(),
+            config: self.config.clone(),
+            execution_model: self.execution_model,
+            p3_warm_pool: self.p3_warm_pool,
+            outbound_mtls: Some(Arc::new(http_policy::OutboundMtlsClient::from_material(
+                &material,
+            )?)),
+            _telemetry_guard: self._telemetry_guard.clone(),
+        })
     }
 
     /// Instantiate and run the module.
@@ -588,7 +623,14 @@ impl PreparedModule {
         let id = InstanceId::new();
         tracing::info!(instance_id = %id.0, "instance ID created");
 
-        let state = build_store_state(&self.config, &env_vars, port, socket_addr_check, None)?;
+        let state = build_store_state(
+            &self.config,
+            &env_vars,
+            port,
+            socket_addr_check,
+            None,
+            self.outbound_mtls.clone(),
+        )?;
         let mut store = Store::new(&self.engine, state);
 
         // Hook up the resource limiter for memory bounds
@@ -662,6 +704,7 @@ impl PreparedModule {
         let engine = self.engine.clone();
         let module = self.module.clone();
         let env_vars = Arc::new(env_vars);
+        let outbound_mtls = self.outbound_mtls.clone();
         let socket_addr_check = socket_addr_check.clone();
         let policy = resolve_instance_policy(&self.config, addr.port())?;
         let policy_counters = Arc::new(PolicyCounters::new());
@@ -767,6 +810,7 @@ impl PreparedModule {
                     env: env_vars.clone(),
                     socket_check: socket_addr_check.clone(),
                     counters: task_policy_counters.clone(),
+                    outbound_mtls: outbound_mtls.clone(),
                     port: addr.port(),
                     limits: config
                         .triggers
@@ -799,6 +843,7 @@ impl PreparedModule {
                                     let engine = engine.clone();
                                     let config = config.clone();
                                     let env_vars = env_vars.clone();
+                                    let outbound_mtls = outbound_mtls.clone();
                                     let socket_addr_check = socket_addr_check.clone();
                                     let request_policy_counters = task_policy_counters.clone();
                                     let app_id = app_id.clone();
@@ -811,6 +856,7 @@ impl PreparedModule {
                                             let engine = engine.clone();
                                             let config = config.clone();
                                             let env_vars = env_vars.clone();
+                                            let outbound_mtls = outbound_mtls.clone();
                                             let socket_addr_check = socket_addr_check.clone();
                                             let request_policy_counters = request_policy_counters.clone();
                                             let app_id_for_request = app_id.clone();
@@ -849,6 +895,7 @@ impl PreparedModule {
                                                             addr.port(),
                                                             socket_addr_check.clone(),
                                                             Some(request_policy_counters),
+                                                            outbound_mtls.clone(),
                                                         )
                                                         .map_err(|e| std::io::Error::other(e.to_string()))?;
                                                         let mut store = Store::new(&engine, state);

@@ -80,8 +80,10 @@ Or set via environment variables:
 
 | Parameter | Default | Description |
 |-----------|---------|-------------|
-| `issuer_url` | — | Keycloak realm URL (required) |
-| `audience` | — | Client ID, must match `aud` claim in JWT (required) |
+| `issuer_url` | — | OIDC issuer URL (required) |
+| `audience` | — | Expected `aud` claim in JWT (required) |
+| `jwks_url` | — | Optional private JWKS endpoint override (split-horizon deployments) |
+| `ca_cert` | — | Optional PEM CA bundle trusted when fetching OIDC discovery/JWKS over HTTPS from a private-PKI IdP |
 | `jwks_refresh_secs` | 3600 | How often to refresh the signing key cache |
 | `clock_skew_secs` | 30 | Tolerance for clock differences between nodes |
 
@@ -186,7 +188,7 @@ The platform works with any OIDC-compliant provider:
 - **Dex**: `issuer_url = "https://dex.example.com"`
 - **Azure AD**: `issuer_url = "https://login.microsoftonline.com/<tenant-id>/v2.0"`
 
-The only requirement is that the provider supports the JWKS endpoint (`/.well-known/jwks.json` or equivalent) and issues RS256-signed JWTs.
+The only requirement is that the provider supports the JWKS endpoint (`/.well-known/jwks.json` or equivalent) and issues asymmetric JWTs signed with `RS256`/`RS384`/`RS512`, `PS256`/`PS384`/`PS512`, `ES256`, `ES384`, or `EdDSA` (symmetric `HS*` keys are rejected). If a JWT carries an RFC 8705 §3 `cnf["x5t#S256"]` claim, the API Gateway automatically verifies it against the mTLS client certificate thumbprint; see [mTLS setup](mtls-setup.md).
 
 ## Security Best Practices
 
@@ -212,6 +214,8 @@ forwardable under the existing request pipeline.
 | `X-App-Id` | Edge gateway target application ID |
 | `X-Source-App` | Internal gateway caller application ID from workload attribution |
 | `X-Source-Namespace` | Internal gateway caller namespace from workload attribution |
+| `Client-Cert` | RFC 9440 leaf X.509 certificate from mTLS termination or host-managed internal workload identity (stripped when unconfigured; see [mTLS setup](mtls-setup.md)) |
+| `X-Ssl-Client-Verify` | `SUCCESS` or `NONE` from mTLS termination or internal workload identity (stripped when unconfigured) |
 
 Unauthenticated routes receive no `X-User-*` identity. An authenticated identity
 without email or roles receives neither header. Edge user identity injection

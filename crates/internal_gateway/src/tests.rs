@@ -154,6 +154,7 @@ async fn test_gateway_with_provider() -> (Arc<proxy::gateway::Gateway>, String, 
             issuer_url: "https://test-issuer.example.com".to_string(),
             audience: "test-audience".to_string(),
             jwks_url: None,
+            ca_cert: None,
             jwks_refresh_secs: 3600,
             clock_skew_secs: 30,
         },
@@ -455,6 +456,7 @@ async fn test_internal_gateway_enforces_endpoint_scopes() {
                     },
                     required_scopes: vec!["admin:users".to_string()],
                     rate_limit: None,
+                    mtls: None,
                 }],
                 ..Default::default()
             },
@@ -733,6 +735,7 @@ async fn test_internal_gateway_enforces_endpoint_rate_limit() {
                         burst_capacity: 1,
                         distributed: false,
                     }),
+                    mtls: None,
                 }],
                 ..Default::default()
             },
@@ -850,4 +853,230 @@ async fn anonymous_mesh_request_has_only_kernel_derived_caller_identity() {
     let body = axum::body::to_bytes(resp.into_body(), 1024).await.unwrap();
     assert_eq!(&body[..], b"verified");
     server.abort();
+}
+
+#[tokio::test]
+async fn internal_gateway_strips_forged_client_cert_and_injects_workload_mtls_when_enabled() {
+    for forward_workload_mtls in [false, true] {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen_headers = Arc::new(tokio::sync::Mutex::new(HeaderMap::new()));
+        let seen_headers_server = seen_headers.clone();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            hyper::server::conn::http1::Builder::new()
+                .serve_connection(
+                    TokioIo::new(stream),
+                    service_fn(move |req: Request<Incoming>| {
+                        let seen = seen_headers_server.clone();
+                        async move {
+                            *seen.lock().await = req.headers().clone();
+                            Ok::<_, std::convert::Infallible>(Response::new(Body::from("ok")))
+                        }
+                    }),
+                )
+                .await
+                .unwrap();
+        });
+
+        let gateway_cfg = Arc::new(proxy::gateway::Gateway::new(None));
+        gateway_cfg
+            .set_route_config(
+                "default/target:v1",
+                common::types::GatewayRouteConfig {
+                    forward_workload_mtls,
+                    ..Default::default()
+                },
+            )
+            .await;
+
+        let (gw, _) = setup_gateway_with(
+            gateway_cfg,
+            supervisor::network::RegisteredEndpoint {
+                addr,
+                h2c: false,
+                request_timeout_ms: None,
+            },
+        )
+        .await;
+
+        let req = Request::builder()
+            .uri("/v1/secrets")
+            .header("host", "target.default.internal")
+            .header("Client-Cert", ":Zm9yZ2VkLWNlcnQ=:")
+            .header("Client-Cert-Chain", ":Zm9yZ2VkLWNoYWlu:")
+            .header("X-Ssl-Client-Verify", "SUCCESS")
+            .body(Body::empty())
+            .unwrap();
+
+        let resp = proxy_handler(
+            State(gw.clone()),
+            test_connect_info(&gw, SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 54321)),
+            req,
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let _ = axum::body::to_bytes(resp.into_body(), 1024).await.unwrap();
+
+        let received = seen_headers.lock().await.clone();
+        assert!(!received.contains_key("client-cert-chain"));
+
+        if !forward_workload_mtls {
+            assert!(
+                !received.contains_key("client-cert"),
+                "forged Client-Cert must be stripped when forward_workload_mtls is false"
+            );
+            assert!(
+                !received.contains_key("x-ssl-client-verify"),
+                "forged X-Ssl-Client-Verify must be stripped when forward_workload_mtls is false"
+            );
+        } else {
+            let expected = gw
+                .workload_identity()
+                .cert_for_app("default/caller:v1")
+                .unwrap();
+            let got_cert = received["client-cert"].to_str().unwrap();
+            assert_eq!(got_cert, expected.rfc9440_header);
+            assert_ne!(got_cert, ":Zm9yZ2VkLWNlcnQ=:");
+            assert_eq!(received["x-ssl-client-verify"], "SUCCESS");
+            let der = proxy::tls::parse_rfc9440_client_cert(got_cert).unwrap();
+            assert_eq!(proxy::tls::compute_x5t_s256(&der), expected.x5t_s256);
+        }
+        server.abort();
+    }
+}
+
+#[tokio::test]
+async fn internal_gateway_enforces_rfc8705_cnf_x5t_s256_against_caller_workload_cert() {
+    use aws_lc_rs::rand::SystemRandom;
+    use aws_lc_rs::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_FIXED_SIGNING};
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use base64::Engine as _;
+
+    let upstream_addr = spawn_h1_test_server(1).await;
+
+    // Mint an ES256 signing key (matching OIDC Hub ES256 signing).
+    let rng = SystemRandom::new();
+    let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).unwrap();
+    let kp = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref()).unwrap();
+    let pub_bytes = kp.public_key().as_ref();
+    let x = URL_SAFE_NO_PAD.encode(&pub_bytes[1..33]);
+    let y = URL_SAFE_NO_PAD.encode(&pub_bytes[33..65]);
+
+    let oidc = Arc::new(proxy::gateway::oidc::OidcProvider::new(
+        common::types::OidcConfig {
+            issuer_url: "https://oidc-hub.internal".into(),
+            audience: "orders-api".into(),
+            jwks_url: None,
+            ca_cert: None,
+            jwks_refresh_secs: 3600,
+            clock_skew_secs: 30,
+        },
+    ));
+    oidc.inject_jwks_key_with_algs(
+        "oidc-ec-1".into(),
+        jsonwebtoken::DecodingKey::from_ec_components(&x, &y).unwrap(),
+        vec![jsonwebtoken::Algorithm::ES256],
+    )
+    .await;
+
+    let gateway_cfg = Arc::new(proxy::gateway::Gateway::new(Some(oidc)));
+    gateway_cfg
+        .set_route_config(
+            "default/target:v1",
+            common::types::GatewayRouteConfig {
+                auth: common::types::AuthPolicy::Authenticated,
+                mtls: common::types::MtlsRequirement::Verified,
+                ..Default::default()
+            },
+        )
+        .await;
+
+    let (gw, _) = setup_gateway_with(
+        gateway_cfg.clone(),
+        supervisor::network::RegisteredEndpoint {
+            addr: upstream_addr,
+            h2c: false,
+            request_timeout_ms: None,
+        },
+    )
+    .await;
+
+    // Bind JWT to default/caller:v1's host-managed X.509 workload certificate thumbprint.
+    let caller_cert = gw
+        .workload_identity()
+        .cert_for_app("default/caller:v1")
+        .unwrap();
+    let exp = (jiff::Timestamp::now().as_second() + 600) as u64;
+    let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::ES256);
+    header.kid = Some("oidc-ec-1".into());
+    let bound_jwt = jsonwebtoken::encode(
+        &header,
+        &serde_json::json!({
+            "iss": "https://oidc-hub.internal",
+            "aud": "orders-api",
+            "sub": caller_cert.spiffe_id,
+            "exp": exp,
+            "cnf": { "x5t#S256": caller_cert.x5t_s256 }
+        }),
+        &jsonwebtoken::EncodingKey::from_ec_der(pkcs8.as_ref()),
+    )
+    .unwrap();
+
+    // 1. Legitimate caller presenting its own certificate-bound JWT -> 200 OK.
+    let ok_req = Request::builder()
+        .method("GET")
+        .uri("/orders")
+        .header("host", "target.default.internal")
+        .header("authorization", format!("Bearer {bound_jwt}"))
+        .body(Body::empty())
+        .unwrap();
+    let ok_resp = proxy_handler(
+        State(gw.clone()),
+        test_connect_info(&gw, SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 54321)),
+        ok_req,
+    )
+    .await
+    .unwrap();
+    assert_eq!(ok_resp.status(), StatusCode::OK);
+
+    // 2. Stolen token replayed by another workload (different eBPF identity) -> 401 Unauthorized.
+    let ns_map = gw.namespace_map.as_ref().unwrap();
+    ns_map
+        .register_tid(
+            9999,
+            ebpf_monitor::common::TidIdentity::new("default", "default/thief:v1"),
+        )
+        .unwrap();
+    ns_map.bind_port(54322, 9999);
+    let replay_req = Request::builder()
+        .method("GET")
+        .uri("/orders")
+        .header("host", "target.default.internal")
+        .header("authorization", format!("Bearer {bound_jwt}"))
+        .body(Body::empty())
+        .unwrap();
+    let replay_err = proxy_handler(
+        State(gw.clone()),
+        test_connect_info(&gw, SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 54322)),
+        replay_req,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(replay_err, StatusCode::UNAUTHORIZED);
+
+    // 3. Stolen token replayed on Edge without mTLS client cert -> 401 Unauthorized.
+    let mut edge_headers = HeaderMap::new();
+    edge_headers.insert(
+        http::header::AUTHORIZATION,
+        HeaderValue::from_str(&format!("Bearer {bound_jwt}")).unwrap(),
+    );
+    assert!(gateway_cfg
+        .authenticate_header_map_with_policy(
+            &edge_headers,
+            &common::types::AuthPolicy::Authenticated,
+        )
+        .await
+        .is_err());
 }

@@ -67,6 +67,7 @@ async fn test_east_west_traffic() {
             auth: common::types::EndpointAuth::None,
             required_scopes: vec![],
             rate_limit: None,
+            mtls: None,
         }],
         ..Default::default()
     };

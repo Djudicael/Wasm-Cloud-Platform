@@ -29,6 +29,7 @@ hyper-util = { version = "0.1.22", features = [
     "tokio",
 ] }
 rustls = { workspace = true }
+rustls-pemfile = "2.2.0"
 tokio-rustls = "0.26.6"
 webpki-roots = "1.0.12"
 http-body-util = "0.1.5"

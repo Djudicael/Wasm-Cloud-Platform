@@ -26,6 +26,7 @@ fn admission_proxy(called: Arc<AtomicBool>, fence_during_start: bool) -> WasmPro
             })
         }),
         max_body_size_bytes: DEFAULT_MAX_BODY_SIZE_BYTES,
+        mtls_forwarding: crate::tls::MtlsForwardingPolicy::default(),
     }
 }
 
@@ -206,6 +207,7 @@ async fn test_wasm_proxy_cold_start() {
         gateway: Arc::new(Gateway::new(None)),
         cold_start,
         max_body_size_bytes: super::DEFAULT_MAX_BODY_SIZE_BYTES,
+        mtls_forwarding: crate::tls::MtlsForwardingPolicy::default(),
     };
 
     let app_id = AppId("test-app".to_string());
@@ -278,6 +280,7 @@ async fn test_select_upstream_prefers_remote_proxy_when_local_node_is_overloaded
         gateway: Arc::new(Gateway::new(None)),
         cold_start,
         max_body_size_bytes: super::DEFAULT_MAX_BODY_SIZE_BYTES,
+        mtls_forwarding: crate::tls::MtlsForwardingPolicy::default(),
     };
 
     let app_id = AppId("test-app".to_string());
@@ -319,7 +322,13 @@ fn edge_forwards_verified_identity_without_a_route_transform() {
             request.append_header(name, "forged").unwrap();
             request.append_header(name, "duplicate").unwrap();
         }
-        super::forwarding::upstream_request_filter(&mut request, &mut ctx).unwrap();
+        super::forwarding::upstream_request_filter(
+            &mut request,
+            &mut ctx,
+            &crate::tls::MtlsForwardingPolicy::default(),
+            None,
+        )
+        .unwrap();
         assert_eq!(request.headers["x-app-id"], "target:v1");
         assert_eq!(
             request.headers.get_all("x-user-id").iter().count(),

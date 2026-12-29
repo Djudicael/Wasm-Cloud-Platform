@@ -269,6 +269,8 @@ fn test_build_deploy_payload_extracts_manifest_routes() {
             circuit_breaker: None,
             transform: None,
             endpoints: Vec::new(),
+            forward_workload_mtls: false,
+            mtls: common::types::MtlsRequirement::None,
         }),
         env: HashMap::new(),
         secrets: HashMap::new(),

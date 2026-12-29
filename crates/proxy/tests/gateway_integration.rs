@@ -46,6 +46,7 @@ async fn test_full_gateway_pipeline_authenticated_route() {
         issuer_url: "https://test-issuer.example.com".to_string(),
         audience: "test-audience".to_string(),
         jwks_url: None,
+        ca_cert: None,
         jwks_refresh_secs: 3600,
         clock_skew_secs: 30,
     };
@@ -319,6 +320,7 @@ async fn test_jwks_cache_refresh_on_stale() {
         issuer_url: "https://test-issuer.example.com".to_string(),
         audience: "test-audience".to_string(),
         jwks_url: None,
+        ca_cert: None,
         jwks_refresh_secs: 1, // 1 second for testing
         clock_skew_secs: 30,
     };
@@ -387,6 +389,7 @@ async fn test_endpoint_rule_evaluation() {
                 auth: common::types::EndpointAuth::None,
                 required_scopes: vec![],
                 rate_limit: None,
+                mtls: None,
             },
             common::types::EndpointRule {
                 path: "/api/admin".to_string(),
@@ -397,6 +400,7 @@ async fn test_endpoint_rule_evaluation() {
                 },
                 required_scopes: vec![],
                 rate_limit: None,
+                mtls: None,
             },
         ],
         ..Default::default()
@@ -430,6 +434,7 @@ fn test_endpoint_rule_scope_requirement() {
             },
             required_scopes: vec!["read:users".to_string()],
             rate_limit: None,
+            mtls: None,
         }],
         ..Default::default()
     };

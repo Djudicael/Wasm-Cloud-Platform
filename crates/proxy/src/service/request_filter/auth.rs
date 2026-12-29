@@ -3,6 +3,50 @@ use pingora_proxy::Session;
 
 use crate::service::{RequestCtx, WasmProxy};
 
+pub(super) async fn enforce_mtls_policy(
+    proxy: &WasmProxy,
+    session: &mut Session,
+    ctx: &RequestCtx,
+    endpoint_rule: Option<&common::types::EndpointRule>,
+) -> PingoraResult<bool> {
+    let requirement = endpoint_rule
+        .and_then(|rule| rule.mtls)
+        .or_else(|| ctx.route_config.as_ref().map(|cfg| cfg.mtls))
+        .unwrap_or(common::types::MtlsRequirement::None);
+
+    if requirement == common::types::MtlsRequirement::None {
+        return Ok(false);
+    }
+
+    let peer_cert = session
+        .digest()
+        .and_then(|digest| digest.ssl_digest.as_ref())
+        .and_then(|ssl| ssl.extension.get::<crate::tls::PeerClientCert>());
+
+    if let Err(err) = crate::gateway::mtls::enforce_mtls_requirement(requirement, peer_cert) {
+        tracing::warn!(
+            requirement = ?requirement,
+            status = err.status_code,
+            error = err.error_code,
+            "mTLS route/endpoint policy denied request"
+        );
+        if err.status_code == 401 {
+            proxy.gateway.metrics.auth_failure_total.inc();
+        } else {
+            proxy.gateway.metrics.authz_denied_total.inc();
+        }
+        crate::gateway::errors::send_gateway_error(
+            session,
+            err.status_code,
+            err.error_code,
+            err.message,
+        )
+        .await?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 pub(super) async fn resolve_effective_auth(
     proxy: &WasmProxy,
     session: &mut Session,

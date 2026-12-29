@@ -15,6 +15,9 @@ pub fn is_identity_header(name: &str) -> bool {
             "x-source-app",
             "x-source-namespace",
             "x-source-tid",
+            "client-cert",
+            "client-cert-chain",
+            "x-ssl-client-verify",
         ]
         .iter()
         .any(|reserved| name.eq_ignore_ascii_case(reserved))

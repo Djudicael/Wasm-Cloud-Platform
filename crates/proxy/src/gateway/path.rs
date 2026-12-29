@@ -198,6 +198,7 @@ mod tests {
             auth,
             required_scopes: vec![],
             rate_limit: None,
+            mtls: None,
         }
     }
 

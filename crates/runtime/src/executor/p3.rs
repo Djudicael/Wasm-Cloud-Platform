@@ -202,6 +202,7 @@ pub(super) fn spawn(
     let engine = prepared.engine.clone();
     let config = Arc::new(prepared.config.clone());
     let env = Arc::new(env);
+    let outbound_mtls = prepared.outbound_mtls.clone();
     let warm_pool_cfg = prepared.p3_warm_pool;
     let warm_pool: Arc<Mutex<VecDeque<WarmP3Slot>>> = Arc::new(Mutex::new(VecDeque::new()));
     let policy = resolve_instance_policy(&config, addr.port())?;
@@ -226,6 +227,7 @@ pub(super) fn spawn(
                 env: env.clone(),
                 socket_check: check.clone(),
                 counters: task_counters.clone(),
+                outbound_mtls: outbound_mtls.clone(),
                 port: addr.port(),
                 warm_pool: warm_pool.clone(),
                 warm_pool_cfg,
@@ -282,15 +284,15 @@ pub(super) fn spawn(
                     accepted = listener.accept() => {
                         let (client, _) = accepted?;
                         let _ = client.set_nodelay(true);
-                        let (pre, engine, config, env, check, counters) =
-                            (pre.clone(), engine.clone(), config.clone(), env.clone(), check.clone(), task_counters.clone());
+                        let (pre, engine, config, env, check, counters, outbound_mtls) =
+                            (pre.clone(), engine.clone(), config.clone(), env.clone(), check.clone(), task_counters.clone(), outbound_mtls.clone());
                         let observer = observer.clone();
                         let warm_pool = warm_pool.clone();
                         let conn_app_id = config.id.0.clone();
                         connections.spawn(async move {
                             let service = service_fn(move |mut req: hyper::Request<hyper::body::Incoming>| {
-                                let (pre, engine, config, env, check, counters) =
-                                    (pre.clone(), engine.clone(), config.clone(), env.clone(), check.clone(), counters.clone());
+                                let (pre, engine, config, env, check, counters, outbound_mtls) =
+                                    (pre.clone(), engine.clone(), config.clone(), env.clone(), check.clone(), counters.clone(), outbound_mtls.clone());
                                 let observer = observer.clone();
                                 let warm_pool = warm_pool.clone();
                                 async move {
@@ -309,7 +311,7 @@ pub(super) fn spawn(
                                             (slot.store, Some(slot.service), slot.created_at, slot.request_count)
                                         }
                                         None => {
-                                            let state = build_store_state(&config, &env, addr.port(), check, Some(counters))?;
+                                            let state = build_store_state(&config, &env, addr.port(), check, Some(counters), outbound_mtls)?;
                                             let mut store = Store::new(&engine, state);
                                             store.limiter(|s| &mut s.limiter);
                                             (store, None, Instant::now(), 0)

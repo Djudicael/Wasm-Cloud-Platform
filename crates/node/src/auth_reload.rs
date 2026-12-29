@@ -2,13 +2,14 @@
 
 use std::sync::Arc;
 
-/// Reload admin auth config from disk on SIGHUP.
+/// Reload admin auth config and mTLS client CA bundles from disk on SIGHUP.
 ///
-/// This keeps token rotation and auth policy changes out of the main startup
-/// path while preserving the current signal-driven behavior.
+/// This keeps token rotation, CA rotation, and auth policy changes out of the
+/// main startup path while preserving the current signal-driven behavior.
 pub(crate) fn setup_sighup_handler(
     auth_config: Arc<tokio::sync::RwLock<common::auth::AuthConfig>>,
     config_path: Option<String>,
+    mtls_reloaders: Vec<proxy::tls::MtlsCaReloader>,
 ) {
     #[cfg(unix)]
     {
@@ -24,6 +25,15 @@ pub(crate) fn setup_sighup_handler(
             };
             loop {
                 stream.recv().await;
+
+                for reloader in &mtls_reloaders {
+                    if let Err(e) = reloader.reload() {
+                        tracing::error!(
+                            error = %e,
+                            "mTLS client CA reload failed - keeping active verifier"
+                        );
+                    }
+                }
 
                 if let Some(ref path) = config_path {
                     tracing::info!("SIGHUP received - reloading auth config from file");

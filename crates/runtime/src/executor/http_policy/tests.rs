@@ -71,7 +71,8 @@ async fn store_extended_limits_bound_http_wire_writes_and_raw_connects() {
             max_fs_write_bytes: None,
             max_table_elements: None,
         });
-        let mut state = super::super::build_store_state(&config, &[], 8080, None, None).unwrap();
+        let mut state =
+            super::super::build_store_state(&config, &[], 8080, None, None, None).unwrap();
         let enforcer = state.policy_enforcer.clone();
         // A raw socket reservation competes with HTTP for the same ceiling.
         let raw = enforcer.check_outbound_tcp_connect(server.addr.ip(), server.addr.port());
@@ -131,7 +132,7 @@ async fn extended_wire_budget_is_shared_between_request_stores() {
     for _ in 0..2 {
         let server = spawn_server(OK, Duration::ZERO, false).await;
         let mut state =
-            super::super::build_store_state(&config, &[], 8080, None, Some(counters.clone()))
+            super::super::build_store_state(&config, &[], 8080, None, Some(counters.clone()), None)
                 .unwrap();
         assert!(
             send(&mut state.http_hooks, &format!("http://{}/", server.addr))
@@ -265,7 +266,8 @@ async fn outgoing_http_uses_store_policy_including_ipv4_ipv6_and_mapped_addresse
             }),
             ..Default::default()
         });
-        let mut state = super::super::build_store_state(&config, &[], 8080, None, None).unwrap();
+        let mut state =
+            super::super::build_store_state(&config, &[], 8080, None, None, None).unwrap();
         use wasmtime_wasi_http::WasiHttpView;
         let future =
             state
@@ -844,4 +846,164 @@ async fn raw_database_exception_does_not_authorize_arbitrary_http_names() {
         .check_outbound_tcp_connect("203.0.113.4".parse().unwrap(), 5432)
         .unwrap();
     hooks.enforcer.record_outbound_disconnect();
+}
+
+#[tokio::test]
+async fn outbound_mtls_presents_host_managed_client_cert_only_to_allowed_hosts() {
+    fn to_pem(label: &str, der: &[u8]) -> Vec<u8> {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut b64 = String::with_capacity(der.len().div_ceil(3) * 4);
+        for chunk in der.chunks(3) {
+            let b0 = chunk[0] as u32;
+            let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+            let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+            let n = (b0 << 16) | (b1 << 8) | b2;
+            b64.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+            b64.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+            b64.push(if chunk.len() > 1 {
+                TABLE[((n >> 6) & 0x3f) as usize] as char
+            } else {
+                '='
+            });
+            b64.push(if chunk.len() > 2 {
+                TABLE[(n & 0x3f) as usize] as char
+            } else {
+                '='
+            });
+        }
+        let mut out = format!("-----BEGIN {label}-----\n");
+        for line in b64.as_bytes().chunks(64) {
+            out.push_str(std::str::from_utf8(line).unwrap());
+            out.push('\n');
+        }
+        out.push_str(&format!("-----END {label}-----\n"));
+        out.into_bytes()
+    }
+
+    #[derive(Debug)]
+    struct RequireExactClientCert {
+        expected_der: Vec<u8>,
+        seen: Arc<AtomicBool>,
+        algs: rustls::crypto::WebPkiSupportedAlgorithms,
+    }
+    impl rustls::server::danger::ClientCertVerifier for RequireExactClientCert {
+        fn offer_client_auth(&self) -> bool {
+            true
+        }
+        fn client_auth_mandatory(&self) -> bool {
+            true
+        }
+        fn root_hint_subjects(&self) -> &[rustls::DistinguishedName] {
+            &[]
+        }
+        fn verify_client_cert(
+            &self,
+            end_entity: &rustls::pki_types::CertificateDer<'_>,
+            _: &[rustls::pki_types::CertificateDer<'_>],
+            _: rustls::pki_types::UnixTime,
+        ) -> Result<rustls::server::danger::ClientCertVerified, rustls::Error> {
+            if end_entity.as_ref() == self.expected_der.as_slice() {
+                self.seen.store(true, Ordering::SeqCst);
+                Ok(rustls::server::danger::ClientCertVerified::assertion())
+            } else {
+                Err(rustls::Error::InvalidCertificate(
+                    rustls::CertificateError::UnknownIssuer,
+                ))
+            }
+        }
+        fn verify_tls12_signature(
+            &self,
+            message: &[u8],
+            cert: &rustls::pki_types::CertificateDer<'_>,
+            dss: &rustls::DigitallySignedStruct,
+        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+            rustls::crypto::verify_tls12_signature(message, cert, dss, &self.algs)
+        }
+        fn verify_tls13_signature(
+            &self,
+            message: &[u8],
+            cert: &rustls::pki_types::CertificateDer<'_>,
+            dss: &rustls::DigitallySignedStruct,
+        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+            rustls::crypto::verify_tls13_signature(message, cert, dss, &self.algs)
+        }
+        fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+            self.algs.supported_schemes()
+        }
+    }
+
+    let cert_der = include_bytes!("../../../testdata/http-policy-cert.der").to_vec();
+    let key_der = include_bytes!("../../../testdata/http-policy-key.der").to_vec();
+    let cert_pem = to_pem("CERTIFICATE", &cert_der);
+    let key_pem = to_pem("PRIVATE KEY", &key_der);
+
+    for (allowed_hosts, should_succeed) in [
+        (vec!["allowed.test".to_string()], true),
+        (vec!["other.test".to_string()], false),
+    ] {
+        let seen_client_cert = Arc::new(AtomicBool::new(false));
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let verifier = Arc::new(RequireExactClientCert {
+            expected_der: cert_der.clone(),
+            seen: seen_client_cert.clone(),
+            algs: provider.signature_verification_algorithms,
+        });
+        let server_cfg = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_client_cert_verifier(verifier)
+            .with_single_cert(
+                vec![rustls::pki_types::CertificateDer::from(cert_der.clone())],
+                rustls::pki_types::PrivateKeyDer::Pkcs8(
+                    rustls::pki_types::PrivatePkcs8KeyDer::from(key_der.clone()),
+                ),
+            )
+            .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_cfg));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            if let Ok((stream, _)) = listener.accept().await {
+                if let Ok(mut tls) = acceptor.accept(stream).await {
+                    let mut buf = [0u8; 512];
+                    let _ = tls.read(&mut buf).await;
+                    let _ = tls.write_all(OK).await;
+                    let _ = tls.shutdown().await;
+                }
+            }
+        });
+
+        let material = OutboundMtlsMaterial {
+            client_cert_pem: cert_pem.clone(),
+            client_key_pem: key_pem.clone(),
+            server_ca_pem: Some(cert_pem.clone()),
+            allowed_hosts,
+        };
+        let mtls_client = Arc::new(OutboundMtlsClient::from_material(&material).unwrap());
+
+        let mut hooks = hooks().with_outbound_mtls(Some(mtls_client));
+        resolve_to(&mut hooks, vec![addr]);
+
+        let result = send(&mut hooks, "https://allowed.test/").await;
+        if should_succeed {
+            let (resp, io) = result.expect("allowed host must succeed with outbound mTLS");
+            assert_eq!(resp.status(), 200);
+            let _ = collect(resp, io).await.unwrap();
+            assert!(
+                seen_client_cert.load(Ordering::SeqCst),
+                "mTLS server must observe exact client leaf certificate"
+            );
+        } else {
+            assert!(
+                result.is_err(),
+                "unlisted host must not receive outbound mTLS client certificate"
+            );
+            assert!(
+                !seen_client_cert.load(Ordering::SeqCst),
+                "client cert must never be presented to unlisted host"
+            );
+        }
+        server_task.abort();
+    }
 }

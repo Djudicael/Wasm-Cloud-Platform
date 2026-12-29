@@ -51,6 +51,16 @@ pub enum GatewayAction {
         #[arg(long, default_value = "30")]
         reset_timeout: u32,
     },
+    /// Set mTLS policy and internal workload mTLS forwarding for a route
+    SetMtls {
+        app_id: String,
+        /// Route-level mTLS requirement: none | present | verified
+        #[arg(long, default_value = "none")]
+        mtls: String,
+        /// Inject host-managed SPIFFE Client-Cert on internal_gateway calls to this app
+        #[arg(long)]
+        forward_workload_mtls: bool,
+    },
     /// Show gateway config for a route
     Show { app_id: String },
     /// Remove gateway config for a route (revert to public)
@@ -140,6 +150,32 @@ pub async fn run(
                 circuit_breaker: Some(cb),
                 ..Default::default()
             };
+            publish_config_update(bus, app_id, config).await
+        }
+        GatewayAction::SetMtls {
+            app_id,
+            mtls,
+            forward_workload_mtls,
+        } => {
+            let app_id = parse_app_id(&app_id)?;
+            let mtls_req = match mtls.trim().to_ascii_lowercase().as_str() {
+                "none" => common::types::MtlsRequirement::None,
+                "present" => common::types::MtlsRequirement::Present,
+                "verified" => common::types::MtlsRequirement::Verified,
+                other => anyhow::bail!(
+                    "unknown mTLS requirement '{other}'; expected none | present | verified"
+                ),
+            };
+            // Preserve existing route settings (auth, cors, rate_limit, endpoints) when present.
+            let url = format!("{}/admin/gateway/{}", node_api, app_id.0);
+            let mut config = match http.get(&url).send().await {
+                Ok(resp) if resp.status().is_success() => {
+                    resp.json::<GatewayRouteConfig>().await.unwrap_or_default()
+                }
+                _ => GatewayRouteConfig::default(),
+            };
+            config.mtls = mtls_req;
+            config.forward_workload_mtls = forward_workload_mtls;
             publish_config_update(bus, app_id, config).await
         }
         GatewayAction::Show { app_id } => {
