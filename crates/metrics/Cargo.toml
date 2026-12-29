@@ -1,18 +1,18 @@
 [package]
 name = "metrics"
-version = "0.1.0"
+version = "0.1.9"
 license.workspace = true
 edition = "2021"
 
 [dependencies]
 prometheus = { workspace = true }
-common = { version = "0.1.0", path = "../common" }
+common = { version = "0.1.9", path = "../common" }
 axum.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 tracing.workspace = true
-storage = { version = "0.1.0", path = "../storage" }
+storage = { version = "0.1.9", path = "../storage" }
 opentelemetry = { version = "0.33.1", features = ["trace", "metrics"] }
 opentelemetry-otlp = { version = "0.33.1", features = [
     "trace",

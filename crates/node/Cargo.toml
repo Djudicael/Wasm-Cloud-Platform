@@ -1,7 +1,7 @@
 
 [package]
 name = "node"
-version = "0.1.0"
+version = "0.1.9"
 license.workspace = true
 edition = "2021"
 
@@ -13,7 +13,7 @@ path = "src/main.rs"
 ebpf = ["ebpf-monitor/ebpf"]
 
 [dev-dependencies]
-e2e = { version = "0.1.0", path = "../e2e" }
+e2e = { version = "0.1.9", path = "../e2e" }
 uuid = { workspace = true }
 serde_json = { workspace = true }
 tempfile = "3.27.0"
@@ -45,16 +45,16 @@ rustls = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 toml = "1.2.3"
-common = { version = "0.1.0", path = "../common" }
-storage = { version = "0.1.0", path = "../storage" }
-runtime = { version = "0.1.0", path = "../runtime" }
-supervisor = { version = "0.1.0", path = "../supervisor" }
-proxy = { version = "0.1.0", path = "../proxy" }
-messaging = { version = "0.1.0", path = "../messaging" }
-metrics = { version = "0.1.0", path = "../metrics" }
-secrets = { version = "0.1.0", path = "../secrets" }
-billing = { version = "0.1.0", path = "../billing" }
+common = { version = "0.1.9", path = "../common" }
+storage = { version = "0.1.9", path = "../storage" }
+runtime = { version = "0.1.9", path = "../runtime" }
+supervisor = { version = "0.1.9", path = "../supervisor" }
+proxy = { version = "0.1.9", path = "../proxy" }
+messaging = { version = "0.1.9", path = "../messaging" }
+metrics = { version = "0.1.9", path = "../metrics" }
+secrets = { version = "0.1.9", path = "../secrets" }
+billing = { version = "0.1.9", path = "../billing" }
 async-nats = { workspace = true }
-ebpf-monitor = { version = "0.1.0", path = "../ebpf-monitor" }
-config = { version = "0.1.0", path = "../config" }
-internal_gateway = { version = "0.1.0", path = "../internal_gateway" }
+ebpf-monitor = { version = "0.1.9", path = "../ebpf-monitor" }
+config = { version = "0.1.9", path = "../config" }
+internal_gateway = { version = "0.1.9", path = "../internal_gateway" }

@@ -1,6 +1,6 @@
 [package]
 name = "vm-testbed"
-version = "0.1.0"
+version = "0.1.9"
 license.workspace = true
 edition = "2021"
 description = "MicroVM-based testbed for pre-production validation of the Wasm Cloud Platform using Firecracker"
@@ -25,8 +25,8 @@ thiserror = { workspace = true }
 clap = { workspace = true, features = ["derive", "env"] }
 which = "8.0.7"
 
-common = { version = "0.1.0", path = "../common" }
-messaging = { version = "0.1.0", path = "../messaging" }
+common = { version = "0.1.9", path = "../common" }
+messaging = { version = "0.1.9", path = "../messaging" }
 sha2 = { workspace = true }
 hex = { workspace = true }
 

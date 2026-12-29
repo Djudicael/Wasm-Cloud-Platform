@@ -1,6 +1,6 @@
 [package]
 name = "deploy-ingress"
-version = "0.1.0"
+version = "0.1.9"
 license.workspace = true
 edition = "2021"
 
@@ -28,8 +28,8 @@ base64 = "0.23.1"
 ed25519-dalek = "3.0.0"
 sigstore-verify = "0.18.0"
 
-common = { version = "0.1.0", path = "../common" }
-storage = { version = "0.1.0", path = "../storage" }
-secrets = { version = "0.1.0", path = "../secrets" }
-messaging = { version = "0.1.0", path = "../messaging" }
-node = { version = "0.1.0", path = "../node" }
+common = { version = "0.1.9", path = "../common" }
+storage = { version = "0.1.9", path = "../storage" }
+secrets = { version = "0.1.9", path = "../secrets" }
+messaging = { version = "0.1.9", path = "../messaging" }
+node = { version = "0.1.9", path = "../node" }

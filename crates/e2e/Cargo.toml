@@ -1,6 +1,6 @@
 [package]
 name = "e2e"
-version = "0.1.0"
+version = "0.1.9"
 license.workspace = true
 edition = "2021"
 description = "End-to-end and chaos testing framework for the Wasm Cloud Platform"
@@ -51,9 +51,9 @@ jiff = { workspace = true }
 uuid = { workspace = true, features = ["v4"] }
 
 # Local crates - types, events, storage
-common = { version = "0.1.0", path = "../common" }
-messaging = { version = "0.1.0", path = "../messaging" }
-storage = { version = "0.1.0", path = "../storage" }
+common = { version = "0.1.9", path = "../common" }
+messaging = { version = "0.1.9", path = "../messaging" }
+storage = { version = "0.1.9", path = "../storage" }
 
 [dev-dependencies]
 # Tracing subscriber (test log initialization)
@@ -68,8 +68,8 @@ assert_cmd = "2.2.2"
 axum = { workspace = true }
 
 # Runtime and billing for test-only direct access
-runtime = { version = "0.1.0", path = "../runtime" }
-billing = { version = "0.1.0", path = "../billing" }
+runtime = { version = "0.1.9", path = "../runtime" }
+billing = { version = "0.1.9", path = "../billing" }
 tonic = { version = "0.14.11", features = ["transport"] }
 tonic-prost = "0.14.11"
 prost = "0.14.6"

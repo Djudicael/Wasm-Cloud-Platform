@@ -1,6 +1,6 @@
 [package]
 name = "ebpf-monitor"
-version = "0.1.0"
+version = "0.1.9"
 license.workspace = true
 edition = "2021"
 
@@ -15,7 +15,7 @@ ebpf = ["dep:aya", "dep:aya-log", "dep:anyhow"]
 [dependencies]
 aya = { workspace = true, optional = true }
 aya-log = { workspace = true, optional = true }
-common = { version = "0.1.0", path = "../common" }
+common = { version = "0.1.9", path = "../common" }
 prometheus = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
