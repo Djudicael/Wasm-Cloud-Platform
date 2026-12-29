@@ -62,8 +62,10 @@ struct JwksCache {
     /// Map from key ID (kid) to the decoded public key and allowed algorithms.
     keys: HashMap<String, CachedJwk>,
 
-    /// When the JWKS was last fetched.
-    fetched_at: Instant,
+    /// When the JWKS was last fetched (`None` forces an initial fetch without
+    /// subtracting from `Instant::now()`, which would panic on freshly booted
+    /// Linux/Firecracker nodes whose monotonic uptime is < 1 hour).
+    fetched_at: Option<Instant>,
 }
 
 #[derive(serde::Deserialize)]
@@ -257,7 +259,7 @@ impl OidcProvider {
             config,
             jwks: Arc::new(RwLock::new(JwksCache {
                 keys: HashMap::new(),
-                fetched_at: Instant::now() - Duration::from_secs(3601), // force initial fetch
+                fetched_at: None,
             })),
             refresh_lock: Arc::new(tokio::sync::Mutex::new(())),
             last_unknown_kid_refresh: Arc::new(Mutex::new(None)),
@@ -336,7 +338,7 @@ impl OidcProvider {
         let mut cache = self.jwks.write().await;
         let key_count = keys.len();
         cache.keys = keys;
-        cache.fetched_at = Instant::now();
+        cache.fetched_at = Some(Instant::now());
         tracing::info!(key_count, "JWKS refreshed from OIDC provider");
 
         Ok(())
@@ -349,7 +351,10 @@ impl OidcProvider {
     }
 
     fn is_cache_stale(&self, cache: &JwksCache) -> bool {
-        cache.fetched_at.elapsed().as_secs() > self.config.jwks_refresh_secs * 2
+        match cache.fetched_at {
+            None => true,
+            Some(fetched_at) => fetched_at.elapsed().as_secs() > self.config.jwks_refresh_secs * 2,
+        }
     }
 
     /// Refresh stale JWKS single-flight, falling back to existing cached keys on
@@ -529,13 +534,13 @@ impl OidcProvider {
     ) {
         let mut cache = self.jwks.write().await;
         cache.keys.insert(kid, CachedJwk { key, allowed_algs });
-        cache.fetched_at = Instant::now();
+        cache.fetched_at = Some(Instant::now());
     }
 
     /// Set the cache fetch time (test helper).
     pub async fn set_cache_fetched_at(&self, instant: Instant) {
         let mut cache = self.jwks.write().await;
-        cache.fetched_at = instant;
+        cache.fetched_at = Some(instant);
     }
 }
 
@@ -703,7 +708,14 @@ mod tests {
         provider.refresh_jwks().await.unwrap();
 
         let cache = provider.jwks.read().await;
-        assert!(cache.fetched_at.elapsed().as_secs() < 5);
+        assert!(
+            cache
+                .fetched_at
+                .expect("fetched_at set")
+                .elapsed()
+                .as_secs()
+                < 5
+        );
         drop(cache);
         assert_eq!(state.discovery_hits.load(Ordering::SeqCst), 1);
         assert_eq!(state.jwks_hits.load(Ordering::SeqCst), 1);

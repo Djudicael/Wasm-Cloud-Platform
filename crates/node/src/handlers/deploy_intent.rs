@@ -881,13 +881,12 @@ pub async fn process_deploy_intent(
     if !request.api_keys.is_empty() {
         ctx.store
             .save_api_keys(&request.app_id.0, &request.api_keys)?;
-        let _ = ctx
-            .bus
-            .publish(&Event::GatewayConfigUpdate {
+        ctx.bus
+            .publish(&Event::ApiKeysUpdate {
                 app_id: request.app_id.clone(),
-                config: request.gateway_config.unwrap_or_default(),
+                keys: request.api_keys.clone(),
             })
-            .await;
+            .await?;
     }
 
     audit_deploy_intent(

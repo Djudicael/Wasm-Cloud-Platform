@@ -2285,6 +2285,7 @@ async fn async_main() -> anyhow::Result<()> {
         gateway: gateway.clone(),
         max_body_size_bytes: 10 * 1024 * 1024, // 10 MB
         mtls_forwarding: base_mtls_forwarding,
+        timeouts: proxy::config::ProxyTimeouts::default(),
     };
 
     let mut tls_listeners = Vec::new();
@@ -3555,10 +3556,11 @@ async fn async_main() -> anyhow::Result<()> {
                                 })),
                             );
                         }
-                        // Publish event so all nodes update their validators
-                        let event = messaging::events::Event::GatewayConfigUpdate {
+                        // Publish ApiKeysUpdate so all nodes persist and update their
+                        // API key validators without overwriting GatewayRouteConfig.
+                        let event = messaging::events::Event::ApiKeysUpdate {
                             app_id: app_id.clone(),
-                            config: common::types::GatewayRouteConfig::default(),
+                            keys: body.clone(),
                         };
                         let _ = bus.publish(&event).await;
                         (

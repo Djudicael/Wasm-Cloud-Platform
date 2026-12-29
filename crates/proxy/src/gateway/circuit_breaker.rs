@@ -57,6 +57,16 @@ impl CircuitAdmission {
         let success = !self.manager.response_failed(&self.app, status);
         self.complete(success);
     }
+
+    /// Release an admission when the request failed purely on the downstream
+    /// client side (never reaching upstream). Re-opens a `HalfOpen` probe
+    /// without counting an upstream failure or advancing the cooldown timer.
+    pub fn cancel_without_upstream_fault(mut self) {
+        if self.probe {
+            self.manager.release_probe(&self);
+            self.probe = false;
+        }
+    }
 }
 
 impl Drop for CircuitAdmission {
@@ -158,6 +168,21 @@ impl CircuitBreakerManager {
                 failures = circuit.consecutive_failures,
                 "circuit breaker: CLOSED ? OPEN (too many failures)"
             );
+        }
+    }
+
+    fn release_probe(&self, admission: &CircuitAdmission) {
+        let Some(mut circuit) = self.circuits.get_mut(&admission.app) else {
+            return;
+        };
+        if !Arc::ptr_eq(&circuit.epoch, &admission.epoch) {
+            return;
+        }
+        if circuit.state == CircuitState::HalfOpen {
+            // Return to Open without advancing `last_state_change` so the next
+            // healthy caller can immediately run the recovery probe.
+            circuit.state = CircuitState::Open;
+            circuit.epoch = Arc::new(());
         }
     }
 

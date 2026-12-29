@@ -153,6 +153,7 @@ pub(super) async fn authorize_request(
     proxy: &WasmProxy,
     session: &mut Session,
     ctx: &RequestCtx,
+    effective_auth: &crate::gateway::config::AuthPolicy,
     endpoint_rule: Option<&common::types::EndpointRule>,
 ) -> PingoraResult<bool> {
     let Some(identity) = ctx.user_identity.as_ref() else {
@@ -175,29 +176,7 @@ pub(super) async fn authorize_request(
         return Ok(false);
     };
 
-    let authorized = match endpoint_rule {
-        Some(rule) => {
-            let roles_ok = match &rule.auth {
-                common::types::EndpointAuth::Roles {
-                    allowed_roles,
-                    client_id,
-                } => crate::gateway::authz::authorize_roles(
-                    identity,
-                    allowed_roles,
-                    client_id.as_deref(),
-                ),
-                _ => true,
-            };
-            let scopes_ok =
-                crate::gateway::authz::authorize_scopes(identity, &rule.required_scopes);
-            roles_ok && scopes_ok
-        }
-        None => ctx
-            .route_config
-            .as_ref()
-            .map(|cfg| crate::gateway::authz::authorize(identity, &cfg.auth))
-            .unwrap_or(true),
-    };
+    let authorized = authorize_effective_policy(identity, effective_auth, endpoint_rule);
     if !authorized {
         tracing::warn!(user = %identity.sub, "authorization denied");
         proxy.gateway.metrics.authz_denied_total.inc();
@@ -211,4 +190,59 @@ pub(super) async fn authorize_request(
         return Ok(true);
     }
     Ok(false)
+}
+
+fn authorize_effective_policy(
+    identity: &crate::gateway::oidc::UserIdentity,
+    effective_auth: &crate::gateway::config::AuthPolicy,
+    endpoint_rule: Option<&common::types::EndpointRule>,
+) -> bool {
+    let roles_ok = crate::gateway::authz::authorize(identity, effective_auth);
+    let scopes_ok = endpoint_rule
+        .map(|rule| crate::gateway::authz::authorize_scopes(identity, &rule.required_scopes))
+        .unwrap_or(true);
+    roles_ok && scopes_ok
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inherited_endpoint_rule_still_enforces_route_roles_policy() {
+        let route_auth = crate::gateway::config::AuthPolicy::Roles {
+            allowed_roles: vec!["admin".into()],
+            client_id: None,
+        };
+        let inherited_rule = common::types::EndpointRule {
+            path: "/admin/stats".into(),
+            methods: vec!["GET".into()],
+            auth: common::types::EndpointAuth::Inherit,
+            required_scopes: vec![],
+            rate_limit: None,
+            mtls: None,
+        };
+        let unprivileged = crate::gateway::oidc::UserIdentity {
+            sub: "user-1".into(),
+            email: None,
+            roles: vec!["viewer".into()],
+            raw_claims: serde_json::json!({}),
+        };
+        let privileged = crate::gateway::oidc::UserIdentity {
+            sub: "admin-1".into(),
+            email: None,
+            roles: vec!["admin".into()],
+            raw_claims: serde_json::json!({}),
+        };
+
+        assert!(
+            !authorize_effective_policy(&unprivileged, &route_auth, Some(&inherited_rule)),
+            "EndpointAuth::Inherit must enforce inherited route AuthPolicy::Roles"
+        );
+        assert!(authorize_effective_policy(
+            &privileged,
+            &route_auth,
+            Some(&inherited_rule)
+        ));
+    }
 }

@@ -14,12 +14,16 @@ impl UpstreamHealthChecker {
         UpstreamHealthChecker {
             registry,
             http_client: reqwest::Client::builder()
+                .connect_timeout(std::time::Duration::from_secs(2))
                 .timeout(std::time::Duration::from_secs(5))
+                .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .unwrap_or_default(),
             h2c_client: reqwest::Client::builder()
                 .http2_prior_knowledge()
+                .connect_timeout(std::time::Duration::from_secs(2))
                 .timeout(std::time::Duration::from_secs(5))
+                .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .unwrap_or_default(),
         }
@@ -172,5 +176,72 @@ mod tests {
         );
         assert!(registry.is_app_healthy(&app_id.0).await);
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn upstream_health_checker_does_not_follow_redirects() {
+        let target_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target_listener.local_addr().unwrap();
+        let target_hit = Arc::new(AtomicBool::new(false));
+        let target_hit_clone = target_hit.clone();
+        let target_app = axum::Router::new().route(
+            "/secret",
+            axum::routing::get(move || {
+                let target_hit_clone = target_hit_clone.clone();
+                async move {
+                    target_hit_clone.store(true, Ordering::SeqCst);
+                    axum::http::StatusCode::OK
+                }
+            }),
+        );
+        let target_server = tokio::spawn(async move {
+            let _ = axum::serve(target_listener, target_app).await;
+        });
+
+        let evil_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let evil_addr = evil_listener.local_addr().unwrap();
+        let redirect_url = format!("http://{target_addr}/secret");
+        let evil_app = axum::Router::new().route(
+            "/health",
+            axum::routing::get(move || {
+                let redirect_url = redirect_url.clone();
+                async move { axum::response::Redirect::temporary(&redirect_url) }
+            }),
+        );
+        let evil_server = tokio::spawn(async move {
+            let _ = axum::serve(evil_listener, evil_app).await;
+        });
+
+        let registry = Arc::new(UpstreamRegistry::new());
+        let app_id = AppId("default/redirect-health:v1".to_string());
+        registry
+            .add(
+                &app_id,
+                UpstreamEndpoint {
+                    addr: evil_addr,
+                    h2c: false,
+                },
+            )
+            .await;
+        registry
+            .register_health_check(&app_id.0, AppHealthCheckConfig::default())
+            .await;
+
+        let checker = UpstreamHealthChecker::new(registry.clone());
+        for _ in 0..3 {
+            checker.check_all_apps().await;
+        }
+
+        assert!(
+            !target_hit.load(Ordering::SeqCst),
+            "health checker must never follow 3xx redirects to internal targets"
+        );
+        assert_eq!(
+            registry.app_health_registry.read().await.get(&app_id.0),
+            Some((0, 1))
+        );
+        assert!(!registry.is_app_healthy(&app_id.0).await);
+        evil_server.abort();
+        target_server.abort();
     }
 }

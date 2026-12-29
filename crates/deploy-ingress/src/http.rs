@@ -432,13 +432,13 @@ async fn process_deploy_intent(
         state
             .store
             .save_api_keys(&request.app_id.0, &request.api_keys)?;
-        let _ = state
+        state
             .bus
-            .publish(&Event::GatewayConfigUpdate {
+            .publish(&Event::ApiKeysUpdate {
                 app_id: request.app_id.clone(),
-                config: request.gateway_config.clone().unwrap_or_default(),
+                keys: request.api_keys.clone(),
             })
-            .await;
+            .await?;
     }
 
     write_audit(

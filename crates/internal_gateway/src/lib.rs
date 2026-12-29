@@ -732,6 +732,10 @@ async fn forward_with_budget_pooled(
                     }
                 })));
                 if let Some(pool) = h2_pool {
+                    // Detach the shared h2c driver BEFORE publishing to `h2_pool`
+                    // so a timeout/cancellation on this initiating request cannot
+                    // abort sibling multiplexed streams or skip driver-exit eviction.
+                    connection.keep_for_response_body();
                     pool.lock().await.insert(endpoint.addr, (conn_id, sender.clone()));
                 }
                 // Release connect lock BEFORE awaiting response so waiting
@@ -1273,7 +1277,7 @@ async fn proxy_handler(
         Ok(resp) => {
             gw.rate_limiter
                 .record_success(&caller_identity.app_id, peer_addr.ip());
-            admission.complete(true);
+            admission.response(resp.status().as_u16());
             Ok(resp)
         }
         Err(e) => {

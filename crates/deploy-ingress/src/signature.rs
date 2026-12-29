@@ -363,24 +363,55 @@ fn verify_cosign_payload_signature(
                 .and_then(|v| v.as_str())
                 .map(str::to_string)
         });
+    // Security: extract policy claims strictly from the signed cosign payload.
+    // Never fall back to unsigned outer request metadata, and reject fail-closed
+    // if outer metadata contradicts signed claims.
     let issuer = payload_json
         .get("optional")
         .and_then(|v| v.get("issuer"))
         .and_then(|v| v.as_str())
-        .map(str::to_string)
-        .or_else(|| signature_meta.issuer.clone());
+        .map(str::to_string);
     let identity = payload_json
         .get("optional")
         .and_then(|v| v.get("identity"))
         .and_then(|v| v.as_str())
-        .map(str::to_string)
-        .or_else(|| signature_meta.identity.clone());
+        .map(str::to_string);
     let namespace = payload_json
         .get("optional")
         .and_then(|v| v.get("namespace"))
         .and_then(|v| v.as_str())
-        .map(str::to_string)
-        .or_else(|| signature_meta.namespace.clone());
+        .map(str::to_string);
+
+    for (field, outer, signed) in [
+        (
+            "issuer",
+            signature_meta.issuer.as_deref(),
+            issuer.as_deref(),
+        ),
+        (
+            "identity",
+            signature_meta.identity.as_deref(),
+            identity.as_deref(),
+        ),
+        (
+            "repository",
+            signature_meta.repository.as_deref(),
+            repository.as_deref(),
+        ),
+        (
+            "namespace",
+            signature_meta.namespace.as_deref(),
+            namespace.as_deref(),
+        ),
+    ] {
+        if let Some(outer_val) = outer {
+            if signed != Some(outer_val) {
+                return Err(PlatformError::security(format!(
+                    "cosign unsigned metadata '{field}' does not match signed payload claim"
+                )));
+            }
+        }
+    }
 
     enforce_expected_namespace(namespace.as_deref(), expected_namespace)?;
     enforce_allowed_claim("issuer", issuer.as_deref(), &policy.allowed_issuers)?;
@@ -854,5 +885,56 @@ mod tests {
         )
         .expect_err("sigstore-bundle without issuer/identity allowlists must fail closed");
         assert!(err.to_string().contains("allowed_issuers"));
+    }
+
+    #[test]
+    fn cosign_rejects_unsigned_outer_metadata_spoofing_when_optional_claims_omitted() {
+        let sha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let payload = serde_json::json!({
+            "critical": {
+                "identity": { "docker-reference": "ghcr.io/example-org/hello" },
+                "image": { "docker-manifest-digest": format!("sha256:{sha256}") },
+                "type": "cosign container image signature"
+            },
+            "optional": {
+                "repository": "example-org/hello"
+            }
+        })
+        .to_string();
+        let signing_key = SigningKey::from_bytes(&[9u8; 32]);
+        let sig = signing_key.sign(payload.as_bytes());
+        let artifact = RemoteArtifactSource {
+            url: "https://example.test/app.wasm".to_string(),
+            reference: None,
+            sha256: sha256.to_string(),
+            credential_ref: None,
+            signature: Some(ArtifactSignature {
+                algorithm: "cosign-ed25519".to_string(),
+                public_key: test_pubkey_b64(9),
+                signature: STANDARD.encode(sig.to_bytes()),
+                payload: Some(payload),
+                // Attacker supplies unsigned outer metadata claiming trusted issuer/namespace
+                issuer: Some("https://token.actions.githubusercontent.com".to_string()),
+                identity: Some("ci-bot".to_string()),
+                repository: None,
+                namespace: Some("production".to_string()),
+            }),
+        };
+
+        let err = verify_artifact_signature(
+            &SignaturePolicy {
+                require_signature: true,
+                trusted_public_keys: vec![test_pubkey_b64(9)],
+                allowed_issuers: vec!["https://token.actions.githubusercontent.com".to_string()],
+                allowed_identities: vec!["ci-bot".to_string()],
+                allowed_repositories: vec!["example-org/hello".to_string()],
+                allowed_namespaces: vec!["production".to_string()],
+            },
+            sha256,
+            &artifact,
+            Some("production"),
+        )
+        .expect_err("unsigned outer metadata must never satisfy cosign policy claims");
+        assert!(err.to_string().contains("unsigned metadata"));
     }
 }

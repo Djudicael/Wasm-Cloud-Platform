@@ -98,6 +98,10 @@ pub enum Event {
     GatewayConfigRemove {
         app_id: AppId,
     },
+    ApiKeysUpdate {
+        app_id: AppId,
+        keys: Vec<common::types::ApiKeyRecord>,
+    },
     DeployIngressArtifactReplicated {
         source_ingress_id: String,
         artifact_url: String,
@@ -362,6 +366,12 @@ impl Event {
             Event::GatewayConfigRemove { app_id, .. } => {
                 format!(
                     "gateway.config.remove.{}",
+                    sanitize_event_subject_token(&app_id.0)
+                )
+            }
+            Event::ApiKeysUpdate { app_id, .. } => {
+                format!(
+                    "gateway.config.api_keys.{}",
                     sanitize_event_subject_token(&app_id.0)
                 )
             }

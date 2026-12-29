@@ -605,6 +605,7 @@ async fn https_h2_alpn_and_h1_preserve_authority_and_strip_forged_mtls_headers()
         cold_start: Arc::new(|_| Box::pin(async { None })),
         max_body_size_bytes: DEFAULT_MAX_BODY_SIZE_BYTES,
         mtls_forwarding: MtlsForwardingPolicy::default(),
+        timeouts: ProxyTimeouts::default(),
     };
 
     let http_port = pick_free_port();

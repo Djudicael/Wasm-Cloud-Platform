@@ -68,7 +68,7 @@ impl ProxyServer {
             keepalive_idle_timeout_secs = timeouts.keepalive_idle_timeout.as_secs(),
             max_header_size = timeouts.max_header_size,
             max_connections_per_ip = timeouts.max_connections_per_ip,
-            "proxy timeouts configured (Pingora uses its internal defaults for transport-level timeouts)"
+            "proxy timeouts configured"
         );
 
         let mut server = Server::new(None).expect("Pingora server init failed");
@@ -78,6 +78,7 @@ impl ProxyServer {
         // still stripping any caller-supplied Client-Cert / X-Ssl-Client-Verify.
         let mut http_proxy = proxy.clone();
         http_proxy.mtls_forwarding.forward_client_cert_header = false;
+        http_proxy.timeouts = timeouts.clone();
 
         // Pingora cannot reliably peek for the cleartext HTTP/2 preface after a
         // TLS handshake. Keep h2c on the cleartext listener only and use ALPN
@@ -107,6 +108,7 @@ impl ProxyServer {
 
             let mut tls_proxy = proxy.clone();
             tls_proxy.mtls_forwarding = listener.forwarding;
+            tls_proxy.timeouts = timeouts.clone();
 
             let mut tls_service =
                 ProxyServiceBuilder::new(&server.configuration, tls_proxy).build();

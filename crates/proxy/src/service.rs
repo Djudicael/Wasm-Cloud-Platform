@@ -92,6 +92,9 @@ pub struct WasmProxy {
     /// Per-listener RFC 9440 `Client-Cert` / `X-Ssl-Client-Verify` sanitization
     /// and forwarding policy.
     pub mtls_forwarding: crate::tls::MtlsForwardingPolicy,
+
+    /// Transport-level header size, keepalive, and upstream timeout limits.
+    pub timeouts: crate::config::ProxyTimeouts,
 }
 
 impl WasmProxy {
@@ -213,6 +216,6 @@ impl ProxyHttp for WasmProxy {
         error: Option<&pingora_core::Error>,
         ctx: &mut Self::CTX,
     ) {
-        forwarding::logging(self, session, ctx, error.is_none()).await;
+        forwarding::logging(self, session, ctx, error).await;
     }
 }

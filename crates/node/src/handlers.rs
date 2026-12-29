@@ -128,6 +128,7 @@ impl EventDispatcher {
                         | Event::ConfigUpdate { .. }
                         | Event::GatewayConfigUpdate { .. }
                         | Event::GatewayConfigRemove { .. }
+                        | Event::ApiKeysUpdate { .. }
                         | Event::SecretUpdate { .. }
                         | Event::SecretDelete { .. }
                 );
@@ -377,6 +378,9 @@ impl EventDispatcher {
             }
             Event::GatewayConfigRemove { app_id } => {
                 self.handle_gateway_config_remove(app_id).await
+            }
+            Event::ApiKeysUpdate { app_id, keys } => {
+                self.handle_api_keys_update(app_id, keys).await
             }
             // ── Configuration Hot-Reload ──────────────────────────────────
             Event::ConfigHotReload { node_id, changes } => {
@@ -750,6 +754,14 @@ impl EventDispatcher {
 
     async fn handle_gateway_config_remove(&self, app_id: AppId) -> Result<(), PlatformError> {
         cluster_runtime::handle_gateway_config_remove(self.cluster_runtime_context(), app_id).await
+    }
+
+    async fn handle_api_keys_update(
+        &self,
+        app_id: AppId,
+        keys: Vec<common::types::ApiKeyRecord>,
+    ) -> Result<(), PlatformError> {
+        cluster_runtime::handle_api_keys_update(self.cluster_runtime_context(), app_id, keys).await
     }
 
     /// Register a peer-owned instance with the local upstream table.

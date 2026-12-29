@@ -90,10 +90,8 @@ pub async fn run(
                 },
                 other => anyhow::bail!("unknown auth policy: {}", other),
             };
-            let config = GatewayRouteConfig {
-                auth,
-                ..Default::default()
-            };
+            let mut config = fetch_existing_gateway_config(node_api, http, &app_id).await?;
+            config.auth = auth;
             publish_config_update(bus, app_id, config).await
         }
         GatewayAction::SetCors {
@@ -111,10 +109,8 @@ pub async fn run(
                 allow_credentials: credentials,
                 max_age_secs: max_age,
             };
-            let config = GatewayRouteConfig {
-                cors: Some(cors),
-                ..Default::default()
-            };
+            let mut config = fetch_existing_gateway_config(node_api, http, &app_id).await?;
+            config.cors = Some(cors);
             publish_config_update(bus, app_id, config).await
         }
         GatewayAction::SetRateLimit {
@@ -129,10 +125,8 @@ pub async fn run(
                 burst_capacity: burst,
                 distributed,
             };
-            let config = GatewayRouteConfig {
-                rate_limit: Some(rate_limit),
-                ..Default::default()
-            };
+            let mut config = fetch_existing_gateway_config(node_api, http, &app_id).await?;
+            config.rate_limit = Some(rate_limit);
             publish_config_update(bus, app_id, config).await
         }
         GatewayAction::SetCircuitBreaker {
@@ -146,10 +140,8 @@ pub async fn run(
                 reset_timeout_secs: reset_timeout,
                 failure_criteria: common::types::FailureCriteria::ServerErrors,
             };
-            let config = GatewayRouteConfig {
-                circuit_breaker: Some(cb),
-                ..Default::default()
-            };
+            let mut config = fetch_existing_gateway_config(node_api, http, &app_id).await?;
+            config.circuit_breaker = Some(cb);
             publish_config_update(bus, app_id, config).await
         }
         GatewayAction::SetMtls {
@@ -166,14 +158,7 @@ pub async fn run(
                     "unknown mTLS requirement '{other}'; expected none | present | verified"
                 ),
             };
-            // Preserve existing route settings (auth, cors, rate_limit, endpoints) when present.
-            let url = format!("{}/admin/gateway/{}", node_api, app_id.0);
-            let mut config = match http.get(&url).send().await {
-                Ok(resp) if resp.status().is_success() => {
-                    resp.json::<GatewayRouteConfig>().await.unwrap_or_default()
-                }
-                _ => GatewayRouteConfig::default(),
-            };
+            let mut config = fetch_existing_gateway_config(node_api, http, &app_id).await?;
             config.mtls = mtls_req;
             config.forward_workload_mtls = forward_workload_mtls;
             publish_config_update(bus, app_id, config).await
@@ -202,6 +187,48 @@ pub async fn run(
             );
             Ok(())
         }
+    }
+}
+
+/// Fetch the currently persisted `GatewayRouteConfig` from the node admin API
+/// so partial `wasm-ctl gateway set-*` mutations never silently wipe existing
+/// `auth`, `mtls`, `cors`, `rate_limit`, `circuit_breaker`, or `endpoints`.
+///
+/// Fails closed on non-404 HTTP errors or malformed envelopes.
+async fn fetch_existing_gateway_config(
+    node_api: &str,
+    http: &reqwest::Client,
+    app_id: &AppId,
+) -> Result<GatewayRouteConfig> {
+    let url = format!("{}/admin/gateway/{}", node_api, app_id.0);
+    let resp =
+        http.get(&url).send().await.map_err(|e| {
+            anyhow::anyhow!("failed to fetch existing gateway config from {url}: {e}")
+        })?;
+    if resp.status() == reqwest::StatusCode::NOT_FOUND {
+        return Ok(GatewayRouteConfig::default());
+    }
+    if !resp.status().is_success() {
+        anyhow::bail!(
+            "refusing to overwrite gateway config: GET {} returned {}",
+            url,
+            resp.status()
+        );
+    }
+    let body: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| anyhow::anyhow!("failed to parse existing gateway config envelope: {e}"))?;
+    parse_gateway_config_envelope(body)
+}
+
+fn parse_gateway_config_envelope(body: serde_json::Value) -> Result<GatewayRouteConfig> {
+    if let Some(inner) = body.get("config") {
+        serde_json::from_value::<GatewayRouteConfig>(inner.clone())
+            .map_err(|e| anyhow::anyhow!("invalid gateway config inside admin envelope: {e}"))
+    } else {
+        serde_json::from_value::<GatewayRouteConfig>(body)
+            .map_err(|e| anyhow::anyhow!("invalid gateway config JSON response: {e}"))
     }
 }
 
@@ -283,5 +310,21 @@ mod tests {
                 std::mem::discriminant(&other)
             ),
         }
+    }
+
+    #[test]
+    fn parse_gateway_config_envelope_preserves_existing_auth_and_mtls() {
+        let envelope = serde_json::json!({
+            "app_id": "api:v1",
+            "config": {
+                "auth": "authenticated",
+                "mtls": "verified",
+                "forward_workload_mtls": true
+            }
+        });
+        let cfg = super::parse_gateway_config_envelope(envelope).unwrap();
+        assert_eq!(cfg.auth, common::types::AuthPolicy::Authenticated);
+        assert_eq!(cfg.mtls, common::types::MtlsRequirement::Verified);
+        assert!(cfg.forward_workload_mtls);
     }
 }

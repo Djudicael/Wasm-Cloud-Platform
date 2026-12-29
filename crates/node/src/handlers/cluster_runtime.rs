@@ -181,3 +181,17 @@ pub(crate) async fn handle_gateway_config_remove(
     }
     Ok(())
 }
+
+pub(crate) async fn handle_api_keys_update(
+    ctx: ClusterRuntimeContext<'_>,
+    app_id: AppId,
+    keys: Vec<common::types::ApiKeyRecord>,
+) -> Result<(), PlatformError> {
+    info!(app = %app_id.0, key_count = keys.len(), "received API keys update");
+    ctx.store.save_api_keys(&app_id.0, &keys)?;
+    if let Some(gw) = ctx.gateway {
+        let validator = proxy::gateway::api_key::ApiKeyValidator::new(keys);
+        gw.set_api_key_validator(&app_id.0, validator).await;
+    }
+    Ok(())
+}

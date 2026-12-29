@@ -68,8 +68,18 @@ pub(super) async fn upstream_peer(
 
     ctx.upstream_addr = Some(endpoint.addr);
     let mut peer = HttpPeer::new(endpoint.addr, false, app_id.0.clone());
+    peer.options.connection_timeout = Some(std::time::Duration::from_secs(5));
+    peer.options.total_connection_timeout = Some(std::time::Duration::from_secs(10));
+    let io_timeout = proxy
+        .timeouts
+        .request_body_read_timeout
+        .max(std::time::Duration::from_secs(30));
+    peer.options.read_timeout = Some(io_timeout);
+    peer.options.write_timeout = Some(io_timeout);
+    peer.options.idle_timeout = Some(proxy.timeouts.keepalive_idle_timeout);
     if endpoint.h2c {
         peer.options.set_http_version(2, 2);
+        peer.options.h2_ping_interval = Some(std::time::Duration::from_secs(30));
     }
     Ok(Box::new(peer))
 }
@@ -237,13 +247,27 @@ pub(super) async fn logging(
     proxy: &WasmProxy,
     session: &mut Session,
     ctx: &mut RequestCtx,
-    succeeded: bool,
+    error: Option<&pingora_core::Error>,
 ) {
-    let admission = ctx.circuit_admission.take();
-    if let (Some(admission), Some(status), true) =
-        (admission, ctx.circuit_response_status.take(), succeeded)
-    {
-        admission.response(status);
+    if let Some(admission) = ctx.circuit_admission.take() {
+        if let Some(status) = ctx.circuit_response_status.take() {
+            // Upstream returned response headers; classify strictly by status
+            // even if the downstream client later disconnected mid-stream.
+            admission.response(status);
+        } else if let Some(err) = error {
+            match err.esource {
+                pingora_core::ErrorSource::Upstream | pingora_core::ErrorSource::Internal => {
+                    admission.complete(false);
+                }
+                pingora_core::ErrorSource::Downstream | pingora_core::ErrorSource::Unset => {
+                    // Downstream abort/413 before upstream response: do not
+                    // penalize a healthy upstream or strand a HalfOpen probe.
+                    admission.cancel_without_upstream_fault();
+                }
+            }
+        } else {
+            admission.complete(true);
+        }
     }
     let latency_ms = ctx.start.elapsed().as_millis();
     let status = session

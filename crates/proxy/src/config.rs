@@ -3,6 +3,7 @@ use std::time::Duration;
 
 /// Timeouts configured at the Pingora HttpProxy level.
 /// These apply to all connections before routing.
+#[derive(Debug, Clone)]
 pub struct ProxyTimeouts {
     /// Maximum time to receive the full HTTP request headers.
     /// Defends against slowloris: if a client sends headers slower than this,

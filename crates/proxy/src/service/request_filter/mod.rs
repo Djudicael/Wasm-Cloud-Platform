@@ -22,6 +22,26 @@ pub(super) async fn request_filter(
     session: &mut Session,
     ctx: &mut RequestCtx,
 ) -> PingoraResult<bool> {
+    // Enforce configured keepalive idle timeout and header size ceiling.
+    session.set_keepalive(Some(proxy.timeouts.keepalive_idle_timeout.as_secs()));
+    if proxy.timeouts.max_header_size > 0 {
+        let header_bytes: usize = session
+            .req_header()
+            .headers
+            .iter()
+            .map(|(k, v)| k.as_str().len() + v.as_bytes().len() + 4)
+            .sum();
+        if header_bytes > proxy.timeouts.max_header_size {
+            tracing::warn!(
+                header_bytes,
+                max_header_size = proxy.timeouts.max_header_size,
+                "request headers exceeded max_header_size, rejecting with 431"
+            );
+            session.respond_error(431).await?;
+            return Ok(true);
+        }
+    }
+
     // Fail-closed anti-spoofing: strip any caller-supplied client certificate
     // headers immediately before routing or gateway auth evaluates the request.
     {
@@ -115,7 +135,7 @@ pub(super) async fn request_filter(
     if authenticate_request(proxy, session, ctx, &effective_auth).await? {
         return Ok(true);
     }
-    if authorize_request(proxy, session, ctx, endpoint_rule.as_ref()).await? {
+    if authorize_request(proxy, session, ctx, &effective_auth, endpoint_rule.as_ref()).await? {
         return Ok(true);
     }
     if apply_rate_limits(proxy, session, ctx, endpoint_rule.as_ref()).await? {
