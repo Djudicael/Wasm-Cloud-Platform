@@ -1637,8 +1637,24 @@ async fn async_main() -> anyhow::Result<()> {
                 .map(|p| p.join(".cwasm-mmap"))
         });
 
+    // Load the node KEK early so we can derive a stable persistent HMAC key
+    // for `.cwasm` artifact verification across node restarts (avoiding full
+    // Cranelift AOT recompilation of every deployed app on every restart).
+    let kek = load_kek_from_config(&store, &config.runtime)?;
+    let artifact_hmac_key = {
+        use sha2::Digest;
+        let mut h = sha2::Sha256::new();
+        h.update(b"wasm-cloud-platform:artifact-hmac-v1:");
+        h.update(kek.as_bytes());
+        let digest = h.finalize();
+        let mut key = [0u8; 32];
+        key.copy_from_slice(&digest);
+        key
+    };
+
     let mut runtime = runtime::WasmRuntime::new_with_runtime_config(Some(&config.runtime))
-        .expect("Failed to create WasmRuntime");
+        .expect("Failed to create WasmRuntime")
+        .with_artifact_hmac_key(artifact_hmac_key);
     if let Some(mmap_dir) = artifact_mmap_dir {
         runtime = runtime.with_artifact_mmap_dir(mmap_dir);
     }
@@ -1819,7 +1835,6 @@ async fn async_main() -> anyhow::Result<()> {
     // Plaintext KEK persistence in redb is no longer used for normal operation.
     // A legacy persisted KEK can be migrated into `runtime.key_file` when
     // `key_source=file` is configured and the file does not yet exist.
-    let kek = load_kek_from_config(&store, &config.runtime)?;
     let secret_transport_keypair = Arc::new(load_secret_transport_keypair_from_config(
         &store,
         &config.runtime,
@@ -2473,6 +2488,7 @@ async fn async_main() -> anyhow::Result<()> {
                     .p3_warm_slots_memory_bytes
                     .set(mem_telemetry.p3_warm_slots_memory_bytes as i64);
                 if let Some(proc_mem) = common::health::process_memory_breakdown() {
+                    runtime::refresh_memory_pressure_state(proc_mem.vm_rss_bytes);
                     prom_metrics
                         .process_vm_rss_bytes
                         .set(proc_mem.vm_rss_bytes as i64);

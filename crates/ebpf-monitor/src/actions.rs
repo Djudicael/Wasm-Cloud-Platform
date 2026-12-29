@@ -446,9 +446,11 @@ impl ActionDispatcher {
                             free_pages,
                             reclaim_pages,
                             anon_pages,
-                            "Memory pressure: CRITICAL - killing largest instance"
+                            "Memory pressure: CRITICAL - pruning idle instances and shedding largest instance"
                         );
                         self.callbacks.prune_idle_instances();
+                        self.callbacks
+                            .kill_instance(pid, "Memory pressure: CRITICAL");
                         self.activate_backpressure_if_needed("Memory pressure: CRITICAL");
                         self.callbacks.publish_node_under_pressure(&self.node_id, 2);
                         self.memory_pressure_degraded

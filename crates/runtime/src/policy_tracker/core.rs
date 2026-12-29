@@ -40,16 +40,33 @@ impl PolicyEnforcer {
     }
 
     pub fn with_counters(policy: InstancePolicy, counters: Arc<PolicyCounters>) -> Self {
+        Self::with_counters_and_local_egress(policy, counters, Arc::new(AtomicU64::new(0)))
+    }
+
+    pub fn with_counters_and_local_egress(
+        policy: InstancePolicy,
+        counters: Arc<PolicyCounters>,
+        local_egress_bytes: Arc<AtomicU64>,
+    ) -> Self {
         let allowed_cidrs_parsed = Self::parse_cidrs(&policy.network.allowed_cidrs);
         let denied_cidrs_parsed = Self::parse_cidrs(&policy.network.denied_cidrs);
         PolicyEnforcer {
             policy,
             counters,
             local_outbound_connections_active: Arc::new(AtomicU32::new(0)),
-            local_egress_bytes: Arc::new(AtomicU64::new(0)),
+            local_egress_bytes,
             allowed_cidrs_parsed,
             denied_cidrs_parsed,
         }
+    }
+
+    pub fn shared_local_egress_counter(&self) -> Arc<AtomicU64> {
+        self.local_egress_bytes.clone()
+    }
+
+    pub fn active_outbound_connections(&self) -> u32 {
+        self.local_outbound_connections_active
+            .load(Ordering::Relaxed)
     }
 
     /// Parse CIDR strings into `IpNet` values, logging warnings for invalid entries.

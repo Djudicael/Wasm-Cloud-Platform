@@ -97,7 +97,12 @@ impl Supervisor {
 
         let mut dead_by_app: HashMap<String, Vec<InstanceId>> = HashMap::new();
         for (app_id_str, instance_id, addr) in &health_checks {
-            let alive = tokio::net::TcpStream::connect(addr).await.is_ok();
+            let alive = tokio::time::timeout(
+                Duration::from_millis(500),
+                tokio::net::TcpStream::connect(addr),
+            )
+            .await
+            .is_ok_and(|res| res.is_ok());
             if !alive {
                 warn!(app = app_id_str, %addr, "instance not responding, marking dead");
                 dead_by_app
@@ -220,19 +225,38 @@ impl Supervisor {
     /// Rehydrate app pools from persisted config and prepared artifacts so
     /// apps can cold-start again on first request after a node restart.
     pub async fn restore_from_storage(&self) -> Result<(), PlatformError> {
-        for app_id in self.store.list_apps()? {
+        let store_for_list = self.store.clone();
+        let apps = tokio::task::spawn_blocking(move || store_for_list.list_apps())
+            .await
+            .map_err(|e| PlatformError::runtime(format!("restore list_apps join error: {e}")))??;
+        for app_id in apps {
             let gate = self.spawn_gate(&app_id).await;
             let _guard = gate.lock().await;
-            if self.pools.read().await.contains_key(&app_id.0)
-                || self.store.is_undeployed(&app_id.0)?
-            {
+            if self.pools.read().await.contains_key(&app_id.0) {
                 continue;
             }
-            let Some(config) = self.store.load_config(&app_id)? else {
+            let store_for_load = self.store.clone();
+            let app_id_load = app_id.clone();
+            type RestoredAppRecord = (common::types::AppConfig, Option<Vec<u8>>);
+            let loaded = tokio::task::spawn_blocking(
+                move || -> Result<Option<RestoredAppRecord>, PlatformError> {
+                    if store_for_load.is_undeployed(&app_id_load.0)? {
+                        return Ok(None);
+                    }
+                    let Some(config) = store_for_load.load_config(&app_id_load)? else {
+                        return Ok(None);
+                    };
+                    let artifact = store_for_load.load_artifact(&app_id_load)?;
+                    Ok(Some((config, artifact)))
+                },
+            )
+            .await
+            .map_err(|e| PlatformError::runtime(format!("restore load join error: {e}")))??;
+            let Some((config, artifact)) = loaded else {
                 continue;
             };
             self.check_resource_limits(&config)?;
-            let Some(artifact) = self.store.load_artifact(&app_id)? else {
+            let Some(artifact) = artifact else {
                 warn!(app = %app_id.0, "no compiled artifact found, skipping");
                 continue;
             };

@@ -333,7 +333,8 @@ impl PolicyCounters {
         };
         window.record(now_ms, bucket_ms, grant);
         drop(window);
-        self.egress_bytes.fetch_add(grant, Ordering::AcqRel);
+        let new_total = self.egress_bytes.fetch_add(grant, Ordering::AcqRel) + grant;
+        self.maybe_trigger_egress_drain(new_total);
         Ok(grant)
     }
 

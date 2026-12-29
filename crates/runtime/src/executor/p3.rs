@@ -63,7 +63,15 @@ impl WarmP3Slot {
             return false;
         }
         let max_retained = Self::effective_retention_limit(cfg, execution_memory_limit_bytes);
-        self.store.data().limiter.current_memory() <= max_retained
+        if self.store.data().limiter.current_memory() > max_retained {
+            return false;
+        }
+        // Never re-pool a Store that leaked active outbound connections across requests.
+        self.store
+            .data()
+            .policy_enforcer
+            .active_outbound_connections()
+            == 0
     }
 
     fn mark_retained(&mut self) {
@@ -107,6 +115,9 @@ pub(super) fn push_warm_slot(
     if !slot.is_reusable(cfg, memory_limit_bytes) || crate::is_under_memory_pressure() {
         return;
     }
+    if crate::p3_warm_slots_retained() >= crate::p3_warm_slots_global_limit() {
+        return;
+    }
     if let Ok(mut guard) = pool.lock() {
         if guard.len() < cfg.max_warm_instances {
             slot.mark_retained();
@@ -136,7 +147,7 @@ fn sweep_warm_pool(
     before.saturating_sub(guard.len())
 }
 
-fn is_benign_h2_disconnect(error: &hyper::Error) -> bool {
+pub(super) fn is_benign_h2_disconnect(error: &hyper::Error) -> bool {
     if error.is_closed() || error.is_canceled() || error.is_incomplete_message() {
         return true;
     }

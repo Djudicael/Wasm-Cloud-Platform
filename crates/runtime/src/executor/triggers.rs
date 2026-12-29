@@ -118,12 +118,12 @@ async fn execute(
     .map_err(|e| e.to_string())?;
     let mut store = Store::new(&context.engine, state);
     store.limiter(|s| &mut s.limiter);
-    configure_async_request_store(
-        &mut store,
-        context.config.fuel_quota,
-        context.config.request_timeout_ms,
-    )
-    .map_err(|e| e.to_string())?;
+    let trigger_timeout_ms = common::triggers::duration(&s.timeout)
+        .ok()
+        .map(|d| d.as_millis().min(u128::from(u32::MAX)) as u32)
+        .or(context.config.request_timeout_ms);
+    configure_async_request_store(&mut store, context.config.fuel_quota, trigger_timeout_ms)
+        .map_err(|e| e.to_string())?;
     let mut store = observations::ObservedStore::new(
         store,
         context.observer.clone(),
@@ -295,12 +295,12 @@ async fn execute_p3(
             (store, None, Instant::now(), 0)
         }
     };
-    configure_async_request_store(
-        &mut store,
-        context.config.fuel_quota,
-        context.config.request_timeout_ms,
-    )
-    .map_err(|e| e.to_string())?;
+    let trigger_timeout_ms = common::triggers::duration(&s.timeout)
+        .ok()
+        .map(|d| d.as_millis().min(u128::from(u32::MAX)) as u32)
+        .or(context.config.request_timeout_ms);
+    configure_async_request_store(&mut store, context.config.fuel_quota, trigger_timeout_ms)
+        .map_err(|e| e.to_string())?;
     let mut store = observations::ObservedStore::new(
         store,
         context.observer.clone(),

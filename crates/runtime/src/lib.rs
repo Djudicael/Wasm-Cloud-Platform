@@ -12,7 +12,7 @@ mod tests;
 use common::{config::RuntimeSection, error::PlatformError, types::AppConfig};
 use executor::PreparedModule;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use wasmtime::Engine;
@@ -27,7 +27,9 @@ const EPOCH_TICK_INTERVAL: Duration = Duration::from_millis(10);
 static PREPARED_MODULES_LOADED: AtomicU64 = AtomicU64::new(0);
 static P3_WARM_SLOTS_RETAINED: AtomicU64 = AtomicU64::new(0);
 static P3_WARM_SLOTS_MEMORY_BYTES: AtomicU64 = AtomicU64::new(0);
+static P3_WARM_SLOTS_GLOBAL_LIMIT: AtomicU64 = AtomicU64::new(64);
 static MEMORY_PRESSURE_THRESHOLD_BYTES: AtomicU64 = AtomicU64::new(0);
+static MEMORY_PRESSURE_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 /// Snapshot of runtime memory-retaining objects for `/readyz`, `/status`, and `/metrics`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -73,16 +75,31 @@ pub(crate) fn record_p3_warm_slot_released(bytes: u64) {
 /// evict idle slots during background sweeps.
 pub fn set_memory_pressure_threshold_bytes(threshold_bytes: u64) {
     MEMORY_PRESSURE_THRESHOLD_BYTES.store(threshold_bytes, Ordering::Relaxed);
+    if threshold_bytes == 0 {
+        MEMORY_PRESSURE_ACTIVE.store(false, Ordering::Relaxed);
+    } else if let Some(m) = common::health::process_memory_breakdown() {
+        MEMORY_PRESSURE_ACTIVE.store(m.vm_rss_bytes >= threshold_bytes, Ordering::Relaxed);
+    }
+}
+
+/// Update the lock-free cached memory pressure flag from the node's periodic
+/// metrics sampler so the P3 hot path never reads `/proc/self/status` per request.
+pub fn refresh_memory_pressure_state(vm_rss_bytes: u64) {
+    let threshold = MEMORY_PRESSURE_THRESHOLD_BYTES.load(Ordering::Relaxed);
+    let active = threshold > 0 && vm_rss_bytes >= threshold;
+    MEMORY_PRESSURE_ACTIVE.store(active, Ordering::Relaxed);
 }
 
 pub(crate) fn is_under_memory_pressure() -> bool {
-    let threshold = MEMORY_PRESSURE_THRESHOLD_BYTES.load(Ordering::Relaxed);
-    if threshold == 0 {
-        return false;
-    }
-    common::health::process_memory_breakdown()
-        .map(|m| m.vm_rss_bytes >= threshold)
-        .unwrap_or(false)
+    MEMORY_PRESSURE_ACTIVE.load(Ordering::Relaxed)
+}
+
+pub(crate) fn p3_warm_slots_global_limit() -> u64 {
+    P3_WARM_SLOTS_GLOBAL_LIMIT.load(Ordering::Relaxed)
+}
+
+pub(crate) fn p3_warm_slots_retained() -> u64 {
+    P3_WARM_SLOTS_RETAINED.load(Ordering::Relaxed)
 }
 
 /// Bound glibc malloc arena count early at process startup so multi-threaded
@@ -167,6 +184,13 @@ impl WasmRuntime {
         let p3_warm_pool = runtime
             .map(executor::P3WarmPoolConfig::from_runtime_section)
             .unwrap_or_default();
+        // Bound total cross-app warm slots to <= 25% of pooling component capacity
+        // so idle warm instances across many apps can never exhaust the allocator.
+        let total_pool_instances = runtime
+            .map(|cfg| cfg.pooling_total_component_instances)
+            .unwrap_or(256);
+        let global_warm_limit = u64::from((total_pool_instances / 4).max(4));
+        P3_WARM_SLOTS_GLOBAL_LIMIT.store(global_warm_limit, Ordering::Relaxed);
         let artifact_mmap_dir = runtime
             .and_then(|cfg| cfg.cache_directory.as_ref())
             .map(|dir| PathBuf::from(dir).join("cwasm-mmap"));

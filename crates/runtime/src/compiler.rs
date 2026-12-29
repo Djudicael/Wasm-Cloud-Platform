@@ -197,6 +197,14 @@ pub fn build_engine(runtime: Option<&RuntimeSection>) -> Result<Engine, Platform
     // trapped even when fuel settings are generous or disabled in the future.
     config.epoch_interruption(true);
 
+    // When an explicit pooling memory cap is configured, match linear memory
+    // virtual reservation to it in both the parent Engine and the non-pooling
+    // compiler subprocess (leaving Wasmtime's default when unset for `.cwasm`
+    // backwards compatibility).
+    if let Some(memory_reservation) = runtime.and_then(|r| r.pooling_max_memory_size_bytes) {
+        config.memory_reservation(memory_reservation as u64);
+    }
+
     // Optimize for execution speed (AOT compilation)
     config.cranelift_opt_level(wasmtime::OptLevel::Speed);
 
@@ -309,6 +317,7 @@ pub fn compile_out_of_process(
     let input_path = dir.join(format!("compile-in-{id}.wasm"));
     let output_path = dir.join(format!("compile-out-{id}.cwasm"));
     let config_path = dir.join(format!("compile-cfg-{id}.json"));
+    let stderr_path = dir.join(format!("compile-err-{id}.log"));
 
     struct CleanupGuard(Vec<PathBuf>);
     impl Drop for CleanupGuard {
@@ -322,9 +331,10 @@ pub fn compile_out_of_process(
         input_path.clone(),
         output_path.clone(),
         config_path.clone(),
+        stderr_path.clone(),
     ]);
 
-    let write_private = |path: &std::path::Path, bytes: &[u8]| -> Result<(), PlatformError> {
+    let create_private = |path: &std::path::Path| -> Result<std::fs::File, PlatformError> {
         let mut opts = std::fs::OpenOptions::new();
         opts.create_new(true).write(true);
         #[cfg(unix)]
@@ -332,9 +342,13 @@ pub fn compile_out_of_process(
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(0o600);
         }
-        let mut file = opts.open(path).map_err(|e| {
+        opts.open(path).map_err(|e| {
             PlatformError::runtime(format!("failed to create {}: {e}", path.display()))
-        })?;
+        })
+    };
+
+    let write_private = |path: &std::path::Path, bytes: &[u8]| -> Result<(), PlatformError> {
+        let mut file = create_private(path)?;
         file.write_all(bytes).map_err(|e| {
             PlatformError::runtime(format!("failed to write {}: {e}", path.display()))
         })?;
@@ -345,6 +359,9 @@ pub fn compile_out_of_process(
     let cfg_json = serde_json::to_vec(runtime_config)
         .map_err(|e| PlatformError::runtime(format!("failed to serialize RuntimeSection: {e}")))?;
     write_private(&config_path, &cfg_json)?;
+    // Redirect stderr to a private file instead of a 64 KiB OS pipe so verbose
+    // diagnostics/panics in the child can never deadlock `try_wait()`.
+    let stderr_file = create_private(&stderr_path)?;
 
     let mut child = std::process::Command::new(helper_bin)
         .arg("--internal-compile-artifact")
@@ -356,7 +373,7 @@ pub fn compile_out_of_process(
         .arg(&config_path)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::from(stderr_file))
         .spawn()
         .map_err(|e| {
             PlatformError::runtime(format!(
@@ -392,10 +409,11 @@ pub fn compile_out_of_process(
     };
 
     if !status.success() {
+        const MAX_STDERR_READ: u64 = 16 * 1024;
         let mut stderr = String::new();
-        if let Some(mut err_pipe) = child.stderr.take() {
+        if let Ok(file) = std::fs::File::open(&stderr_path) {
             use std::io::Read;
-            let _ = err_pipe.read_to_string(&mut stderr);
+            let _ = file.take(MAX_STDERR_READ).read_to_string(&mut stderr);
         }
         return Err(PlatformError::runtime(format!(
             "out-of-process AOT compiler exited with {status}: {}",

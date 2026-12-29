@@ -5,7 +5,6 @@
 use super::StoreState;
 use crate::policy_tracker::PolicyEnforcer;
 use bytes::Bytes;
-use std::sync::atomic::Ordering;
 use wasmtime::component::{Linker, Resource};
 use wasmtime_wasi::p2::bindings::sockets::{network::ErrorCode, tcp, udp};
 use wasmtime_wasi::p2::{DynOutputStream, OutputStream, Pollable, StreamError, StreamResult};
@@ -116,10 +115,7 @@ fn meter_datagrams(
     let result = send(datagrams);
     let sent = result.as_ref().copied().unwrap_or(0) as usize;
     let charged: u64 = lengths.iter().take(sent).sum();
-    enforcer
-        .counters
-        .egress_bytes
-        .fetch_sub(bytes - charged, Ordering::AcqRel);
+    enforcer.refund_unwritten_egress(bytes - charged);
     result
 }
 
@@ -182,6 +178,7 @@ impl Pollable for MeteredTcpOutput {
 mod tests {
     use super::*;
     use common::types::{AppConfig, AppId};
+    use std::sync::atomic::Ordering;
     use wasmtime_wasi::p2::bindings::sync::io::streams::HostOutputStream;
     use wasmtime_wasi::p2::pipe::{MemoryInputPipe, MemoryOutputPipe};
 

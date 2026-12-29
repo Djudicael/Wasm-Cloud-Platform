@@ -177,7 +177,15 @@ pub(crate) async fn kill_largest_instance(supervisor: &Supervisor, reason: &str)
     for (app_id_str, pool) in pools.iter() {
         for inst in &pool.instances {
             if matches!(inst.state, InstanceState::Ready { .. }) {
-                let ram = inst.billing_info.ram_bytes;
+                let ram = inst
+                    .policy_counters
+                    .as_ref()
+                    .map(|c| {
+                        c.current_memory_bytes
+                            .load(std::sync::atomic::Ordering::Relaxed)
+                    })
+                    .filter(|&live| live > 0)
+                    .unwrap_or(inst.billing_info.ram_bytes);
                 if largest.is_none() || ram > largest.as_ref().unwrap().2 {
                     largest = Some((AppId(app_id_str.clone()), inst.id.clone(), ram));
                 }

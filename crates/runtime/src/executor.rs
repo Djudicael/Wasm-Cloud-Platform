@@ -138,10 +138,15 @@ fn build_store_state(
     };
     policy_enforcer.counters.enable_host_socket_lifecycle();
     let policy_socket_check = SocketPolicyCheck::from_instance_policy(&policy);
-    // HTTP owns its reservations until transport close, independently of store
-    // teardown; share aggregate counters with sockets but not reservation ownership.
-    let http_enforcer =
-        PolicyEnforcer::with_counters(policy.clone(), policy_enforcer.counters.clone());
+    // HTTP owns its connection reservations until transport close, independently
+    // of store teardown; share both aggregate instance counters AND per-request
+    // egress accounting with raw sockets so a request cannot bypass the per-request
+    // egress ceiling by splitting traffic across HTTP and raw sockets.
+    let http_enforcer = PolicyEnforcer::with_counters_and_local_egress(
+        policy.clone(),
+        policy_enforcer.counters.clone(),
+        policy_enforcer.shared_local_egress_counter(),
+    );
     let http_hooks = http_policy::PolicyHttpHooks::new(http_enforcer, socket_addr_check.clone())
         .with_outbound_mtls(outbound_mtls)
         .with_request_timeout(config.request_timeout_ms)?;
@@ -1008,11 +1013,19 @@ impl PreparedModule {
                                             .await;
 
                                         if let Err(err) = result {
-                                            tracing::warn!(
-                                                app = %app_id_for_service.0,
-                                                error = %err,
-                                                "wasi:http adapter connection failed"
-                                            );
+                                            if p3::is_benign_h2_disconnect(&err) {
+                                                tracing::debug!(
+                                                    app = %app_id_for_service.0,
+                                                    error = %err,
+                                                    "wasi:http adapter connection closed"
+                                                );
+                                            } else {
+                                                tracing::warn!(
+                                                    app = %app_id_for_service.0,
+                                                    error = %err,
+                                                    "wasi:http adapter connection failed"
+                                                );
+                                            }
                                         }
                                     });
                                 }

@@ -131,8 +131,11 @@ impl Supervisor {
                     .await?,
             )
         };
-        let instances = {
-            let mut pools = self.pools.write().await;
+        // Verify expected instance set BEFORE persisting, without holding the
+        // global `pools.write()` lock across multi-MB redb disk I/O (per-app
+        // `spawn_gate` already serializes mutations for this app).
+        {
+            let pools = self.pools.read().await;
             let actual: BTreeSet<_> = pools
                 .get(&app.0)
                 .map(|p| p.instances.iter().map(|i| i.id.0.to_string()).collect())
@@ -140,29 +143,33 @@ impl Supervisor {
             if &actual != expected {
                 return Ok(false);
             }
-            let store = self.store.clone();
-            let app_id = app.clone();
-            let persist_config = config.clone();
-            tokio::task::spawn_blocking(move || -> Result<(), PlatformError> {
-                if let Some((bytes, hash)) = compiled {
-                    store.persist_deployment(&app_id, &bytes, &persist_config, &hash)?;
-                } else {
-                    store.save_config(&persist_config)?;
-                }
-                if let Some(desired) = desired {
-                    store
-                        .save_meta(
-                            &format!("control-desired-instances:{}", app_id.0),
-                            &desired.to_string(),
-                        )
-                        .map_err(PlatformError::storage_source)?;
-                }
-                Ok(())
-            })
-            .await
-            .map_err(|e| {
-                PlatformError::runtime(format!("replace_execution persist task failed: {e}"))
-            })??;
+        }
+        let store = self.store.clone();
+        let app_id = app.clone();
+        let persist_config = config.clone();
+        tokio::task::spawn_blocking(move || -> Result<(), PlatformError> {
+            if let Some((bytes, hash)) = compiled {
+                store.persist_deployment(&app_id, &bytes, &persist_config, &hash)?;
+            } else {
+                store.save_config(&persist_config)?;
+            }
+            if let Some(desired) = desired {
+                store
+                    .save_meta(
+                        &format!("control-desired-instances:{}", app_id.0),
+                        &desired.to_string(),
+                    )
+                    .map_err(PlatformError::storage_source)?;
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| {
+            PlatformError::runtime(format!("replace_execution persist task failed: {e}"))
+        })??;
+
+        let instances = {
+            let mut pools = self.pools.write().await;
             let pool = pools
                 .entry(app.0.clone())
                 .or_insert_with(|| crate::pool::InstancePool {

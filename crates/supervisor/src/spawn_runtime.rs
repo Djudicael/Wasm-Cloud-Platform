@@ -37,7 +37,14 @@ impl Supervisor {
         artifact: &[u8],
         config: AppConfig,
     ) -> Result<PreparedModule, PlatformError> {
-        match self.runtime.prepare(artifact, config.clone()) {
+        let runtime = self.runtime.clone();
+        let artifact_owned = artifact.to_vec();
+        let prepare_config = config.clone();
+        let first_attempt =
+            tokio::task::spawn_blocking(move || runtime.prepare(&artifact_owned, prepare_config))
+                .await
+                .map_err(|e| PlatformError::runtime(format!("prepare join error: {e}")))?;
+        match first_attempt {
             Ok(prepared) => Ok(prepared),
             Err(prepare_err) => {
                 let recompiled = self
@@ -69,7 +76,10 @@ impl Supervisor {
                                 PlatformError::runtime(format!("recompile join error: {e}"))
                             })??;
                     let _ = self.store.store_artifact(app_id, &fresh_artifact);
-                    self.runtime.prepare(&fresh_artifact, config)
+                    let runtime = self.runtime.clone();
+                    tokio::task::spawn_blocking(move || runtime.prepare(&fresh_artifact, config))
+                        .await
+                        .map_err(|e| PlatformError::runtime(format!("prepare join error: {e}")))?
                 } else {
                     Err(prepare_err)
                 }
@@ -759,6 +769,16 @@ impl Supervisor {
             };
 
         if let Err(e) = crate::instance::wait_for_ready(addr, Duration::from_millis(500)).await {
+            // Signal shutdown, wait briefly for the listener thread to drop its
+            // socket before returning the port, and clean up the registered eBPF TID.
+            let _ = shutdown_tx.send(());
+            let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+            if let (Some(tid), Some(ns_map)) = (
+                instance_tid,
+                self.namespace_map.read().ok().and_then(|g| g.clone()),
+            ) {
+                let _ = ns_map.deregister_tid(tid);
+            }
             self.port_alloc.release(host_port);
             return Err(e);
         }

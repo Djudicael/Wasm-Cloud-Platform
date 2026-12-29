@@ -225,9 +225,12 @@ impl PolicyEnforcer {
     ) -> Result<u64, PolicyDenied> {
         let limit = self.policy.network.max_egress_bytes;
         if limit == 0 {
-            self.counters
+            let new_val = self
+                .counters
                 .egress_bytes
-                .fetch_add(requested, Ordering::AcqRel);
+                .fetch_add(requested, Ordering::AcqRel)
+                + requested;
+            self.counters.maybe_trigger_egress_drain(new_val);
             return Ok(requested);
         }
 

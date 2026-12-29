@@ -285,14 +285,55 @@ fn get_physical_memory_bytes() -> Option<u64> {
 fn get_cgroup_memory_limit_bytes() -> Option<u64> {
     #[cfg(target_os = "linux")]
     {
-        let value = std::fs::read_to_string("/sys/fs/cgroup/memory.max").ok()?;
-        parse_cgroup_limit_bytes(&value)
+        let proc_cgroup = std::fs::read_to_string("/proc/self/cgroup").ok()?;
+        let rel = parse_proc_self_cgroup_v2_path(&proc_cgroup)?;
+        read_effective_cgroup_v2_memory_max(std::path::Path::new("/sys/fs/cgroup"), &rel)
     }
 
     #[cfg(not(target_os = "linux"))]
     {
         None
     }
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn parse_proc_self_cgroup_v2_path(proc_cgroup: &str) -> Option<String> {
+    proc_cgroup.lines().find_map(|line| {
+        let rest = line.strip_prefix("0::")?;
+        let trimmed = rest.trim().trim_start_matches('/');
+        Some(trimmed.to_string())
+    })
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn read_effective_cgroup_v2_memory_max(
+    cgroup_root: &std::path::Path,
+    rel_path: &str,
+) -> Option<u64> {
+    let mut current = if rel_path.is_empty() {
+        cgroup_root.to_path_buf()
+    } else {
+        cgroup_root.join(rel_path)
+    };
+    let mut min_limit: Option<u64> = None;
+    loop {
+        if let Ok(value) = std::fs::read_to_string(current.join("memory.max")) {
+            if let Some(limit) = parse_cgroup_limit_bytes(&value) {
+                min_limit = Some(min_limit.map_or(limit, |m| m.min(limit)));
+            }
+        }
+        if current == cgroup_root {
+            break;
+        }
+        let Some(parent) = current.parent() else {
+            break;
+        };
+        if !parent.starts_with(cgroup_root) {
+            break;
+        }
+        current = parent.to_path_buf();
+    }
+    min_limit
 }
 
 fn parse_memtotal_bytes(meminfo: &str) -> Option<u64> {
@@ -336,5 +377,21 @@ mod tests {
         );
         assert_eq!(parse_cgroup_limit_bytes("1073741824\n"), Some(1 << 30));
         assert_eq!(parse_cgroup_limit_bytes("max\n"), None);
+        assert_eq!(
+            parse_proc_self_cgroup_v2_path("0::/system.slice/wasm-node.service\n"),
+            Some("system.slice/wasm-node.service".to_string())
+        );
+
+        let root = std::env::temp_dir().join(format!("wcp-cg-test-{}", std::process::id()));
+        let child = root.join("system.slice").join("wasm-node.service");
+        std::fs::create_dir_all(&child).unwrap();
+        std::fs::write(root.join("memory.max"), "max\n").unwrap();
+        std::fs::write(root.join("system.slice").join("memory.max"), "2147483648\n").unwrap();
+        std::fs::write(child.join("memory.max"), "1073741824\n").unwrap();
+        assert_eq!(
+            read_effective_cgroup_v2_memory_max(&root, "system.slice/wasm-node.service"),
+            Some(1_073_741_824)
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

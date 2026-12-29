@@ -187,8 +187,10 @@ pub fn read_fuel_remaining<T>(store: &Store<T>) -> u64 {
 pub struct MemoryLimiter {
     max_memory: u64,
     memory_used: u64,
+    last_memory_growth_delta: u64,
     max_table_elements: u32,
     table_elements: u32,
+    last_table_growth_delta: u32,
     policy_counters: Option<Arc<PolicyCounters>>,
 }
 
@@ -213,8 +215,10 @@ impl MemoryLimiter {
         Self {
             max_memory: limit.to_bytes(),
             memory_used: 0,
+            last_memory_growth_delta: 0,
             max_table_elements: extended_limits.max_table_elements,
             table_elements: 0,
+            last_table_growth_delta: 0,
             policy_counters,
         }
     }
@@ -293,8 +297,22 @@ impl ResourceLimiter for MemoryLimiter {
             return Ok(false);
         }
         self.memory_used = next_total;
+        self.last_memory_growth_delta = delta;
         self.record_memory_growth(delta);
         Ok(true)
+    }
+
+    fn memory_grow_failed(&mut self, _error: wasmtime::Error) -> Result<(), wasmtime::Error> {
+        let delta = std::mem::take(&mut self.last_memory_growth_delta);
+        if delta > 0 {
+            self.memory_used = self.memory_used.saturating_sub(delta);
+            if let Some(counters) = self.policy_counters.as_ref() {
+                counters
+                    .current_memory_bytes
+                    .fetch_sub(delta, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        Ok(())
     }
 
     fn table_growing(
@@ -316,8 +334,22 @@ impl ResourceLimiter for MemoryLimiter {
             return Ok(false);
         }
         self.table_elements += delta;
+        self.last_table_growth_delta = delta;
         self.record_table_growth(delta);
         Ok(true)
+    }
+
+    fn table_grow_failed(&mut self, _error: wasmtime::Error) -> Result<(), wasmtime::Error> {
+        let delta = std::mem::take(&mut self.last_table_growth_delta);
+        if delta > 0 {
+            self.table_elements = self.table_elements.saturating_sub(delta);
+            if let Some(counters) = self.policy_counters.as_ref() {
+                counters
+                    .current_table_elements
+                    .fetch_sub(u64::from(delta), std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        Ok(())
     }
 }
 
