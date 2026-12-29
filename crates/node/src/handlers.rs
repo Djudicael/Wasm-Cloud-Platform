@@ -33,7 +33,7 @@ mod cluster_runtime;
 mod deploy_intent;
 #[cfg(test)]
 mod tests;
-mod upgrade_runtime;
+pub(crate) mod upgrade_runtime;
 
 use bootstrap::BootstrapContext;
 pub(crate) use bootstrap::{apply_secret_update, BootstrapSessionState};

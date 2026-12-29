@@ -269,7 +269,7 @@ pub enum Event {
 /// Sanitize an identifier embedded as a single NATS subject token so dots,
 /// wildcards, or whitespace can never change subject token boundaries or bypass
 /// per-node NATS ACL patterns.
-pub(crate) fn sanitize_event_subject_token(value: &str) -> String {
+pub fn sanitize_event_subject_token(value: &str) -> String {
     if value.is_empty() {
         return "_".to_string();
     }

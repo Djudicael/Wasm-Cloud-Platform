@@ -73,16 +73,35 @@ impl Store {
     }
 
     pub fn save_route_if_newer(&self, route: &Route) -> Result<bool, PlatformError> {
-        if let Some(existing) = self.load_route(&route.host)? {
-            if existing.updated_at >= route.updated_at {
-                tracing::warn!(
-                    host = %route.host,
-                    "route update ignored (existing is newer)"
-                );
-                return Ok(false);
+        let json = serde_json::to_string(route).map_err(PlatformError::storage_source)?;
+        let tx = self
+            .db
+            .begin_write()
+            .map_err(PlatformError::storage_source)?;
+        {
+            let mut table = tx
+                .open_table(ROUTES)
+                .map_err(PlatformError::storage_source)?;
+            let existing = table
+                .get(route.host.as_str())
+                .map_err(PlatformError::storage_source)?
+                .map(|v| v.value().to_string());
+            if let Some(raw) = existing {
+                if let Ok(prev) = serde_json::from_str::<Route>(&raw) {
+                    if prev.updated_at >= route.updated_at {
+                        tracing::warn!(
+                            host = %route.host,
+                            "route update ignored (existing is newer)"
+                        );
+                        return Ok(false);
+                    }
+                }
             }
+            table
+                .insert(route.host.as_str(), json.as_str())
+                .map_err(PlatformError::storage_source)?;
         }
-        self.save_route(route)?;
+        tx.commit().map_err(PlatformError::storage_source)?;
         Ok(true)
     }
 }

@@ -1308,8 +1308,8 @@ async fn async_main() -> anyhow::Result<()> {
         nats_ca_cert: args.nats_ca_cert.clone(),
         nats_client_cert: args.nats_client_cert.clone(),
         nats_client_key: args.nats_client_key.clone(),
-        http_port: Some(args.proxy_port),
-        https_port: Some(args.proxy_https_port),
+        http_port: args.proxy_port,
+        https_port: args.proxy_https_port,
         tls_cert: args.tls_cert.clone(),
         tls_key: args.tls_key.clone(),
         proxy_client_ca_cert: args.proxy_client_ca_cert.clone(),
@@ -1325,9 +1325,9 @@ async fn async_main() -> anyhow::Result<()> {
         proxy_mtls_client_auth,
         proxy_mtls_forward_client_cert_header: args.proxy_mtls_forward_client_cert_header,
         proxy_workload_trust_domain: args.proxy_workload_trust_domain.clone(),
-        admin_port: Some(args.admin_port),
-        artifact_port: Some(args.artifact_port),
-        deploy_ingress_port: Some(args.deploy_ingress_port),
+        admin_port: args.admin_port,
+        artifact_port: args.artifact_port,
+        deploy_ingress_port: args.deploy_ingress_port,
         admin_bind_address: args.admin_bind_address.clone(),
         artifact_bind_address: args.artifact_bind_address.clone(),
         deploy_ingress_bind_address: args.deploy_ingress_bind_address.clone(),
@@ -1335,8 +1335,8 @@ async fn async_main() -> anyhow::Result<()> {
         admin_tls_key: args.admin_tls_key.clone(),
         admin_advertised_host: args.admin_advertised_host.clone(),
         admin_advertised_artifact_url: args.admin_advertised_artifact_url.clone(),
-        port_start: Some(args.port_start),
-        port_end: Some(args.port_end),
+        port_start: args.port_start,
+        port_end: args.port_end,
         key_source: (!has_config_file || args.key_source != "generate")
             .then(|| args.key_source.clone()),
         key_file: args.key_file.clone(),
@@ -1367,16 +1367,16 @@ async fn async_main() -> anyhow::Result<()> {
             .runtime_pooling_max_core_instances_per_component,
         runtime_pooling_max_memories_per_component: args.runtime_pooling_max_memories_per_component,
         runtime_pooling_max_tables_per_component: args.runtime_pooling_max_tables_per_component,
-        database_url: Some(args.database_url.clone()),
-        pgbouncer_addr: Some(args.pgbouncer_addr.clone()),
-        enable_db_proxy: Some(args.enable_db_proxy),
-        db_proxy_addr: Some(args.db_proxy_addr.clone()),
-        db_proxy_backend: Some(args.db_backend_addr.clone()),
-        db_proxy_max_connections: Some(args.db_proxy_max_connections),
-        log_level: Some(args.log_level.clone()),
+        database_url: args.database_url.clone(),
+        pgbouncer_addr: args.pgbouncer_addr.clone(),
+        enable_db_proxy: args.enable_db_proxy.then_some(true),
+        db_proxy_addr: args.db_proxy_addr.clone(),
+        db_proxy_backend: args.db_backend_addr.clone(),
+        db_proxy_max_connections: args.db_proxy_max_connections,
+        log_level: args.log_level.clone(),
         otlp_endpoint: args.otlp_endpoint.clone(),
         billing_export_dir: args.billing_export_dir.clone(),
-        billing_export_interval_secs: Some(args.billing_export_interval_secs),
+        billing_export_interval_secs: args.billing_export_interval_secs,
         platform_domain: args.platform_domain.clone(),
         dns_webhook_url: args.dns_webhook_url.clone(),
         dns_webhook_token: args.dns_webhook_token.clone(),
@@ -1773,7 +1773,7 @@ async fn async_main() -> anyhow::Result<()> {
     });
 
     // Initialize billing collector
-    let billing_collector =
+    let mut billing_collector =
         billing::BillingCollector::start(store.clone(), config.node.node_id.clone());
     info!("billing collector started");
 
@@ -2035,15 +2035,25 @@ async fn async_main() -> anyhow::Result<()> {
             binary_version: common::protocol::BINARY_VERSION.to_string(),
         };
 
+        // Subscribe to the sanitized snapshot subject BEFORE publishing NodeJoined
+        // so a fast peer response can never be missed in the publish-before-subscribe window.
+        let snapshot_subject = format!(
+            "cluster.snapshot.{}",
+            messaging::events::sanitize_event_subject_token(&config.node.node_id)
+        );
+        let mut snapshot_sub = bus
+            .client()
+            .subscribe(snapshot_subject.clone())
+            .await
+            .map_err(|e| anyhow::anyhow!("failed to subscribe to {snapshot_subject}: {e}"))?;
+
         bus.publish(&join_event).await?;
         info!("NodeJoined event published, waiting for snapshot");
 
-        // Wait for StateSnapshot with a timeout instead of fixed sleep
-        let snapshot_subject = format!("cluster.snapshot.{}", config.node.node_id);
         let timeout = tokio::time::Duration::from_secs(30);
-        match tokio::time::timeout(timeout, bus.wait_for_event(&snapshot_subject)).await {
-            Ok(Ok(_)) => info!("State snapshot received"),
-            Ok(Err(e)) => warn!(error = %e, "failed to receive state snapshot"),
+        match tokio::time::timeout(timeout, futures::StreamExt::next(&mut snapshot_sub)).await {
+            Ok(Some(_)) => info!("State snapshot received"),
+            Ok(None) => warn!("state snapshot subscription closed"),
             Err(_) => warn!("timed out waiting for state snapshot after 30s"),
         }
     }
@@ -2766,22 +2776,43 @@ async fn async_main() -> anyhow::Result<()> {
                     let store = store.clone();
                     async move {
                         match store.get_all_billing_records() {
-                            Ok(records) => match billing::verify_chain(&records) {
-                                Ok(count) => (
-                                    axum::http::StatusCode::OK,
-                                    axum::Json(serde_json::json!({
-                                        "valid": true,
-                                        "count": count,
-                                    })),
-                                ),
-                                Err(e) => (
-                                    axum::http::StatusCode::OK,
-                                    axum::Json(serde_json::json!({
-                                        "valid": false,
-                                        "error": format!("{:?}", e),
-                                    })),
-                                ),
-                            },
+                            Ok(records) => {
+                                let mut by_node: std::collections::BTreeMap<
+                                    String,
+                                    Vec<common::billing::BillingRecord>,
+                                > = std::collections::BTreeMap::new();
+                                for rec in records {
+                                    by_node.entry(rec.node_id.clone()).or_default().push(rec);
+                                }
+                                let mut total = 0u64;
+                                let mut err_msg: Option<String> = None;
+                                for (nid, mut node_records) in by_node {
+                                    node_records.sort_by_key(|r| r.seq);
+                                    match billing::verify_chain(&node_records) {
+                                        Ok(count) => total += count,
+                                        Err(e) => {
+                                            err_msg = Some(format!("node {nid}: {e:?}"));
+                                            break;
+                                        }
+                                    }
+                                }
+                                match err_msg {
+                                    None => (
+                                        axum::http::StatusCode::OK,
+                                        axum::Json(serde_json::json!({
+                                            "valid": true,
+                                            "count": total,
+                                        })),
+                                    ),
+                                    Some(err) => (
+                                        axum::http::StatusCode::OK,
+                                        axum::Json(serde_json::json!({
+                                            "valid": false,
+                                            "error": err,
+                                        })),
+                                    ),
+                                }
+                            }
                             Err(e) => (
                                 axum::http::StatusCode::INTERNAL_SERVER_ERROR,
                                 axum::Json(serde_json::json!({
@@ -2835,17 +2866,14 @@ async fn async_main() -> anyhow::Result<()> {
                     let purged = store.gc_undeployed_apps(0).unwrap_or(0);
                     tracing::info!(apps = purged, "Forced GC: undeployed apps purged");
 
-                    // Only force-kill instances for undeployed apps (apps with no active routes).
-                    // Killing instances for still-deployed apps would cause unnecessary disruption.
+                    // Only force-kill instances for explicitly undeployed apps.
+                    // Never kill apps merely lacking an HTTP route (internal-mesh
+                    // `.internal` services and schedule-triggered apps have no HTTP route).
                     let app_ids = store.list_apps().unwrap_or_default();
-                    let routes = store.list_routes().unwrap_or_default();
-                    let routed_app_ids: Vec<String> =
-                        routes.iter().map(|r| r.app_id.0.clone()).collect();
                     let mut killed_count = 0;
 
                     for app_id in &app_ids {
-                        // Skip apps that still have active routes - they are still deployed
-                        if routed_app_ids.contains(&app_id.0) {
+                        if !store.is_undeployed(&app_id.0).unwrap_or(false) {
                             continue;
                         }
                         let app_id_obj = common::types::AppId(app_id.0.clone());
@@ -4265,6 +4293,12 @@ async fn async_main() -> anyhow::Result<()> {
     // Signal that startup is complete - all probes are now active
     startup_complete.store(true, std::sync::atomic::Ordering::Relaxed);
     info!(node_id = %config.node.node_id, "node startup complete - all probes active");
+    handlers::upgrade_runtime::publish_completed_upgrade_on_boot(
+        &store,
+        &bus,
+        &config.node.node_id,
+    )
+    .await;
 
     info!(
         http = config.proxy.http_port,
@@ -4310,13 +4344,29 @@ async fn async_main() -> anyhow::Result<()> {
         info!("Ctrl-C received - gracefully shutting down all instances");
     }
 
+    // Mark node rejecting (/readyz -> 503) and notify peers before draining instances.
+    backpressure.set_rejecting();
+    let drain_event = messaging::events::Event::NodeDraining {
+        node_id: config.node.node_id.clone(),
+        drain_timeout_secs: 30,
+    };
+    if let Err(e) = bus.publish(&drain_event).await {
+        tracing::warn!(error = %e, "failed to publish NodeDraining event on shutdown");
+    }
+
     let _ = schedule_stop.send(true);
     let _ = schedule_task.await;
 
-    // Gracefully shutdown all instances with timeout
+    // Gracefully shutdown all instances concurrently under one shared deadline.
     let shutdown_timeout = std::time::Duration::from_secs(30);
     supervisor.shutdown_all(shutdown_timeout).await;
 
-    info!("All instances stopped - exiting");
-    std::process::exit(0);
+    // Flush all remaining queued billing records and drain NATS cleanly.
+    billing_collector.shutdown_and_wait().await;
+    if let Err(e) = bus.client().drain().await {
+        tracing::warn!(error = %e, "failed to drain NATS client on shutdown");
+    }
+
+    info!("All instances stopped, billing flushed, NATS drained - exiting cleanly");
+    Ok(())
 }

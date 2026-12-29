@@ -87,6 +87,9 @@ pub struct NatsBus {
     /// Optional shared 32-byte cluster HMAC-SHA256 key used to sign outgoing
     /// control-plane envelopes and fail-closed verify incoming ones.
     hmac_key: Option<[u8; 32]>,
+    /// Set once JetStream streams have been provisioned on this bus so
+    /// `publish()` awaits JetStream `PubAck` with `Nats-Msg-Id` deduplication.
+    jetstream_ready: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl std::fmt::Debug for NatsBus {
@@ -119,16 +122,22 @@ impl NatsBus {
         subjects: &[&str],
     ) -> Result<(), PlatformError> {
         let (max_messages, max_age) = Self::stream_retention(name);
-        js.get_or_create_stream(StreamConfig {
+        let desired_subjects: Vec<String> = subjects.iter().map(|s| s.to_string()).collect();
+        let config = StreamConfig {
             name: name.to_string(),
-            subjects: subjects.iter().map(|subject| subject.to_string()).collect(),
+            subjects: desired_subjects.clone(),
             max_messages,
             max_age,
             ..Default::default()
-        })
-        .await
-        .map(|_| ())
-        .map_err(PlatformError::messaging_source)
+        };
+        let stream = js
+            .get_or_create_stream(config.clone())
+            .await
+            .map_err(PlatformError::messaging_source)?;
+        if stream.cached_info().config.subjects != desired_subjects {
+            let _ = js.update_stream(config).await;
+        }
+        Ok(())
     }
 
     /// Connect to the NATS server.
@@ -157,11 +166,15 @@ impl NatsBus {
             None => url_options,
         };
         if let Some(path) = ca_cert {
-            options = options.add_root_certificates(std::path::PathBuf::from(path));
+            options = options
+                .add_root_certificates(std::path::PathBuf::from(path))
+                .require_tls(true);
         }
         match (client_cert, client_key) {
             (Some(cert), Some(key)) => {
-                options = options.add_client_certificate(cert.into(), key.into());
+                options = options
+                    .add_client_certificate(cert.into(), key.into())
+                    .require_tls(true);
             }
             (None, None) => {}
             _ => {
@@ -184,6 +197,7 @@ impl NatsBus {
             client,
             node_id: "unknown".to_string(),
             hmac_key: None,
+            jetstream_ready: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         })
     }
 
@@ -216,14 +230,46 @@ impl NatsBus {
                 .map_err(PlatformError::messaging)?;
         }
         let payload = serde_json::to_vec(&envelope).map_err(PlatformError::messaging_source)?;
+        let mut headers = async_nats::HeaderMap::new();
+        headers.insert(
+            async_nats::header::NATS_MESSAGE_ID,
+            common::auth::AuthConfig::generate_token(),
+        );
+        // When JetStream has been bootstrapped on this bus, publish via
+        // JetStream with Nats-Msg-Id deduplication and await Raft PubAck.
+        if self
+            .jetstream_ready
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            let js = async_nats::jetstream::new(self.client.clone());
+            match js
+                .publish_with_headers(subject.clone(), headers.clone(), payload.clone().into())
+                .await
+            {
+                Ok(ack_fut) => {
+                    ack_fut.await.map_err(|e| {
+                        PlatformError::messaging(format!(
+                            "JetStream PubAck failed for {subject}: {e}"
+                        ))
+                    })?;
+                    return Ok(());
+                }
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        async_nats::jetstream::context::PublishErrorKind::StreamNotFound
+                    ) => {}
+                Err(err) => {
+                    return Err(PlatformError::messaging(format!(
+                        "JetStream publish to {subject} failed: {err}"
+                    )));
+                }
+            }
+        }
         self.client
-            .publish(subject.clone(), payload.into())
+            .publish_with_headers(subject.clone(), headers, payload.into())
             .await
             .map_err(|e| PlatformError::messaging(format!("publish to {subject}: {e}")))?;
-        // A successful async-nats publish only guarantees that the message was
-        // queued in the client. Short-lived control-plane clients (for example
-        // vm-testbed-cli undeploy) can otherwise drop the connection before
-        // the server receives it while still reporting success to the user.
         self.client
             .flush()
             .await
@@ -297,7 +343,11 @@ impl NatsBus {
             }
 
             match failed {
-                None => return Ok(()),
+                None => {
+                    self.jetstream_ready
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                    return Ok(());
+                }
                 Some((stream_name, error)) => {
                     let should_retry = attempt < MAX_ATTEMPTS;
                     tracing::debug!(
@@ -474,7 +524,9 @@ impl NatsBus {
                         };
                         match result {
                             Ok(()) => {
-                                let _ = msg.ack().await;
+                                if let Err(e) = msg.double_ack().await {
+                                    tracing::warn!(error = %e, "JetStream double_ack failed");
+                                }
                             }
                             Err(e) => {
                                 if max_deliver > 0 && info.delivered >= max_deliver {

@@ -56,6 +56,9 @@ fn update_release_links(install_dir: &Path, new_binary_path: &Path) -> Result<()
         PlatformError::storage_with_msg("failed to create staged current symlink", e)
     })?;
 
+    // On Unix, rename(2) atomically replaces an existing symlink with zero
+    // window where `current` is absent. Only fall back to remove_file on Windows.
+    #[cfg(not(unix))]
     if current_link.exists() {
         std::fs::remove_file(&current_link).map_err(|e| {
             PlatformError::storage_with_msg("failed to remove old current symlink", e)

@@ -258,38 +258,67 @@ pub(crate) async fn prune_idle_instances(supervisor: &Supervisor, idle_threshold
     }
 }
 
+async fn join_all_unit<F: std::future::Future<Output = ()>>(futs: Vec<F>) {
+    let mut pending: Vec<std::pin::Pin<Box<F>>> = futs.into_iter().map(Box::pin).collect();
+    std::future::poll_fn(|cx| {
+        pending.retain_mut(|fut| fut.as_mut().poll(cx).is_pending());
+        if pending.is_empty() {
+            std::task::Poll::Ready(())
+        } else {
+            std::task::Poll::Pending
+        }
+    })
+    .await;
+}
+
 pub(crate) async fn shutdown_all(supervisor: &Supervisor, timeout: Duration) {
-    tracing::info!("shutting down all instances");
+    tracing::info!("shutting down all instances concurrently");
     supervisor.cancel_and_await_egress_drains(None).await;
 
     let app_ids = supervisor.list_app_ids().await;
-    for app_id in app_ids {
-        if let Err(e) = supervisor.drain_app(&app_id, timeout).await {
-            tracing::warn!(app = %app_id.0, error = %e, "drain failed");
-        }
-
-        let instance_ids: Vec<InstanceId> = {
-            let pools = supervisor.pools.read().await;
-            pools
-                .get(&app_id.0)
-                .map(|p| p.instances.iter().map(|i| i.id.clone()).collect())
-                .unwrap_or_default()
-        };
-
-        for instance_id in instance_ids {
-            if let Err(e) = supervisor
-                .kill_instance_gracefully(&app_id, &instance_id, timeout / 3, timeout * 2 / 3)
-                .await
-            {
-                tracing::warn!(
-                    app = %app_id.0,
-                    instance = %instance_id.0,
-                    error = %e,
-                    "graceful shutdown failed"
-                );
+    let tasks: Vec<_> = app_ids
+        .into_iter()
+        .map(|app_id| async move {
+            if let Err(e) = supervisor.drain_app(&app_id, timeout).await {
+                tracing::warn!(app = %app_id.0, error = %e, "drain failed");
             }
-        }
-    }
+
+            let instance_ids: Vec<InstanceId> = {
+                let pools = supervisor.pools.read().await;
+                pools
+                    .get(&app_id.0)
+                    .map(|p| p.instances.iter().map(|i| i.id.clone()).collect())
+                    .unwrap_or_default()
+            };
+
+            let inst_tasks: Vec<_> = instance_ids
+                .into_iter()
+                .map(|instance_id| {
+                    let app_id = app_id.clone();
+                    async move {
+                        if let Err(e) = supervisor
+                            .kill_instance_gracefully(
+                                &app_id,
+                                &instance_id,
+                                timeout / 3,
+                                timeout * 2 / 3,
+                            )
+                            .await
+                        {
+                            tracing::warn!(
+                                app = %app_id.0,
+                                instance = %instance_id.0,
+                                error = %e,
+                                "graceful shutdown failed"
+                            );
+                        }
+                    }
+                })
+                .collect();
+            join_all_unit(inst_tasks).await;
+        })
+        .collect();
+    join_all_unit(tasks).await;
 
     tracing::info!("all instances shutdown complete");
 }

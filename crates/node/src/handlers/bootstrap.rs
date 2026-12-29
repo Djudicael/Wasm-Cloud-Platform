@@ -22,7 +22,7 @@ use secrets::{
 use storage::Store;
 use supervisor::Supervisor;
 use tokio::sync::Mutex;
-use tracing::{error, info, warn};
+use tracing::{info, warn};
 
 use super::{fetch_artifact, merge_cluster_node_record, now_unix_ms, now_unix_secs};
 use crate::handlers::deploy_intent::validate_peer_artifact_url;
@@ -446,18 +446,14 @@ pub(crate) async fn handle_state_snapshot(
             let store = ctx.store.clone();
             let app_id_clone = app_id.clone();
 
-            tokio::task::spawn_blocking(move || match runtime.compile(&raw) {
-                Ok(compiled) => {
-                    if let Err(e) = store.store_artifact(&app_id_clone, &compiled) {
-                        error!(app = %app_id_str, error = %e, "failed to store compiled artifact");
-                    } else {
-                        info!(app = %app_id_str, "artifact compiled from snapshot");
-                    }
-                }
-                Err(e) => {
-                    error!(app = %app_id_str, error = %e, "compilation failed");
-                }
-            });
+            tokio::task::spawn_blocking(move || -> Result<(), PlatformError> {
+                let compiled = runtime.compile(&raw)?;
+                store.store_artifact(&app_id_clone, &compiled)?;
+                info!(app = %app_id_str, "artifact compiled from snapshot");
+                Ok(())
+            })
+            .await
+            .map_err(|e| PlatformError::runtime(format!("bootstrap compile join error: {e}")))??;
         } else {
             warn!(
                 app = app_id_str,

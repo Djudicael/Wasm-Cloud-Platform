@@ -74,7 +74,12 @@ impl BillingExporter for S3Exporter {
         }
 
         let first_ts = records.first().map(|r| r.timestamp_ms).unwrap_or(0);
-        let key = format!("{}/{}/{}.ndjson", self.prefix, records[0].node_id, first_ts);
+        let first_seq = records.first().map(|r| r.seq).unwrap_or(0);
+        let last_seq = records.last().map(|r| r.seq).unwrap_or(0);
+        let key = format!(
+            "{}/{}/{}_{}_{}.ndjson",
+            self.prefix, records[0].node_id, first_ts, first_seq, last_seq
+        );
 
         let url = format!(
             "{}/{}/{}",
@@ -83,25 +88,17 @@ impl BillingExporter for S3Exporter {
             key
         );
 
-        let mut request = self.client.put(&url);
-
-        if let (Some(key), Some(_secret)) = (&self.access_key, &self.secret_key) {
-            let timestamp = jiff::Timestamp::now()
-                .strftime("%Y%m%dT%H%M%SZ")
-                .to_string();
-            let date = &timestamp[..8];
-            let scope = format!("{}/{}/s3/aws4_request", date, self.region);
-
-            request = request
-                .header("x-amz-date", &timestamp)
-                .header("x-amz-content-sha256", "UNSIGNED-PAYLOAD")
-                .header("Authorization", format!(
-                    "AWS4-HMAC-SHA256 Credential={}/{}, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature=placeholder",
-                    key, scope
-                ));
+        if self.access_key.is_some() || self.secret_key.is_some() {
+            return Err(PlatformError::config_validation(
+                "S3Exporter SigV4 signing is not implemented; configure FileExporter or an authenticated S3 gateway",
+            ));
         }
 
-        request = request.header("Content-Type", "application/x-ndjson");
+        let request = self
+            .client
+            .put(&url)
+            .timeout(std::time::Duration::from_secs(30))
+            .header("Content-Type", "application/x-ndjson");
 
         let response = request
             .body(body)
@@ -141,13 +138,16 @@ impl BillingExporter for FileExporter {
         }
 
         let first_ts = records.first().map(|r| r.timestamp_ms).unwrap_or(0);
+        let first_seq = records.first().map(|r| r.seq).unwrap_or(0);
+        let last_seq = records.last().map(|r| r.seq).unwrap_or(0);
         let node_id = records
             .first()
             .map(|r| r.node_id.clone())
             .unwrap_or_default();
-        let path = self
-            .dir
-            .join(format!("billing_{}_{}.ndjson", node_id, first_ts));
+        let path = self.dir.join(format!(
+            "billing_{}_{}_{}_{}.ndjson",
+            node_id, first_ts, first_seq, last_seq
+        ));
 
         let mut body = String::new();
         for record in records {
@@ -160,9 +160,21 @@ impl BillingExporter for FileExporter {
             .await
             .map_err(PlatformError::storage_source)?;
 
-        tokio::fs::write(&path, body.as_bytes())
-            .await
-            .map_err(PlatformError::storage_source)?;
+        let tmp_path = path.with_extension("ndjson.tmp");
+        let body_bytes = body.into_bytes();
+        let tmp_clone = tmp_path.clone();
+        let final_clone = path.clone();
+        tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+            use std::io::Write;
+            let mut file = std::fs::File::create(&tmp_clone)?;
+            file.write_all(&body_bytes)?;
+            file.sync_all()?;
+            std::fs::rename(&tmp_clone, &final_clone)?;
+            Ok(())
+        })
+        .await
+        .map_err(|e| PlatformError::storage(format!("billing export write task failed: {e}")))?
+        .map_err(PlatformError::storage_source)?;
 
         tracing::info!(
             path = %path.display(),

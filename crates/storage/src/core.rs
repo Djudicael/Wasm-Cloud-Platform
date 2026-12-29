@@ -41,39 +41,28 @@ impl Store {
 }
 
 pub(crate) fn open_store(path: &Path) -> Result<Store, redb::Error> {
-    let needs_backup = if path.exists() {
-        let temp_db = Database::create(path)?;
-        let temp_store = Store {
-            db: Arc::new(temp_db),
-            db_path: path.to_path_buf(),
-        };
-        let current = temp_store.read_schema_version().unwrap_or(0);
-        drop(temp_store);
-        current < CURRENT_SCHEMA_VERSION
-    } else {
-        false
-    };
-
-    if needs_backup {
+    if path.exists() {
         let current_version = {
-            let temp_db = Database::create(path)?;
+            let temp_db = Database::builder()
+                .set_cache_size(REDB_CACHE_SIZE_BYTES)
+                .create(path)?;
             let temp_store = Store {
                 db: Arc::new(temp_db),
                 db_path: path.to_path_buf(),
             };
-            let v = temp_store.read_schema_version().unwrap_or(0);
-            drop(temp_store);
-            v
+            temp_store.read_schema_version().unwrap_or(0)
         };
-        let backup_path = path.with_extension(format!("redb.v{current_version}.bak"));
-        if !backup_path.exists() {
-            std::fs::copy(path, &backup_path).map_err(redb::Error::Io)?;
-            tracing::warn!(
-                backup = %backup_path.display(),
-                from_version = current_version,
-                to_version = CURRENT_SCHEMA_VERSION,
-                "Created backup before migration"
-            );
+        if current_version < CURRENT_SCHEMA_VERSION {
+            let backup_path = path.with_extension(format!("redb.v{current_version}.bak"));
+            if !backup_path.exists() {
+                std::fs::copy(path, &backup_path).map_err(redb::Error::Io)?;
+                tracing::warn!(
+                    backup = %backup_path.display(),
+                    from_version = current_version,
+                    to_version = CURRENT_SCHEMA_VERSION,
+                    "Created backup before migration"
+                );
+            }
         }
     }
 

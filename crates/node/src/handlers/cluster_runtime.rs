@@ -28,7 +28,10 @@ pub(crate) async fn handle_route_add(
     ctx: ClusterRuntimeContext<'_>,
     route: common::types::Route,
 ) -> Result<(), PlatformError> {
-    ctx.store.save_route(&route)?;
+    if !ctx.store.save_route_if_newer(&route)? {
+        info!(host = %route.host, app = %route.app_id.0, "ignoring stale RouteAdd event");
+        return Ok(());
+    }
     ctx.host_router
         .add_route(
             route.host.clone(),

@@ -104,6 +104,111 @@ impl Store {
         tx.commit().map_err(PlatformError::storage_source)
     }
 
+    /// Persist a batch of billing records AND update the node's billing cursor
+    /// in a single atomic redb write transaction so crashes can never leave the
+    /// cursor behind committed records (which would reuse sequence numbers and
+    /// corrupt the hash chain).
+    pub fn write_billing_records_batch_with_cursor(
+        &self,
+        records: &[BillingRecord],
+        cursor_key: &str,
+        cursor_json: &str,
+    ) -> Result<(), PlatformError> {
+        if records.is_empty() {
+            return Ok(());
+        }
+        let serialized: Vec<(String, String)> = records
+            .iter()
+            .map(|record| {
+                let key = format!("{}:{}", record.node_id, record.seq);
+                let json = serde_json::to_string(record).map_err(PlatformError::storage_source)?;
+                Ok((key, json))
+            })
+            .collect::<Result<_, PlatformError>>()?;
+
+        let tx = self
+            .db
+            .begin_write()
+            .map_err(PlatformError::storage_source)?;
+        {
+            let mut table = tx
+                .open_table(BILLING)
+                .map_err(PlatformError::storage_source)?;
+            for (key, json) in &serialized {
+                table
+                    .insert(key.as_str(), json.as_str())
+                    .map_err(PlatformError::storage_source)?;
+            }
+            let mut meta = tx
+                .open_table(crate::tables::SCHEMA_META)
+                .map_err(PlatformError::storage_source)?;
+            meta.insert(cursor_key, cursor_json)
+                .map_err(PlatformError::storage_source)?;
+        }
+        tx.commit().map_err(PlatformError::storage_source)
+    }
+
+    /// Prune already-exported billing records while retaining the newest
+    /// `keep_recent_per_node` records per node so `BILLING` stays bounded.
+    pub fn prune_exported_billing_records(
+        &self,
+        keep_recent_per_node: usize,
+    ) -> Result<u64, PlatformError> {
+        let tx = self
+            .db
+            .begin_write()
+            .map_err(PlatformError::storage_source)?;
+        let mut deleted = 0u64;
+        {
+            let meta = tx
+                .open_table(crate::tables::SCHEMA_META)
+                .map_err(PlatformError::storage_source)?;
+            let checkpoints: BTreeMap<String, u64> = match meta
+                .get(EXPORT_CHECKPOINTS)
+                .map_err(PlatformError::storage_source)?
+            {
+                Some(raw) => {
+                    serde_json::from_str(raw.value()).map_err(PlatformError::storage_source)?
+                }
+                None => return Ok(0),
+            };
+            drop(meta);
+            if checkpoints.is_empty() {
+                return Ok(0);
+            }
+            let mut table = tx
+                .open_table(BILLING)
+                .map_err(PlatformError::storage_source)?;
+            let mut per_node: BTreeMap<String, Vec<(u64, String)>> = BTreeMap::new();
+            for entry in table.iter().map_err(PlatformError::storage_source)? {
+                let (k, _) = entry.map_err(PlatformError::storage_source)?;
+                if let Some((node_id, seq)) = Self::parse_billing_key(k.value()) {
+                    per_node
+                        .entry(node_id.to_string())
+                        .or_default()
+                        .push((seq, k.value().to_string()));
+                }
+            }
+            for (node_id, mut entries) in per_node {
+                let Some(&exported_seq) = checkpoints.get(&node_id) else {
+                    continue;
+                };
+                entries.sort_by_key(|(seq, _)| *seq);
+                let removable_end = entries.len().saturating_sub(keep_recent_per_node);
+                for (seq, key) in &entries[..removable_end] {
+                    if *seq <= exported_seq {
+                        table
+                            .remove(key.as_str())
+                            .map_err(PlatformError::storage_source)?;
+                        deleted += 1;
+                    }
+                }
+            }
+        }
+        tx.commit().map_err(PlatformError::storage_source)?;
+        Ok(deleted)
+    }
+
     pub fn get_billing_sequence(&self) -> Result<u64, PlatformError> {
         let tx = self
             .db

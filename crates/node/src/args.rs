@@ -47,11 +47,11 @@ pub(crate) struct Args {
     #[arg(long, env = "WASM_NODE_NATS_CLIENT_KEY")]
     pub(crate) nats_client_key: Option<String>,
 
-    #[arg(long, default_value = "8080")]
-    pub(crate) proxy_port: u16,
+    #[arg(long)]
+    pub(crate) proxy_port: Option<u16>,
 
-    #[arg(long, default_value = "0")]
-    pub(crate) proxy_https_port: u16,
+    #[arg(long)]
+    pub(crate) proxy_https_port: Option<u16>,
 
     #[arg(long)]
     pub(crate) tls_cert: Option<String>,
@@ -111,20 +111,20 @@ pub(crate) struct Args {
     #[arg(long, env = "WASM_NODE_PROXY_WORKLOAD_TRUST_DOMAIN")]
     pub(crate) proxy_workload_trust_domain: Option<String>,
 
-    #[arg(long, default_value = "9090")]
-    pub(crate) admin_port: u16,
+    #[arg(long)]
+    pub(crate) admin_port: Option<u16>,
 
     #[arg(long, env = "WASM_NODE_ADMIN_BIND_ADDRESS")]
     pub(crate) admin_bind_address: Option<String>,
 
-    #[arg(long, default_value = "9091")]
-    pub(crate) artifact_port: u16,
+    #[arg(long)]
+    pub(crate) artifact_port: Option<u16>,
 
     #[arg(long, env = "WASM_NODE_ADMIN_ARTIFACT_BIND_ADDRESS")]
     pub(crate) artifact_bind_address: Option<String>,
 
-    #[arg(long, default_value = "9092", env = "WASM_NODE_DEPLOY_INGRESS_PORT")]
-    pub(crate) deploy_ingress_port: u16,
+    #[arg(long, env = "WASM_NODE_DEPLOY_INGRESS_PORT")]
+    pub(crate) deploy_ingress_port: Option<u16>,
 
     #[arg(long, env = "WASM_NODE_DEPLOY_INGRESS_BIND_ADDRESS")]
     pub(crate) deploy_ingress_bind_address: Option<String>,
@@ -147,11 +147,11 @@ pub(crate) struct Args {
     #[arg(long, env = "NODE_ID", default_value = "node-0")]
     pub(crate) node_id: String,
 
-    #[arg(long, default_value = "10000")]
-    pub(crate) port_start: u16,
+    #[arg(long)]
+    pub(crate) port_start: Option<u16>,
 
-    #[arg(long, default_value = "19999")]
-    pub(crate) port_end: u16,
+    #[arg(long)]
+    pub(crate) port_end: Option<u16>,
 
     #[arg(long, default_value = "generate")]
     pub(crate) key_source: String,
@@ -261,23 +261,23 @@ pub(crate) struct Args {
     #[arg(long)]
     pub(crate) generate_tokens: bool,
 
-    #[arg(long, default_value = "postgres://127.0.0.1:5432")]
-    pub(crate) database_url: String,
+    #[arg(long)]
+    pub(crate) database_url: Option<String>,
 
-    #[arg(long, default_value = "127.0.0.1:5432")]
-    pub(crate) pgbouncer_addr: String,
+    #[arg(long)]
+    pub(crate) pgbouncer_addr: Option<String>,
 
     #[arg(long)]
     pub(crate) enable_db_proxy: bool,
 
-    #[arg(long, default_value = "127.0.0.1:5433")]
-    pub(crate) db_proxy_addr: String,
+    #[arg(long)]
+    pub(crate) db_proxy_addr: Option<String>,
 
-    #[arg(long, default_value = "db.internal:5432")]
-    pub(crate) db_backend_addr: String,
+    #[arg(long)]
+    pub(crate) db_backend_addr: Option<String>,
 
-    #[arg(long, default_value = "20")]
-    pub(crate) db_proxy_max_connections: usize,
+    #[arg(long)]
+    pub(crate) db_proxy_max_connections: Option<usize>,
 
     #[arg(
         long,
@@ -287,10 +287,9 @@ pub(crate) struct Args {
 
     #[arg(
         long,
-        default_value = "3600",
         help = "Billing export interval in seconds (requires --billing-export-dir)"
     )]
-    pub(crate) billing_export_interval_secs: u64,
+    pub(crate) billing_export_interval_secs: Option<u64>,
 
     #[arg(long, help = "Platform domain for subdomains (e.g. myplatform.com)")]
     pub(crate) platform_domain: Option<String>,
@@ -323,8 +322,8 @@ pub(crate) struct Args {
     pub(crate) log_output: Option<String>,
 
     /// Default log level (overridden by RUST_LOG)
-    #[arg(long, default_value = "info", env = "WASM_NODE_LOG_LEVEL")]
-    pub(crate) log_level: String,
+    #[arg(long, env = "WASM_NODE_LOG_LEVEL")]
+    pub(crate) log_level: Option<String>,
 
     /// Enable log sampling for high-throughput scenarios
     #[arg(long, default_value = "false")]

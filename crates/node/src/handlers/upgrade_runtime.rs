@@ -12,6 +12,72 @@ use supervisor::Supervisor;
 use tracing::{error, info, warn};
 
 pub(crate) const PENDING_ROLLING_UPGRADE_META_KEY: &str = "platform.pending_rolling_upgrade";
+pub(crate) const IN_PROGRESS_UPGRADE_META_KEY: &str = "platform.in_progress_upgrade";
+
+/// Called once on node boot AFTER startup completes and readiness probes are
+/// active. If a rolling upgrade marker was persisted prior to restart and the
+/// running binary matches the expected target version/protocol, publishes
+/// `Event::NodeUpgradeComplete` and clears the marker so the next node in the
+/// rolling upgrade sequence can safely proceed.
+#[allow(dead_code)] // invoked from the wasm-node binary entrypoint (main.rs)
+pub async fn publish_completed_upgrade_on_boot(
+    store: &Store,
+    bus: &messaging::NatsBus,
+    node_id: &str,
+) {
+    let raw = match store.load_meta(IN_PROGRESS_UPGRADE_META_KEY) {
+        Ok(Some(raw)) => raw,
+        _ => return,
+    };
+    let parsed: serde_json::Value = match serde_json::from_str(&raw) {
+        Ok(v) => v,
+        Err(e) => {
+            warn!(error = %e, "clearing malformed in-progress upgrade marker");
+            let _ = store.delete_meta(IN_PROGRESS_UPGRADE_META_KEY);
+            return;
+        }
+    };
+    let expected_version = parsed
+        .get("new_binary_version")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default();
+    let expected_protocol = parsed
+        .get("new_protocol_version")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0) as u32;
+
+    if expected_version != common::protocol::BINARY_VERSION
+        || expected_protocol != common::protocol::PROTOCOL_VERSION
+    {
+        warn!(
+            expected_version,
+            actual_version = common::protocol::BINARY_VERSION,
+            expected_protocol,
+            actual_protocol = common::protocol::PROTOCOL_VERSION,
+            "in-progress upgrade marker does not match booted binary; NOT publishing NodeUpgradeComplete"
+        );
+        return;
+    }
+
+    let complete_event = Event::NodeUpgradeComplete {
+        node_id: node_id.to_string(),
+        new_binary_version: common::protocol::BINARY_VERSION.to_string(),
+        new_protocol_version: common::protocol::PROTOCOL_VERSION,
+    };
+    match bus.publish(&complete_event).await {
+        Ok(()) => {
+            info!(
+                version = common::protocol::BINARY_VERSION,
+                protocol = common::protocol::PROTOCOL_VERSION,
+                "published post-boot NodeUpgradeComplete after startup verification"
+            );
+            let _ = store.delete_meta(IN_PROGRESS_UPGRADE_META_KEY);
+        }
+        Err(e) => {
+            error!(error = %e, "failed to publish post-boot NodeUpgradeComplete");
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct PendingRollingUpgrade {
@@ -203,7 +269,6 @@ async fn handle_node_upgrade_with_completed(
             error!("upgrade version is incompatible with this node's protocol or binary version");
         }
         Ok(UpgradeAction::ProceedWithUpgrade) => {
-            let _ = ctx.store.delete_meta(PENDING_ROLLING_UPGRADE_META_KEY);
             if let Event::NodeUpgrade {
                 binary_url,
                 binary_sha256,
@@ -222,6 +287,18 @@ async fn handle_node_upgrade_with_completed(
                 let install_dir = std::path::PathBuf::from("/opt/wasm-cloud");
                 match download_and_verify(&binary_url, &binary_sha256, &install_dir, "node").await {
                     Ok(new_binary_path) => {
+                        let _ = ctx.store.delete_meta(PENDING_ROLLING_UPGRADE_META_KEY);
+                        // Persist an in-progress upgrade marker so `NodeUpgradeComplete` is
+                        // only published AFTER the new binary boots and passes startup checks,
+                        // preventing a broken binary from cascading across the cluster.
+                        let marker = serde_json::json!({
+                            "new_binary_version": new_binary_version,
+                            "new_protocol_version": new_protocol_version,
+                        })
+                        .to_string();
+                        if let Err(e) = ctx.store.save_meta(IN_PROGRESS_UPGRADE_META_KEY, &marker) {
+                            error!(error = %e, "failed to persist in-progress upgrade marker");
+                        }
                         info!(path = ?new_binary_path, "new binary downloaded, verified, and activated");
                         info!("release links updated, initiating graceful shutdown");
 
@@ -235,16 +312,6 @@ async fn handle_node_upgrade_with_completed(
                         }
 
                         begin_graceful_shutdown(ctx.supervisor, 30).await;
-
-                        let complete_event = Event::NodeUpgradeComplete {
-                            node_id: ctx.node_id.to_string(),
-                            new_binary_version,
-                            new_protocol_version,
-                        };
-
-                        if let Err(e) = ctx.bus.publish(&complete_event).await {
-                            error!(error = %e, "failed to publish upgrade complete event");
-                        }
 
                         info!("exiting for upgrade, expecting systemd restart");
                         std::process::exit(0);

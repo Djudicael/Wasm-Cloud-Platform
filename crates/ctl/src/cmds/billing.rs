@@ -43,38 +43,52 @@ pub async fn verify(store_path: &str) -> Result<()> {
     let store = storage::Store::open(Path::new(store_path))?;
     let records = store.read_all_billing_records()?;
 
-    match verify_chain(&records) {
-        Ok(count) => {
-            println!("Verified {} billing records — chain is consistent ✓", count);
-        }
-        Err(e) => match e {
-            ChainError::BrokenLink {
-                seq,
-                expected,
-                actual,
-            } => {
-                anyhow::bail!(
-                    "Chain broken at record {}: expected prev_hash={}, found {}",
-                    seq,
-                    expected,
-                    actual
-                );
-            }
-            ChainError::TamperedRecord {
-                seq,
-                expected,
-                actual,
-            } => {
-                anyhow::bail!(
-                    "Tampering detected at record {}: hash mismatch (expected={}, found={})",
-                    seq,
-                    expected,
-                    actual
-                );
-            }
-        },
+    // Group by node_id and sort each node's records numerically by seq (redb
+    // keys are unpadded strings so `node-0:10` sorts before `node-0:2`).
+    let mut by_node: std::collections::BTreeMap<String, Vec<common::billing::BillingRecord>> =
+        std::collections::BTreeMap::new();
+    for rec in records {
+        by_node.entry(rec.node_id.clone()).or_default().push(rec);
     }
 
+    let mut total_verified = 0u64;
+    for (node_id, mut node_records) in by_node {
+        node_records.sort_by_key(|r| r.seq);
+        match verify_chain(&node_records) {
+            Ok(count) => total_verified += count,
+            Err(ChainError::BrokenLink {
+                seq,
+                expected,
+                actual,
+            }) => {
+                anyhow::bail!(
+                    "Chain broken for node {} at record {}: expected prev_hash={}, found {}",
+                    node_id,
+                    seq,
+                    expected,
+                    actual
+                );
+            }
+            Err(ChainError::TamperedRecord {
+                seq,
+                expected,
+                actual,
+            }) => {
+                anyhow::bail!(
+                    "Tampering detected for node {} at record {}: hash mismatch (expected={}, found={})",
+                    node_id,
+                    seq,
+                    expected,
+                    actual
+                );
+            }
+        }
+    }
+
+    println!(
+        "Verified {} billing records — chain is consistent ✓",
+        total_verified
+    );
     Ok(())
 }
 

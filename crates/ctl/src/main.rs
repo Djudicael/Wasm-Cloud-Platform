@@ -50,6 +50,10 @@ struct Cli {
     #[arg(long, env = "WASM_CTL_NATS_CLIENT_KEY")]
     nats_client_key: Option<String>,
 
+    /// Name of the environment variable holding the 64-hex-char NATS envelope HMAC key.
+    #[arg(long, env = "WASM_CTL_NATS_AUTH_HMAC_KEY_ENV")]
+    nats_auth_hmac_key_env: Option<String>,
+
     /// Custom PEM CA certificate file to trust for HTTPS node/deploy API endpoints.
     #[arg(long, env = "WASM_CTL_CA_CERT")]
     ca_cert: Option<String>,
@@ -557,8 +561,7 @@ async fn main() -> anyhow::Result<()> {
 
     let auth_token = resolve_auth_token(cli.auth_token.as_deref());
     let http = build_http_client(auth_token.as_deref(), cli.ca_cert.as_deref())?;
-    // Policy inspection is HTTP-only (or local for preset listing). It must
-    // remain usable without control-plane NATS connectivity or credentials.
+    // Policy inspection and local billing inspection do not require NATS.
     if let Commands::Policy { action } = cli.command {
         return cmds::policy::run(action, &cli.node_api, &http).await;
     }
@@ -567,7 +570,7 @@ async fn main() -> anyhow::Result<()> {
         || cli.nats_ca_cert.is_some()
         || cli.nats_client_cert.is_some()
         || cli.nats_client_key.is_some();
-    let bus = if nats_has_explicit_security {
+    let mut bus = if nats_has_explicit_security {
         messaging::NatsBus::connect_with_tls(
             &cli.nats_url,
             cli.nats_creds.as_deref(),
@@ -579,6 +582,20 @@ async fn main() -> anyhow::Result<()> {
     } else {
         messaging::NatsBus::connect(&cli.nats_url).await?
     };
+    if let Some(ref env_var) = cli.nats_auth_hmac_key_env {
+        let raw = std::env::var(env_var).map_err(|_| {
+            anyhow::anyhow!("NATS HMAC key environment variable '{env_var}' is not set")
+        })?;
+        let bytes = hex::decode(raw.trim())
+            .map_err(|e| anyhow::anyhow!("invalid NATS HMAC key hex in '{env_var}': {e}"))?;
+        let key: [u8; 32] = bytes.try_into().map_err(|v: Vec<u8>| {
+            anyhow::anyhow!(
+                "NATS HMAC key in '{env_var}' must be 32 bytes (64 hex chars), got {} bytes",
+                v.len()
+            )
+        })?;
+        bus.set_hmac_key(key);
+    }
     match cli.command {
         Commands::Deploy(args) => {
             cmds::deploy::run(*args, &bus, &cli.node_api, cli.deploy_api.as_deref(), &http).await?

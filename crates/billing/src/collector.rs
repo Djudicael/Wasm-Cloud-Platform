@@ -13,6 +13,7 @@ pub struct BillingCollector {
     tx: mpsc::Sender<BillingInput>,
     dropped_count: std::sync::atomic::AtomicU64,
     shutdown_tx: Option<tokio::sync::oneshot::Sender<()>>,
+    writer_handle: Option<tokio::task::JoinHandle<()>>,
 }
 
 pub struct BillingInput {
@@ -32,11 +33,12 @@ impl BillingCollector {
     pub fn start(store: Store, node_id: String) -> Self {
         let (tx, rx) = mpsc::channel::<BillingInput>(CHANNEL_CAPACITY);
         let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
-        tokio::spawn(billing_writer_loop(rx, store, node_id, shutdown_rx));
+        let writer_handle = tokio::spawn(billing_writer_loop(rx, store, node_id, shutdown_rx));
         BillingCollector {
             tx,
             dropped_count: std::sync::atomic::AtomicU64::new(0),
             shutdown_tx: Some(shutdown_tx),
+            writer_handle: Some(writer_handle),
         }
     }
 
@@ -58,11 +60,19 @@ impl BillingCollector {
         }
     }
 
-    /// Signal the billing writer loop to shut down gracefully.
-    /// Any records still buffered will be flushed before the loop exits.
+    /// Signal the billing writer loop to shut down gracefully (non-blocking).
     pub fn shutdown(&mut self) {
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(());
+        }
+    }
+
+    /// Signal the billing writer loop to shut down gracefully and await
+    /// completion so all queued billing records are flushed before exit.
+    pub async fn shutdown_and_wait(&mut self) {
+        self.shutdown();
+        if let Some(handle) = self.writer_handle.take() {
+            let _ = handle.await;
         }
     }
 }
@@ -88,23 +98,19 @@ async fn billing_writer_loop(
 ) {
     let cursor_key = billing_cursor_key(&node_id);
 
-    // Load seq and prev_hash from the persisted cursor for crash recovery.
-    // Falls back to querying the store if no cursor is saved yet.
+    // Load seq and prev_hash from persisted cursor AND reconcile against
+    // actual BILLING table max seq so a crash between legacy writes can never
+    // reuse a committed sequence number and corrupt the hash chain.
+    let stored_seq = store.get_billing_sequence_for_node(&node_id).unwrap_or(0);
+    let stored_hash = store
+        .get_last_billing_hash_for_node(&node_id)
+        .unwrap_or_default();
     let (mut seq, mut prev_hash) = match store.load_meta(&cursor_key) {
-        Ok(Some(data)) => serde_json::from_str::<(u64, String)>(&data).unwrap_or_else(|_| {
-            (
-                store.get_billing_sequence_for_node(&node_id).unwrap_or(0),
-                store
-                    .get_last_billing_hash_for_node(&node_id)
-                    .unwrap_or_default(),
-            )
-        }),
-        _ => (
-            store.get_billing_sequence_for_node(&node_id).unwrap_or(0),
-            store
-                .get_last_billing_hash_for_node(&node_id)
-                .unwrap_or_default(),
-        ),
+        Ok(Some(data)) => match serde_json::from_str::<(u64, String)>(&data) {
+            Ok((cursor_seq, cursor_hash)) if cursor_seq >= stored_seq => (cursor_seq, cursor_hash),
+            _ => (stored_seq, stored_hash),
+        },
+        _ => (stored_seq, stored_hash),
     };
 
     let mut committed_seq = seq;
@@ -180,6 +186,37 @@ async fn billing_writer_loop(
                 }
             }
             _ = &mut shutdown_rx => {
+                // Drain all queued items already in `rx` before exiting so
+                // shutdown never drops in-flight billing records.
+                while let Ok(input) = rx.try_recv() {
+                    seq += 1;
+                    let timestamp_ms = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_millis() as u64)
+                        .unwrap_or(0);
+                    let mut record = BillingRecord {
+                        seq,
+                        prev_hash: prev_hash.clone(),
+                        tenant_id: input.tenant_id,
+                        app_id: input.app_id,
+                        instance_id: input.instance_id,
+                        node_id: node_id.clone(),
+                        timestamp_ms,
+                        fuel_consumed: input.fuel_consumed,
+                        fuel_quota: input.fuel_quota,
+                        ram_bytes: input.ram_bytes,
+                        wall_clock_ms: input.wall_clock_ms,
+                        status_code: input.status_code,
+                        is_trap: input.is_trap,
+                        record_hash: String::new(),
+                    };
+                    record.record_hash = record.compute_hash();
+                    prev_hash = record.record_hash.clone();
+                    batch.push(record);
+                    if batch.len() >= BATCH_SIZE {
+                        flush_batch(&store, &node_id, &mut batch, &mut seq, &mut prev_hash, &mut committed_seq, &mut committed_prev_hash).await;
+                    }
+                }
                 if !batch.is_empty() {
                     flush_batch(&store, &node_id, &mut batch, &mut seq, &mut prev_hash, &mut committed_seq, &mut committed_prev_hash).await;
                 }
@@ -222,14 +259,11 @@ async fn flush_batch(
     let next_prev_hash = prev_hash.clone();
 
     let commit_result = tokio::task::spawn_blocking(move || -> Result<(), String> {
-        store_clone
-            .write_billing_records_batch(&records)
+        let cursor_json = serde_json::to_string(&(next_seq, next_prev_hash.as_str()))
             .map_err(|e| e.to_string())?;
-        if let Ok(data) = serde_json::to_string(&(next_seq, next_prev_hash.as_str())) {
-            if let Err(e) = store_clone.save_meta(&cursor_key, &data) {
-                tracing::warn!(error = %e, "failed to persist billing cursor");
-            }
-        }
+        store_clone
+            .write_billing_records_batch_with_cursor(&records, &cursor_key, &cursor_json)
+            .map_err(|e| e.to_string())?;
         Ok(())
     })
     .await;

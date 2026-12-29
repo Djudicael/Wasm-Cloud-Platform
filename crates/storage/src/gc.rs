@@ -51,23 +51,24 @@ impl Store {
                     continue;
                 }
                 let prefix = format!("{app}:");
-                let end = format!("{app};");
-                if configs
-                    .get(app.as_str())
-                    .map_err(PlatformError::storage_source)?
-                    .is_some()
-                    || configs
-                        .range(prefix.as_str()..end.as_str())
+                // Keep every version that still has an active CONFIGS entry,
+                // plus up to `keep` newest unconfigured historical versions.
+                versions.sort_by_key(|v| version_sort_key(v));
+                let mut inactive_versions = Vec::new();
+                for version in versions {
+                    let full_key = format!("{prefix}{version}");
+                    let is_active = configs
+                        .get(full_key.as_str())
                         .map_err(PlatformError::storage_source)?
-                        .next()
-                        .transpose()
-                        .map_err(PlatformError::storage_source)?
-                        .is_some()
-                {
+                        .is_some();
+                    if !is_active {
+                        inactive_versions.push(version);
+                    }
+                }
+                if inactive_versions.len() <= keep {
                     continue;
                 }
-                versions.sort_by_key(|v| version_sort_key(v));
-                for version in &versions[..versions.len() - keep] {
+                for version in &inactive_versions[..inactive_versions.len() - keep] {
                     let key = format!("{prefix}{version}");
                     artifacts
                         .remove(key.as_str())
@@ -453,6 +454,23 @@ pub fn start_gc_loop(
                 }
             }
 
+            // 3b. Prune unreferenced raw wasm blobs older than 24h and exported billing records
+            let raw_wasm_cutoff = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs()
+                .saturating_sub(24 * 3600);
+            if let Ok(pruned_raw) = store.prune_raw_wasm_older_than(raw_wasm_cutoff) {
+                if pruned_raw > 0 {
+                    info!(pruned_raw, "GC: pruned stale unreferenced raw wasm blobs");
+                }
+            }
+            if let Ok(pruned_billing) = store.prune_exported_billing_records(512) {
+                if pruned_billing > 0 {
+                    info!(pruned_billing, "GC: pruned exported billing records");
+                }
+            }
+
             // 4. Check disk usage and update metrics
             if let Err(e) = check_disk_usage(&store, &config, metrics.as_deref()) {
                 successful = false;
@@ -479,7 +497,12 @@ fn check_disk_usage(
     // Get available disk space (platform-specific)
     let available = get_available_disk_space(&db_path)?;
 
-    let ratio = file_size as f64 / available as f64;
+    let total_observed = file_size.saturating_add(available);
+    let ratio = if total_observed == 0 {
+        1.0
+    } else {
+        file_size as f64 / total_observed as f64
+    };
 
     // Update Prometheus metrics
     if let Some(m) = metrics {
