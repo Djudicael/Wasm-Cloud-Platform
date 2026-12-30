@@ -5,6 +5,11 @@ use runtime::WasmRuntime;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 
+/// Coordinates process-global memory telemetry checks so parallel P3 tests
+/// run concurrently (shared read lock) while leak assertions acquire exclusive
+/// access (write lock) and never observe another test's live modules/slots.
+static TELEMETRY_ISOLATION: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
+
 fn find_p3_probe_wasm() -> PathBuf {
     let target = std::env::var("CARGO_TARGET_DIR").unwrap_or_else(|_| "../../target".into());
     let p3_path = Path::new(&target).join("wasm32-wasip3/debug/http_p3_probe.wasm");
@@ -60,6 +65,7 @@ async fn request(addr: std::net::SocketAddr, path: &str) -> (u16, String) {
 #[tokio::test]
 #[ignore = "requires the explicitly built P3 WASI probe"]
 async fn p3_http_policy_and_identity_boundary() {
+    let _shared = TELEMETRY_ISOLATION.read().await;
     let artifact = compiled_p3_probe();
     tokio::time::timeout(std::time::Duration::from_secs(60), async {
         let runtime = WasmRuntime::new().unwrap();
@@ -105,6 +111,7 @@ async fn p3_http_policy_and_identity_boundary() {
 #[tokio::test]
 #[ignore = "requires the explicitly built P3 WASI probe"]
 async fn p3_tcp_releases_slots_and_counts_connections() {
+    let _shared = TELEMETRY_ISOLATION.read().await;
     let artifact = compiled_p3_probe();
     tokio::time::timeout(std::time::Duration::from_secs(60), async {
         let runtime = WasmRuntime::new().unwrap();
@@ -161,6 +168,7 @@ async fn p3_tcp_releases_slots_and_counts_connections() {
 #[tokio::test]
 #[ignore = "requires P3 probe and WCP_P3_DATABASE_FILE pointing to a disposable database URL"]
 async fn p3_postgres_streams_and_egress_quota() {
+    let _shared = TELEMETRY_ISOLATION.read().await;
     let artifact = compiled_p3_probe();
     tokio::time::timeout(std::time::Duration::from_secs(90), async {
         let file =
@@ -265,6 +273,7 @@ async fn try_request(addr: std::net::SocketAddr, path: &str) -> Result<(u16, Str
 #[tokio::test]
 #[ignore = "requires the explicitly built P3 WASI probe"]
 async fn p3_warm_instance_reuses_once_lock_and_recycles_after_trap() {
+    let _shared = TELEMETRY_ISOLATION.read().await;
     let artifact = compiled_p3_probe();
     tokio::time::timeout(std::time::Duration::from_secs(60), async {
         let runtime = WasmRuntime::new().unwrap();
@@ -322,6 +331,7 @@ async fn p3_warm_instance_reuses_once_lock_and_recycles_after_trap() {
 #[tokio::test]
 #[ignore = "requires the explicitly built P3 WASI probe"]
 async fn p3_pooling_allocator_concurrent_load() {
+    let _shared = TELEMETRY_ISOLATION.read().await;
     tokio::time::timeout(std::time::Duration::from_secs(90), async {
         let rt_cfg = common::config::RuntimeSection {
             pooling_allocator: true,
@@ -362,6 +372,7 @@ async fn p3_pooling_allocator_concurrent_load() {
 #[tokio::test]
 #[ignore = "requires the explicitly built P3 WASI probe"]
 async fn p3_multi_instance_prevents_cpu_head_of_line_blocking() {
+    let _shared = TELEMETRY_ISOLATION.read().await;
     let artifact = compiled_p3_probe();
     tokio::time::timeout(std::time::Duration::from_secs(60), async {
         let runtime = WasmRuntime::new().unwrap();
@@ -426,6 +437,7 @@ async fn p3_multi_instance_prevents_cpu_head_of_line_blocking() {
 #[tokio::test]
 #[ignore = "requires the explicitly built P3 WASI probe"]
 async fn p3_triggers_reuse_warm_instance_pool_and_recycle_after_trap() {
+    let _shared = TELEMETRY_ISOLATION.read().await;
     let artifact = compiled_p3_probe();
     tokio::time::timeout(std::time::Duration::from_secs(60), async {
         let runtime = WasmRuntime::new().unwrap();
@@ -504,6 +516,7 @@ async fn p3_triggers_reuse_warm_instance_pool_and_recycle_after_trap() {
 #[tokio::test]
 #[ignore = "requires the explicitly built P3 WASI probe"]
 async fn p3_warm_pool_evicts_expired_slots_in_background_without_traffic() {
+    let _shared = TELEMETRY_ISOLATION.read().await;
     let artifact = compiled_p3_probe();
     tokio::time::timeout(std::time::Duration::from_secs(60), async {
         let runtime = WasmRuntime::new().unwrap();
@@ -556,6 +569,7 @@ async fn p3_warm_pool_evicts_expired_slots_in_background_without_traffic() {
 #[tokio::test]
 #[ignore = "requires the explicitly built P3 WASI probe"]
 async fn p3_warm_pool_drops_oversized_spike_store_while_succeeding_request() {
+    let _shared = TELEMETRY_ISOLATION.read().await;
     let artifact = compiled_p3_probe();
     tokio::time::timeout(std::time::Duration::from_secs(60), async {
         let runtime = WasmRuntime::new().unwrap();
@@ -615,6 +629,7 @@ async fn p3_warm_pool_drops_oversized_spike_store_while_succeeding_request() {
 #[ignore = "requires the explicitly built P3 WASI probe"]
 async fn p3_redeploy_cycles_do_not_leak_modules_or_warm_slots() {
     let artifact = compiled_p3_probe();
+    let _exclusive = TELEMETRY_ISOLATION.write().await;
     tokio::time::timeout(std::time::Duration::from_secs(90), async {
         let dir = tempfile::tempdir().unwrap();
         let runtime = WasmRuntime::new()
@@ -663,6 +678,7 @@ async fn p3_redeploy_cycles_do_not_leak_modules_or_warm_slots() {
 #[tokio::test]
 #[ignore = "requires the explicitly built P3 WASI probe"]
 async fn p3_pooling_allocator_64_concurrent_requests_default_sizing() {
+    let _shared = TELEMETRY_ISOLATION.read().await;
     tokio::time::timeout(std::time::Duration::from_secs(120), async {
         let rt_cfg = common::config::RuntimeSection {
             pooling_allocator: true,
