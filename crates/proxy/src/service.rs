@@ -59,6 +59,12 @@ pub struct RequestCtx {
     pub(crate) circuit_response_status: Option<u16>,
     /// Authenticated user identity (set by auth middleware).
     pub user_identity: Option<crate::gateway::oidc::UserIdentity>,
+    /// Upstream addresses that failed TCP connect during this request (for retry exclusion).
+    pub(crate) failed_upstreams: Vec<std::net::SocketAddr>,
+    /// Incoming inter-node steering hop count (`X-Wasm-Steer-Hops`) to prevent routing loops.
+    pub(crate) steer_hops: u8,
+    /// Whether the selected upstream is a remote sibling node rather than a local instance.
+    pub(crate) steered_remote: bool,
 }
 
 /// The main Pingora proxy service — now with gateway capabilities.
@@ -95,14 +101,30 @@ pub struct WasmProxy {
 
     /// Transport-level header size, keepalive, and upstream timeout limits.
     pub timeouts: crate::config::ProxyTimeouts,
+
+    /// Trusted reverse-proxy CIDRs allowed to supply `X-Forwarded-For` / `X-Real-IP`
+    /// for edge per-IP rate limiting (e.g., host HAProxy front door).
+    pub trusted_proxies: Vec<common::auth::TrustedProxyNet>,
 }
 
 impl WasmProxy {
+    #[cfg(test)]
     async fn select_upstream(
         &self,
         app_id: &AppId,
     ) -> Result<crate::upstream::UpstreamEndpoint, upstream_selection::SelectionError> {
-        upstream_selection::select_upstream(self, app_id).await
+        self.select_upstream_with_context(app_id, &[], 0)
+            .await
+            .map(|selected| selected.endpoint)
+    }
+
+    async fn select_upstream_with_context(
+        &self,
+        app_id: &AppId,
+        exclude: &[std::net::SocketAddr],
+        steer_hops: u8,
+    ) -> Result<upstream_selection::SelectedUpstream, upstream_selection::SelectionError> {
+        upstream_selection::select_upstream(self, app_id, exclude, steer_hops).await
     }
 }
 
@@ -125,6 +147,9 @@ impl ProxyHttp for WasmProxy {
             user_identity: None,
             circuit_admission: None,
             circuit_response_status: None,
+            failed_upstreams: Vec::new(),
+            steer_hops: 0,
+            steered_remote: false,
         }
     }
 
@@ -207,6 +232,25 @@ impl ProxyHttp for WasmProxy {
         ctx: &mut Self::CTX,
     ) -> PingoraResult<()> {
         forwarding::upstream_response_filter(self, _session, upstream_response, ctx).await
+    }
+
+    /// Retry connect failures up to 2 times on alternate healthy upstream instances.
+    fn fail_to_connect(
+        &self,
+        _session: &mut Session,
+        peer: &HttpPeer,
+        ctx: &mut Self::CTX,
+        mut e: Box<pingora_core::Error>,
+    ) -> Box<pingora_core::Error> {
+        if let Some(inet) = peer._address.as_inet() {
+            if !ctx.failed_upstreams.contains(inet) {
+                ctx.failed_upstreams.push(*inet);
+            }
+        }
+        if ctx.failed_upstreams.len() <= 2 {
+            e.set_retry(true);
+        }
+        e
     }
 
     /// Step 5 (optional): Log after the response is sent.

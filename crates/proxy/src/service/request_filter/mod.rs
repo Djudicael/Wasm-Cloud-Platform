@@ -49,6 +49,16 @@ pub(super) async fn request_filter(
         return Ok(true);
     }
 
+    // Capture inter-node steering hop count before stripping untrusted headers
+    // so remote-node steering cannot loop endlessly across overloaded nodes.
+    ctx.steer_hops = session
+        .req_header()
+        .headers
+        .get("x-wasm-steer-hops")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse::<u8>().ok())
+        .unwrap_or(0);
+
     // Fail-closed anti-spoofing: strip any caller-supplied client certificate
     // headers immediately before routing or gateway auth evaluates the request.
     {

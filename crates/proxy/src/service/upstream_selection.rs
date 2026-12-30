@@ -14,15 +14,28 @@ pub(super) enum SelectionError {
     NoUpstream,
 }
 
+pub(super) const MAX_REMOTE_STEER_HOPS: u8 = 2;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct SelectedUpstream {
+    pub endpoint: crate::upstream::UpstreamEndpoint,
+    pub steered_remote: bool,
+}
+
 pub(super) async fn select_upstream(
     proxy: &WasmProxy,
     app_id: &AppId,
-) -> Result<crate::upstream::UpstreamEndpoint, SelectionError> {
-    if let Some(endpoint) = proxy.upstream.next(app_id).await {
-        return Ok(endpoint);
+    exclude: &[std::net::SocketAddr],
+    steer_hops: u8,
+) -> Result<SelectedUpstream, SelectionError> {
+    if let Some(endpoint) = proxy.upstream.next_healthy_excluding(app_id, exclude).await {
+        return Ok(SelectedUpstream {
+            endpoint,
+            steered_remote: false,
+        });
     }
 
-    if node_is_overloaded(proxy).await {
+    if steer_hops < MAX_REMOTE_STEER_HOPS && node_is_overloaded(proxy).await {
         if let Some(node) = proxy
             .node_table
             .least_loaded_other_node(&proxy.local_node_id)
@@ -30,8 +43,11 @@ pub(super) async fn select_upstream(
         {
             match tokio::net::lookup_host(&node.proxy_address).await {
                 Ok(mut addrs) => {
-                    if let Some(addr) = addrs.next() {
-                        return Ok(crate::upstream::UpstreamEndpoint { addr, h2c: false });
+                    if let Some(addr) = addrs.find(|a| !exclude.contains(a)) {
+                        return Ok(SelectedUpstream {
+                            endpoint: crate::upstream::UpstreamEndpoint { addr, h2c: false },
+                            steered_remote: true,
+                        });
                     }
                     tracing::warn!(
                         node = %node.node_id,
@@ -63,10 +79,18 @@ pub(super) async fn select_upstream(
             SelectionError::AdmissionFenced
         });
     }
-    proxy.upstream.next(app_id).await.ok_or_else(|| {
-        tracing::warn!(app_id = %app_id.0, "cold start returned no registered upstream");
-        SelectionError::NoUpstream
-    })
+    proxy
+        .upstream
+        .next_healthy_excluding(app_id, exclude)
+        .await
+        .map(|endpoint| SelectedUpstream {
+            endpoint,
+            steered_remote: false,
+        })
+        .ok_or_else(|| {
+            tracing::warn!(app_id = %app_id.0, "cold start returned no registered upstream");
+            SelectionError::NoUpstream
+        })
 }
 
 pub(super) async fn node_is_overloaded(proxy: &WasmProxy) -> bool {

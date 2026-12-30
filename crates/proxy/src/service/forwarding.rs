@@ -47,6 +47,7 @@ pub(super) fn remove_untrusted_platform_headers(request: &mut RequestHeader) {
         "x-forwarded-prefix",
         "x-real-ip",
         "x-original-uri",
+        "x-wasm-steer-hops",
     ] {
         request.remove_header(header);
     }
@@ -61,11 +62,12 @@ pub(super) async fn upstream_peer(
         .as_ref()
         .ok_or_else(|| pingora_core::Error::new_str("no app for this host"))?;
 
-    let endpoint = proxy
-        .select_upstream(app_id)
+    let selected = proxy
+        .select_upstream_with_context(app_id, &ctx.failed_upstreams, ctx.steer_hops)
         .await
         .map_err(selection_error)?;
-
+    let endpoint = selected.endpoint;
+    ctx.steered_remote = selected.steered_remote;
     ctx.upstream_addr = Some(endpoint.addr);
     let mut peer = HttpPeer::new(endpoint.addr, false, app_id.0.clone());
     peer.options.connection_timeout = Some(std::time::Duration::from_secs(5));
@@ -112,6 +114,12 @@ pub(super) fn upstream_request_filter(
     downstream: Option<&DownstreamForwardMeta>,
 ) -> PingoraResult<()> {
     remove_untrusted_platform_headers(upstream_request);
+    if ctx.steered_remote {
+        let next_hops = ctx.steer_hops.saturating_add(1);
+        let _ = upstream_request.insert_header("X-Wasm-Steer-Hops", next_hops.to_string());
+        let _ = upstream_request.append_header("Via", "1.1 wasm-cloud-platform");
+    }
+
     upstream_request.remove_header(&mtls_forwarding.cert_header_name);
     upstream_request.remove_header(&mtls_forwarding.verify_header_name);
 
@@ -197,6 +205,12 @@ pub(super) fn upstream_request_filter(
             let _ = upstream_request.insert_header("X-Forwarded-For", ip_str.as_str());
             let _ = upstream_request.insert_header("X-Real-IP", ip_str.as_str());
         }
+    }
+
+    if ctx.steered_remote {
+        let next_hops = ctx.steer_hops.saturating_add(1);
+        let _ = upstream_request.insert_header("X-Wasm-Steer-Hops", next_hops.to_string());
+        let _ = upstream_request.append_header("Via", "1.1 wasm-cloud-platform");
     }
 
     upstream_request.remove_header(&mtls_forwarding.cert_header_name);
@@ -361,6 +375,9 @@ mod admission_error_tests {
             circuit_admission: None,
             circuit_response_status: None,
             user_identity: None,
+            failed_upstreams: Vec::new(),
+            steer_hops: 0,
+            steered_remote: false,
         };
 
         // 1. Without mTLS forwarding enabled (e.g. HTTP or plain HTTPS), forged headers are stripped.
@@ -421,6 +438,9 @@ mod admission_error_tests {
             circuit_admission: None,
             circuit_response_status: None,
             user_identity: None,
+            failed_upstreams: Vec::new(),
+            steer_hops: 0,
+            steered_remote: false,
         };
 
         // Simulate an HTTP/2 downstream request: URI has scheme+authority, NO Host header.

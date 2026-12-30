@@ -28,6 +28,7 @@ fn admission_proxy(called: Arc<AtomicBool>, fence_during_start: bool) -> WasmPro
         max_body_size_bytes: DEFAULT_MAX_BODY_SIZE_BYTES,
         mtls_forwarding: crate::tls::MtlsForwardingPolicy::default(),
         timeouts: crate::config::ProxyTimeouts::default(),
+        trusted_proxies: Vec::new(),
     }
 }
 
@@ -210,6 +211,7 @@ async fn test_wasm_proxy_cold_start() {
         max_body_size_bytes: super::DEFAULT_MAX_BODY_SIZE_BYTES,
         mtls_forwarding: crate::tls::MtlsForwardingPolicy::default(),
         timeouts: crate::config::ProxyTimeouts::default(),
+        trusted_proxies: Vec::new(),
     };
 
     let app_id = AppId("test-app".to_string());
@@ -284,6 +286,7 @@ async fn test_select_upstream_prefers_remote_proxy_when_local_node_is_overloaded
         max_body_size_bytes: super::DEFAULT_MAX_BODY_SIZE_BYTES,
         mtls_forwarding: crate::tls::MtlsForwardingPolicy::default(),
         timeouts: crate::config::ProxyTimeouts::default(),
+        trusted_proxies: Vec::new(),
     };
 
     let app_id = AppId("test-app".to_string());
@@ -319,6 +322,9 @@ fn edge_forwards_verified_identity_without_a_route_transform() {
                 roles: vec![],
                 raw_claims: serde_json::json!({}),
             }),
+            failed_upstreams: Vec::new(),
+            steer_hops: 0,
+            steered_remote: false,
         };
         let mut request = RequestHeader::build("GET", b"/", None).unwrap();
         for name in ["X-User-Id", "X-User-Email", "X-User-Roles", "X-Source-App"] {

@@ -29,11 +29,40 @@ const MAX_OCI_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
 const REMOTE_FETCH_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const REMOTE_FETCH_TOTAL_TIMEOUT: Duration = Duration::from_secs(60);
 
-fn build_bounded_http_client() -> Result<reqwest::Client, PlatformError> {
-    reqwest::Client::builder()
+async fn build_pinned_http_client_for_url(parsed: &Url) -> Result<reqwest::Client, PlatformError> {
+    let host = validate_remote_artifact_url(parsed)?;
+    let mut builder = reqwest::Client::builder()
         .connect_timeout(REMOTE_FETCH_CONNECT_TIMEOUT)
         .timeout(REMOTE_FETCH_TOTAL_TIMEOUT)
-        .redirect(reqwest::redirect::Policy::none())
+        .redirect(reqwest::redirect::Policy::none());
+
+    // Resolve DNS once and pin validated SocketAddrs on the HTTP client so
+    // DNS rebinding cannot redirect the outbound fetch to link-local / IMDS IPs.
+    if host.parse::<IpAddr>().is_err() {
+        let port = parsed.port_or_known_default().unwrap_or(443);
+        let resolved: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host.as_str(), port))
+            .await
+            .map_err(|e| {
+                PlatformError::external(format!("failed to resolve artifact host '{host}': {e}"))
+            })?
+            .collect();
+        if resolved.is_empty() {
+            return Err(PlatformError::external(format!(
+                "artifact host '{host}' resolved to no addresses"
+            )));
+        }
+        for addr in &resolved {
+            if is_disallowed_ssrf_ip(addr.ip()) {
+                return Err(PlatformError::security(format!(
+                    "artifact host '{host}' resolved to disallowed address '{}'",
+                    addr.ip()
+                )));
+            }
+        }
+        builder = builder.resolve_to_addrs(&host, &resolved);
+    }
+
+    builder
         .build()
         .map_err(|e| PlatformError::external(format!("failed to build HTTP client: {e}")))
 }
@@ -67,6 +96,11 @@ pub(super) fn validate_remote_artifact_url(parsed: &Url) -> Result<String, Platf
                 "unsupported artifact URL scheme: {other}"
             )));
         }
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(PlatformError::security(
+            "artifact URL must not contain embedded credentials",
+        ));
     }
     let host = parsed
         .host_str()
@@ -351,6 +385,36 @@ fn parse_oci_reference(reference: &str) -> Result<OciReference, PlatformError> {
             "OCI artifact reference contains an empty registry, repository, or tag/digest",
         ));
     }
+    if registry.contains(['@', '?', '#', ' ', '\t', '\r', '\n']) {
+        return Err(PlatformError::config_validation(
+            "OCI registry contains disallowed characters",
+        ));
+    }
+    for segment in repository.split('/') {
+        if segment.is_empty()
+            || segment == "."
+            || segment == ".."
+            || !segment.bytes().all(|b| {
+                b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
+            })
+        {
+            return Err(PlatformError::config_validation(format!(
+                "OCI repository '{repository}' contains invalid path segment '{segment}'"
+            )));
+        }
+    }
+    if at_index.is_some() {
+        strip_sha256_prefix(reference_value)?;
+    } else if reference_value.len() > 128
+        || reference_value.starts_with(['.', '-'])
+        || !reference_value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+    {
+        return Err(PlatformError::config_validation(format!(
+            "OCI tag '{reference_value}' contains invalid characters"
+        )));
+    }
 
     Ok(OciReference {
         registry: registry.to_string(),
@@ -387,9 +451,7 @@ async fn fetch_http_artifact_bytes(
 ) -> Result<Vec<u8>, PlatformError> {
     let parsed = Url::parse(url)
         .map_err(|e| PlatformError::config_validation(format!("invalid artifact URL: {e}")))?;
-    validate_remote_artifact_url(&parsed)?;
-
-    let client = build_bounded_http_client()?;
+    let client = build_pinned_http_client_for_url(&parsed).await?;
     let response = send_authenticated_get(&client, parsed.as_str(), authorization, None).await?;
     if !response.status().is_success() {
         return Err(PlatformError::external(format!(
@@ -523,7 +585,9 @@ async fn fetch_oci_artifact_bytes(
     parsed: &OciReference,
     authorization: Option<&str>,
 ) -> Result<(String, Vec<u8>), PlatformError> {
-    let client = build_bounded_http_client()?;
+    let registry_url = Url::parse(&registry_base_url(&parsed.registry))
+        .map_err(|e| PlatformError::config_validation(format!("invalid OCI registry URL: {e}")))?;
+    let client = build_pinned_http_client_for_url(&registry_url).await?;
     // Always resolve the OCI manifest (even for digest-pinned `repo@sha256:...`
     // references, where the digest pins the manifest/index, NOT the layer blob).
     let blob_hash = resolve_oci_blob_digest(&client, parsed, authorization).await?;

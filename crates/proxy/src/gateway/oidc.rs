@@ -248,49 +248,45 @@ pub struct OidcProvider {
 }
 
 impl OidcProvider {
-    pub fn new(config: OidcConfig) -> Self {
+    /// Construct an `OidcProvider`, failing closed if a configured `ca_cert`
+    /// cannot be read or contains no valid PEM certificates.
+    pub fn try_new(config: OidcConfig) -> Result<Self, GatewayError> {
         let mut builder = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(15))
             .redirect(reqwest::redirect::Policy::none());
 
         if let Some(ref ca_path) = config.ca_cert {
-            match std::fs::read(ca_path) {
-                Ok(pem) => {
-                    let mut reader = std::io::BufReader::new(pem.as_slice());
-                    let mut added = 0usize;
-                    for cert_der in rustls_pemfile::certs(&mut reader).flatten() {
-                        if let Ok(cert) = reqwest::Certificate::from_der(cert_der.as_ref()) {
-                            builder = builder.add_root_certificate(cert);
-                            added += 1;
-                        }
-                    }
-                    if added == 0 {
-                        tracing::error!(
-                            ca_cert = %ca_path,
-                            "gateway.oidc.ca_cert contained no valid PEM certificates"
-                        );
-                    } else {
-                        tracing::info!(
-                            ca_cert = %ca_path,
-                            ca_certs_loaded = added,
-                            "loaded private CA bundle for OIDC JWKS client"
-                        );
-                    }
-                }
-                Err(err) => {
-                    tracing::error!(
-                        ca_cert = %ca_path,
-                        error = %err,
-                        "failed to read gateway.oidc.ca_cert"
-                    );
+            let pem = std::fs::read(ca_path).map_err(|err| {
+                GatewayError::Oidc(format!(
+                    "failed to read gateway.oidc.ca_cert '{ca_path}': {err}"
+                ))
+            })?;
+            let mut reader = std::io::BufReader::new(pem.as_slice());
+            let mut added = 0usize;
+            for cert_der in rustls_pemfile::certs(&mut reader).flatten() {
+                if let Ok(cert) = reqwest::Certificate::from_der(cert_der.as_ref()) {
+                    builder = builder.add_root_certificate(cert);
+                    added += 1;
                 }
             }
+            if added == 0 {
+                return Err(GatewayError::Oidc(format!(
+                    "gateway.oidc.ca_cert '{ca_path}' contained no valid PEM certificates"
+                )));
+            }
+            tracing::info!(
+                ca_cert = %ca_path,
+                ca_certs_loaded = added,
+                "loaded private CA bundle for OIDC JWKS client"
+            );
         }
 
-        let http_client = builder.build().expect("valid OIDC HTTP client");
+        let http_client = builder
+            .build()
+            .map_err(|e| GatewayError::Oidc(format!("failed to build OIDC HTTP client: {e}")))?;
 
-        OidcProvider {
+        Ok(OidcProvider {
             config,
             jwks: Arc::new(RwLock::new(JwksCache {
                 keys: HashMap::new(),
@@ -299,6 +295,31 @@ impl OidcProvider {
             refresh_lock: Arc::new(tokio::sync::Mutex::new(())),
             last_unknown_kid_refresh: Arc::new(Mutex::new(None)),
             http_client,
+        })
+    }
+
+    pub fn new(config: OidcConfig) -> Self {
+        match Self::try_new(config.clone()) {
+            Ok(provider) => provider,
+            Err(err) => {
+                tracing::error!(error = %err, "OIDC provider initialization error");
+                let http_client = reqwest::Client::builder()
+                    .connect_timeout(Duration::from_secs(5))
+                    .timeout(Duration::from_secs(15))
+                    .redirect(reqwest::redirect::Policy::none())
+                    .build()
+                    .expect("valid fallback OIDC HTTP client");
+                OidcProvider {
+                    config,
+                    jwks: Arc::new(RwLock::new(JwksCache {
+                        keys: HashMap::new(),
+                        fetched_at: None,
+                    })),
+                    refresh_lock: Arc::new(tokio::sync::Mutex::new(())),
+                    last_unknown_kid_refresh: Arc::new(Mutex::new(None)),
+                    http_client,
+                }
+            }
         }
     }
 

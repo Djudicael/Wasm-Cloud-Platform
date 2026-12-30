@@ -58,23 +58,40 @@ impl UpstreamHealthChecker {
         };
 
         for (app_id, config, endpoints) in targets {
-            let mut healthy_count = 0u32;
             let total = endpoints.len() as u32;
-
-            for endpoint in endpoints {
+            // Probe all instances of this app concurrently so one hung instance
+            // does not stall health checks for sibling instances.
+            let probe_futs = endpoints.into_iter().map(|endpoint| {
                 let url = format!("http://{}{}", endpoint.addr, config.path);
-                match self.probe(&url, endpoint.h2c, &config).await {
-                    Ok(()) => healthy_count += 1,
-                    Err(e) => {
-                        tracing::debug!(
-                            app_id = app_id,
-                            addr = %endpoint.addr,
-                            h2c = endpoint.h2c,
-                            error = %e,
-                            "health check failed for instance"
-                        );
-                    }
+                let config_ref = &config;
+                let app_id_ref = app_id.as_str();
+                async move {
+                    let ok = match self.probe(&url, endpoint.h2c, config_ref).await {
+                        Ok(()) => true,
+                        Err(e) => {
+                            tracing::debug!(
+                                app_id = app_id_ref,
+                                addr = %endpoint.addr,
+                                h2c = endpoint.h2c,
+                                error = %e,
+                                "health check failed for instance"
+                            );
+                            false
+                        }
+                    };
+                    (endpoint.addr, ok)
                 }
+            });
+            let results = futures::future::join_all(probe_futs).await;
+
+            let mut healthy_count = 0u32;
+            for (addr, ok) in results {
+                if ok {
+                    healthy_count += 1;
+                }
+                self.registry
+                    .record_endpoint_health_result(&app_id, addr, ok)
+                    .await;
             }
 
             // Update the app health registry

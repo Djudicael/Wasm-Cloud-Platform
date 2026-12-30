@@ -83,6 +83,9 @@ pub struct UpstreamRegistry {
     pub(crate) health_configs: Arc<RwLock<HashMap<String, AppHealthCheckConfig>>>,
     /// Per-app health state.
     health_state: Arc<RwLock<HashMap<String, AppHealthState>>>,
+    /// Per-endpoint `(app_id, addr)` health state so unhealthy instances are
+    /// skipped individually without taking down healthy sibling instances.
+    endpoint_health: Arc<RwLock<HashMap<(String, SocketAddr), AppHealthState>>>,
     /// Callback to update the app health registry.
     pub app_health_registry: Arc<RwLock<crate::health::AppHealthRegistry>>,
 }
@@ -126,6 +129,11 @@ impl UpstreamRegistry {
                 tracing::info!(app = %app_id.0, "app removed from upstream registry (no instances left)");
             }
         }
+        drop(map);
+        self.endpoint_health
+            .write()
+            .await
+            .remove(&(app_id.0.clone(), *addr));
     }
 
     /// Get the next upstream address using round-robin.
@@ -168,6 +176,46 @@ impl UpstreamRegistry {
     pub async fn remove_health_check(&self, app_id: &str) {
         self.health_configs.write().await.remove(app_id);
         self.health_state.write().await.remove(app_id);
+        self.endpoint_health
+            .write()
+            .await
+            .retain(|(id, _), _| id != app_id);
+    }
+
+    /// Record a health check result for a specific `(app_id, addr)` instance.
+    pub async fn record_endpoint_health_result(
+        &self,
+        app_id: &str,
+        addr: SocketAddr,
+        success: bool,
+    ) {
+        let configs = self.health_configs.read().await;
+        let Some(config) = configs.get(app_id) else {
+            return;
+        };
+        let mut states = self.endpoint_health.write().await;
+        let state = states
+            .entry((app_id.to_string(), addr))
+            .or_insert(AppHealthState {
+                consecutive_successes: 0,
+                consecutive_failures: 0,
+                healthy: true,
+            });
+        if success {
+            state.consecutive_successes += 1;
+            state.consecutive_failures = 0;
+            if state.consecutive_successes >= config.success_threshold && !state.healthy {
+                tracing::info!(app_id, %addr, "upstream instance health check: now HEALTHY");
+                state.healthy = true;
+            }
+        } else {
+            state.consecutive_failures += 1;
+            state.consecutive_successes = 0;
+            if state.consecutive_failures >= config.failure_threshold && state.healthy {
+                tracing::warn!(app_id, %addr, "upstream instance health check: now UNHEALTHY");
+                state.healthy = false;
+            }
+        }
     }
 
     /// Record a health check result for an app instance.
@@ -206,21 +254,48 @@ impl UpstreamRegistry {
             .unwrap_or(true) // Default to healthy if no health check configured
     }
 
+    /// Get the next healthy upstream address for an app, skipping endpoints
+    /// marked unhealthy by active probes or listed in `exclude` (failed connect retries).
+    pub async fn next_healthy_excluding(
+        &self,
+        app_id: &AppId,
+        exclude: &[SocketAddr],
+    ) -> Option<UpstreamEndpoint> {
+        let has_health_cfg = self.health_configs.read().await.contains_key(&app_id.0);
+        if has_health_cfg && !self.is_app_healthy(&app_id.0).await {
+            tracing::warn!(app_id = %app_id.0, "skipping unhealthy app");
+            return None;
+        }
+        let endpoint_states = if has_health_cfg {
+            Some(self.endpoint_health.read().await)
+        } else {
+            None
+        };
+        let map = self.inner.read().await;
+        let (counter, addrs) = map.get(&app_id.0)?;
+        let eligible: Vec<UpstreamEndpoint> = addrs
+            .iter()
+            .copied()
+            .filter(|ep| !exclude.contains(&ep.addr))
+            .filter(|ep| {
+                endpoint_states
+                    .as_ref()
+                    .and_then(|s| s.get(&(app_id.0.clone(), ep.addr)))
+                    .map(|st| st.healthy)
+                    .unwrap_or(true)
+            })
+            .collect();
+        if eligible.is_empty() {
+            return None;
+        }
+        let idx = counter.fetch_add(1, Ordering::Relaxed) % eligible.len();
+        Some(eligible[idx])
+    }
+
     /// Get the next healthy upstream address for an app.
     /// Skips instances that have failed health checks.
     pub async fn next_healthy(&self, app_id: &AppId) -> Option<UpstreamEndpoint> {
-        // If no health check is configured, use round-robin as before
-        if !self.health_configs.read().await.contains_key(&app_id.0) {
-            return self.next(app_id).await;
-        }
-
-        // Only return addresses for healthy apps
-        if self.is_app_healthy(&app_id.0).await {
-            self.next(app_id).await
-        } else {
-            tracing::warn!(app_id = %app_id.0, "skipping unhealthy app");
-            None
-        }
+        self.next_healthy_excluding(app_id, &[]).await
     }
 }
 

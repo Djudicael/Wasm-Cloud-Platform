@@ -198,7 +198,7 @@ fn ensure_authorized_peer(
     action: ArtifactRequestAction,
     sha256: &str,
 ) -> Result<(), StatusCode> {
-    if peer_addr.ip().is_loopback() {
+    if peer_addr.ip().is_loopback() && peer_tokens.is_empty() {
         return Ok(());
     }
 
@@ -571,6 +571,21 @@ mod tests {
             "abc123"
         )
         .is_ok());
+        // When peer tokens are configured, even loopback writes must authenticate
+        // so local unprivileged processes or WASI guests cannot upload/authorize artifacts.
+        assert_eq!(
+            ensure_authorized_peer(
+                loopback,
+                &headers,
+                &peer_tokens,
+                None,
+                &used_transfer_ids,
+                ArtifactRequestAction::Write,
+                "abc123"
+            )
+            .unwrap_err(),
+            StatusCode::FORBIDDEN
+        );
         assert_eq!(
             ensure_authorized_peer(
                 remote,

@@ -66,7 +66,7 @@ pub(crate) fn open_store(path: &Path) -> Result<Store, redb::Error> {
         }
     }
 
-    let db = Database::builder()
+    let mut db = Database::builder()
         .set_cache_size(REDB_CACHE_SIZE_BYTES)
         .create(path)?;
     let tx = db.begin_write()?;
@@ -87,6 +87,35 @@ pub(crate) fn open_store(path: &Path) -> Result<Store, redb::Error> {
         tx.open_table(tables::ARTIFACT_VERIFICATIONS)?;
     }
     tx.commit()?;
+
+    // Reclaim freed pages from prior GC runs before sharing the Database handle.
+    // Compaction requires exclusive access and zero open transactions, so running
+    // it here on files >= 8 MiB is completely deadlock-free and bounds disk growth.
+    if let Ok(meta) = std::fs::metadata(path) {
+        const COMPACT_THRESHOLD_BYTES: u64 = 8 * 1024 * 1024;
+        if meta.len() >= COMPACT_THRESHOLD_BYTES {
+            let before = meta.len();
+            match db.compact(redb::CompactionMode::Balanced) {
+                Ok(true) => {
+                    let after = std::fs::metadata(path).map(|m| m.len()).unwrap_or(before);
+                    tracing::info!(
+                        path = %path.display(),
+                        before_bytes = before,
+                        after_bytes = after,
+                        "compacted redb database on startup"
+                    );
+                }
+                Ok(false) => {}
+                Err(err) => {
+                    tracing::warn!(
+                        path = %path.display(),
+                        error = %err,
+                        "startup redb compaction skipped"
+                    );
+                }
+            }
+        }
+    }
 
     let store = Store {
         db: Arc::new(db),

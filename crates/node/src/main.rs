@@ -1596,13 +1596,14 @@ async fn async_main() -> anyhow::Result<()> {
         tokio::sync::watch::channel(initial_hot.health.check_interval_secs);
     drop(initial_hot);
 
+    // Initialize Prometheus metrics early so GC, recovery, health, and eBPF
+    // loops can all register their collectors against the shared registry.
+    let prom_metrics = Arc::new(metrics::exporter::Metrics::new());
+    let gc_metrics = Arc::new(storage::gc_metrics::GcMetrics::new(&prom_metrics.registry));
+
     // Start the GC loop with the watch receiver (hot-reloadable interval)
-    storage::gc::start_gc_loop(
-        store.clone(),
-        gc_config_rx,
-        None, // GC metrics not yet wired
-    );
-    info!("GC loop started (interval hot-reloadable via config sync)");
+    storage::gc::start_gc_loop(store.clone(), gc_config_rx, Some(gc_metrics));
+    info!("GC loop started (interval hot-reloadable via config sync, metrics wired)");
 
     // Initialize recovery metrics early (needed for recovery mode detection)
     let recovery_metrics = Arc::new(metrics::recovery::RecoveryMetrics::new());
@@ -1906,12 +1907,18 @@ async fn async_main() -> anyhow::Result<()> {
     }
 
     // -- Gateway Setup (early, so EventDispatcher can reference it) ----
-    let oidc_provider = config.gateway.oidc.as_ref().map(|oidc_cfg| {
-        let provider = Arc::new(proxy::gateway::oidc::OidcProvider::new(oidc_cfg.clone()));
-        provider.clone().start_refresh_loop();
-        tracing::info!(issuer = %oidc_cfg.issuer_url, "OIDC provider initialized");
-        provider
-    });
+    let oidc_provider = match config.gateway.oidc.as_ref() {
+        Some(oidc_cfg) => {
+            let provider = Arc::new(
+                proxy::gateway::oidc::OidcProvider::try_new(oidc_cfg.clone())
+                    .map_err(|e| anyhow::anyhow!("failed to initialize OIDC provider: {e}"))?,
+            );
+            provider.clone().start_refresh_loop();
+            tracing::info!(issuer = %oidc_cfg.issuer_url, "OIDC provider initialized");
+            Some(provider)
+        }
+        None => None,
+    };
     let gateway = Arc::new(proxy::gateway::Gateway::new(oidc_provider));
 
     // Construct the application limiter before the event dispatcher so
@@ -2084,8 +2091,7 @@ async fn async_main() -> anyhow::Result<()> {
         }) as futures::future::BoxFuture<'static, Option<std::net::SocketAddr>>
     });
 
-    // Initialize Prometheus metrics
-    let prom_metrics = Arc::new(metrics::exporter::Metrics::new());
+    // Wire Prometheus metrics into supervisor and set platform info
     supervisor.set_policy_metrics(Arc::new(prom_metrics.policy.clone()));
     supervisor.set_execution_metrics(prom_metrics.clone());
     prom_metrics.set_platform_info(
@@ -2298,6 +2304,13 @@ async fn async_main() -> anyhow::Result<()> {
     )
     .map_err(|e| anyhow::anyhow!("invalid proxy mTLS header configuration: {e}"))?;
 
+    let trusted_proxies = common::auth::AuthConfig {
+        trusted_proxies: config.auth.trusted_proxies.clone(),
+        ..Default::default()
+    }
+    .trusted_proxy_nets()
+    .map_err(|e| anyhow::anyhow!("invalid auth.trusted_proxies configuration: {e}"))?;
+
     let wasm_proxy = proxy::service::WasmProxy {
         router: host_router.clone(),
         upstream: upstream_registry.clone(),
@@ -2311,6 +2324,7 @@ async fn async_main() -> anyhow::Result<()> {
         max_body_size_bytes: 10 * 1024 * 1024, // 10 MB
         mtls_forwarding: base_mtls_forwarding,
         timeouts: proxy::config::ProxyTimeouts::default(),
+        trusted_proxies,
     };
 
     let mut tls_listeners = Vec::new();

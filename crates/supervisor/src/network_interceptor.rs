@@ -36,6 +36,7 @@ pub struct NetworkInterceptor {
     pub registry: Arc<super::network::NamespaceRegistry>,
     pub source_app: AppId,
     store: Option<storage::Store>,
+    allowed_loopback_ports: std::collections::HashSet<u16>,
 }
 
 impl NetworkInterceptor {
@@ -44,11 +45,17 @@ impl NetworkInterceptor {
             registry,
             source_app,
             store: None,
+            allowed_loopback_ports: std::collections::HashSet::new(),
         }
     }
 
     pub fn with_store(mut self, store: storage::Store) -> Self {
         self.store = Some(store);
+        self
+    }
+
+    pub fn with_allowed_loopback_ports(mut self, ports: impl IntoIterator<Item = u16>) -> Self {
+        self.allowed_loopback_ports.extend(ports);
         self
     }
 
@@ -128,6 +135,23 @@ impl NetworkInterceptor {
 
             tracing::debug!("same-namespace connection allowed");
             return ConnectDecision::Allow(dest_addr);
+        }
+
+        // Defense-in-depth: block unknown host loopback services (e.g. admin API,
+        // artifact server, NATS, metrics) unless targeting the local internal
+        // gateway or an explicitly authorized loopback port.
+        if canonical_ip.is_loopback()
+            && canonical_dest.port() != common::INTERNAL_GATEWAY_PORT
+            && !self.allowed_loopback_ports.contains(&canonical_dest.port())
+        {
+            tracing::warn!(
+                source_app = %self.source_app.0,
+                dest = %dest_addr,
+                "blocked outbound connection to unauthorized host loopback port"
+            );
+            return ConnectDecision::Deny {
+                reason: "unauthorized host loopback destination is forbidden".into(),
+            };
         }
 
         // Defense-in-depth: block link-local and cloud metadata endpoints even if
@@ -288,5 +312,22 @@ mod tests {
                 "expected Deny for {dest}, got {decision:?}"
             );
         }
+
+        // Unknown host loopback ports (admin/artifact/NATS) must be denied,
+        // while the internal mesh gateway port (9080) remains reachable.
+        let blocked_loopback = rt.block_on(interceptor.check_connect(
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 50000),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8081),
+        ));
+        assert!(matches!(blocked_loopback, ConnectDecision::Deny { .. }));
+
+        let allowed_mesh = rt.block_on(interceptor.check_connect(
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 50000),
+            SocketAddr::new(
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                common::INTERNAL_GATEWAY_PORT,
+            ),
+        ));
+        assert!(matches!(allowed_mesh, ConnectDecision::Allow(_)));
     }
 }

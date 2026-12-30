@@ -1,7 +1,53 @@
 use pingora_core::Result as PingoraResult;
 use pingora_proxy::Session;
+use std::net::IpAddr;
 
 use crate::service::{RequestCtx, WasmProxy};
+
+fn resolve_client_ip(proxy: &WasmProxy, session: &Session) -> IpAddr {
+    let direct_ip = session
+        .client_addr()
+        .and_then(|addr| addr.as_inet().map(|inet| inet.ip()))
+        .unwrap_or_else(|| IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 1)));
+
+    if proxy.trusted_proxies.is_empty()
+        || !proxy
+            .trusted_proxies
+            .iter()
+            .any(|net| net.contains(&direct_ip))
+    {
+        return direct_ip;
+    }
+
+    // Walk X-Forwarded-For from right to left and return the right-most IP
+    // that is NOT itself a trusted proxy.
+    if let Some(xff) = session
+        .req_header()
+        .headers
+        .get("x-forwarded-for")
+        .and_then(|v| v.to_str().ok())
+    {
+        for raw in xff.rsplit(',') {
+            if let Ok(ip) = raw.trim().parse::<IpAddr>() {
+                if !proxy.trusted_proxies.iter().any(|net| net.contains(&ip)) {
+                    return ip;
+                }
+            }
+        }
+    }
+
+    if let Some(real_ip) = session
+        .req_header()
+        .headers
+        .get("x-real-ip")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse::<IpAddr>().ok())
+    {
+        return real_ip;
+    }
+
+    direct_ip
+}
 
 pub(super) async fn apply_rate_limits(
     proxy: &WasmProxy,
@@ -10,17 +56,22 @@ pub(super) async fn apply_rate_limits(
     endpoint_rule: Option<&common::types::EndpointRule>,
 ) -> PingoraResult<bool> {
     let effective_rate_limit = endpoint_rule
-        .and_then(|e| e.rate_limit.clone())
-        .or_else(|| ctx.route_config.as_ref().and_then(|c| c.rate_limit.clone()));
+        .and_then(|e| {
+            e.rate_limit
+                .as_ref()
+                .map(|rl| (Some(e.path.as_str()), rl.clone()))
+        })
+        .or_else(|| {
+            ctx.route_config
+                .as_ref()
+                .and_then(|c| c.rate_limit.as_ref().map(|rl| (None, rl.clone())))
+        });
 
     let Some(app_id) = &ctx.app_id else {
         return Ok(false);
     };
 
-    let source_ip = session
-        .client_addr()
-        .and_then(|addr| addr.as_inet().map(|inet| inet.ip()))
-        .unwrap_or_else(|| std::net::IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 1)));
+    let source_ip = resolve_client_ip(proxy, session);
 
     match proxy.rate_limiter.check_request(&app_id.0, source_ip) {
         Ok(()) => {}
@@ -39,10 +90,19 @@ pub(super) async fn apply_rate_limits(
         }
     }
 
-    if let Some(ref route_rl) = effective_rate_limit {
+    if let Some((endpoint_path, ref route_rl)) = effective_rate_limit {
+        let bucket_key = match endpoint_path {
+            Some(path) => format!(
+                "{}#{}#{}",
+                app_id.0,
+                session.req_header().method.as_str(),
+                path
+            ),
+            None => app_id.0.clone(),
+        };
         if !route_rl.distributed
             && !proxy.rate_limiter.check_route_request(
-                &app_id.0,
+                &bucket_key,
                 route_rl.requests_per_second,
                 route_rl.burst_capacity,
             )

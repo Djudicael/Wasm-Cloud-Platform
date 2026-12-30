@@ -473,7 +473,8 @@ impl Supervisor {
                             if dest.port() != internal_gateway_port {
                                 let interceptor =
                                     NetworkInterceptor::new(registry, source_app.clone())
-                                        .with_store(policy_store);
+                                        .with_store(policy_store)
+                                        .with_allowed_loopback_ports([host_port]);
                                 match interceptor
                                     .check_connect(
                                         std::net::SocketAddr::new(

@@ -473,6 +473,40 @@ async fn process_deploy_intent(
     })
 }
 
+fn canonical_route_host(host: &str) -> String {
+    let normalized = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    normalized
+        .strip_prefix("www.")
+        .unwrap_or(&normalized)
+        .to_string()
+}
+
+fn canonical_route_prefix(prefix: &str) -> String {
+    let trimmed = prefix.trim();
+    if trimmed.is_empty() || trimmed == "/" {
+        return "/".to_string();
+    }
+    let with_leading = if trimmed.starts_with('/') {
+        trimmed.to_string()
+    } else {
+        format!("/{trimmed}")
+    };
+    let stripped = with_leading.trim_end_matches('/');
+    if stripped.is_empty() {
+        "/".to_string()
+    } else {
+        stripped.to_string()
+    }
+}
+
+fn route_prefixes_overlap(a: &str, b: &str) -> bool {
+    if a == b || a == "/" || b == "/" {
+        return true;
+    }
+    a.strip_prefix(b).is_some_and(|rest| rest.starts_with('/'))
+        || b.strip_prefix(a).is_some_and(|rest| rest.starts_with('/'))
+}
+
 fn validate_route_ownership(
     store: &Store,
     request: &DeployIntentRequest,
@@ -482,16 +516,19 @@ fn validate_route_ownership(
     }
     let existing = store.list_routes()?;
     for route in &request.routes {
-        let req_host = route.host.trim().to_ascii_lowercase();
-        let req_prefix = route.path_prefix.trim();
+        let req_host = canonical_route_host(&route.host);
+        let req_prefix = canonical_route_prefix(&route.path_prefix);
         for current in &existing {
-            if current.host.trim().eq_ignore_ascii_case(&req_host)
-                && current.path_prefix.trim() == req_prefix
+            if canonical_route_host(&current.host) == req_host
+                && route_prefixes_overlap(
+                    &canonical_route_prefix(&current.path_prefix),
+                    &req_prefix,
+                )
                 && current.app_id.namespace() != request.app_id.namespace()
             {
                 return Err(PlatformError::security(format!(
-                    "route host '{}' prefix '{}' is already owned by app '{}' in another namespace",
-                    route.host, route.path_prefix, current.app_id.0
+                    "route host '{}' prefix '{}' conflicts with existing route '{}' owned by app '{}' in another namespace",
+                    route.host, route.path_prefix, current.path_prefix, current.app_id.0
                 )));
             }
         }

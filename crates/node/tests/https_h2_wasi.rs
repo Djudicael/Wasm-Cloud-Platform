@@ -448,6 +448,7 @@ async fn https_h2_alpn_and_h1_to_real_wasi_p3_component() {
         max_body_size_bytes: DEFAULT_MAX_BODY_SIZE_BYTES,
         mtls_forwarding: MtlsForwardingPolicy::default(),
         timeouts: ProxyTimeouts::default(),
+        trusted_proxies: Vec::new(),
     };
 
     let http_port = pick_free_port();

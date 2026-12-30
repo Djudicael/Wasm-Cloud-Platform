@@ -1,6 +1,8 @@
 //! P3 HTTP services run on the same dedicated identity thread as P2 services.
 use super::*;
-use http_body_util::{BodyExt, Full, Limited};
+#[cfg(test)]
+use http_body_util::Full;
+use http_body_util::{BodyExt, Limited};
 use std::collections::VecDeque;
 use std::sync::Mutex;
 use wasmtime_wasi_http::p3::{
@@ -10,6 +12,62 @@ use wasmtime_wasi_http::p3::{
 mod sockets;
 
 const MAX_BODY: usize = 16 * 1024 * 1024;
+
+/// HTTP response body that preserves optional HTTP/2 trailers (e.g. gRPC
+/// `grpc-status` / `grpc-message`) after collecting a bounded WASI P3 response.
+struct BufferedBodyWithTrailers {
+    data: Option<bytes::Bytes>,
+    trailers: Option<hyper::HeaderMap>,
+}
+
+impl BufferedBodyWithTrailers {
+    fn empty() -> Self {
+        Self {
+            data: None,
+            trailers: None,
+        }
+    }
+
+    fn new(data: bytes::Bytes, trailers: Option<hyper::HeaderMap>) -> Self {
+        Self {
+            data: (!data.is_empty()).then_some(data),
+            trailers: trailers.filter(|t| !t.is_empty()),
+        }
+    }
+}
+
+impl hyper::body::Body for BufferedBodyWithTrailers {
+    type Data = bytes::Bytes;
+    type Error = std::convert::Infallible;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>> {
+        if let Some(data) = self.data.take() {
+            return Poll::Ready(Some(Ok(hyper::body::Frame::data(data))));
+        }
+        if let Some(trailers) = self.trailers.take() {
+            return Poll::Ready(Some(Ok(hyper::body::Frame::trailers(trailers))));
+        }
+        Poll::Ready(None)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.data.is_none() && self.trailers.is_none()
+    }
+
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        if self.trailers.is_none() {
+            let len = self.data.as_ref().map(|b| b.len() as u64).unwrap_or(0);
+            hyper::body::SizeHint::with_exact(len)
+        } else {
+            let mut hint = hyper::body::SizeHint::new();
+            hint.set_lower(self.data.as_ref().map(|b| b.len() as u64).unwrap_or(0));
+            hint
+        }
+    }
+}
 
 struct WarmSlotTelemetryGuard(u64);
 
@@ -308,10 +366,10 @@ pub(super) fn spawn(
                                 let warm_pool = warm_pool.clone();
                                 async move {
                                     let Some(activity) = counters.http_activity.begin() else {
-                                        return Ok::<_, wasmtime::Error>(hyper::Response::builder().status(503).body(crate::request_activity::ActivityBody::new(Full::new(bytes::Bytes::new()), None))?);
+                                        return Ok::<_, wasmtime::Error>(hyper::Response::builder().status(503).body(crate::request_activity::ActivityBody::new(BufferedBodyWithTrailers::empty(), None))?);
                                     };
                                     if common::triggers::reserved_network_path(req.uri().path()) {
-                                        return Ok::<_, wasmtime::Error>(hyper::Response::builder().status(403).body(crate::request_activity::ActivityBody::new(Full::new(bytes::Bytes::new()), Some(activity)))?);
+                                        return Ok::<_, wasmtime::Error>(hyper::Response::builder().status(403).body(crate::request_activity::ActivityBody::new(BufferedBodyWithTrailers::empty(), Some(activity)))?);
                                     }
                                     let names: Vec<_> = req.headers().keys().filter(|n| n.as_str().starts_with("x-trigger-")).cloned().collect(); for name in names { req.headers_mut().remove(name); }
                                     let memory_limit_bytes = config.memory_limit.to_bytes();
@@ -350,8 +408,13 @@ pub(super) fn spawn(
                                                 let response = accessor.with(|s| response.into_http(s, async { Ok(()) }))?;
                                                 response_status.store(response.status().as_u16(), std::sync::atomic::Ordering::Relaxed);
                                                 let (parts, body) = response.into_parts();
-                                                let body = Limited::new(body, MAX_BODY).collect().await.map_err(|e| wasmtime::format_err!("P3 response body error: {e}"))?.to_bytes();
-                                                wasmtime::error::Ok(hyper::Response::from_parts(parts, Full::new(body)))
+                                                let collected = Limited::new(body, MAX_BODY)
+                                                    .collect()
+                                                    .await
+                                                    .map_err(|e| wasmtime::format_err!("P3 response body error: {e}"))?;
+                                                let trailers = collected.trailers().cloned();
+                                                let body = BufferedBodyWithTrailers::new(collected.to_bytes(), trailers);
+                                                wasmtime::error::Ok(hyper::Response::from_parts(parts, body))
                                             }, async { io.await.map_err(wasmtime::Error::from) })?;
                                             wasmtime::error::Ok(response)
                                         }).await??;
@@ -375,7 +438,13 @@ pub(super) fn spawn(
                                             );
                                         }
                                     }
-                                    result.map(|response| response.map(|body| crate::request_activity::ActivityBody::new(body, Some(activity))))
+                                    match result {
+                                        Ok(response) => Ok(response.map(|body| crate::request_activity::ActivityBody::new(body, Some(activity)))),
+                                        Err(err) if err.downcast_ref::<wasmtime_wasi_http::Error>().is_some_and(|e| matches!(e, wasmtime_wasi_http::Error::HttpRequestBodySize(_))) => {
+                                            Ok(hyper::Response::builder().status(413).body(crate::request_activity::ActivityBody::new(BufferedBodyWithTrailers::empty(), Some(activity)))?)
+                                        }
+                                        Err(err) => Err(err),
+                                    }
                                 }
                             });
                             let mut h2_builder = http2::Builder::new(TokioExecutor::new());

@@ -436,29 +436,29 @@ impl NatsBus {
             .created
             .to_string();
 
+        let stream_name_owned = stream_name.to_string();
+        let consumer_name_owned = consumer_name.to_string();
         let filter_subject = filter_subject.unwrap_or_default().to_string();
+        let pull_config = PullConfig {
+            durable_name: Some(consumer_name_owned.clone()),
+            filter_subject,
+            // Give the consumer 30 seconds to process and ACK each message
+            // before it becomes eligible for redelivery.
+            ack_wait,
+            // Redeliver up to 3 times before giving up on a message.
+            // Prevents infinite redelivery loops for poison messages.
+            max_deliver: DURABLE_MAX_DELIVER,
+            ..Default::default()
+        };
         let consumer = stream
-            .get_or_create_consumer(
-                consumer_name,
-                PullConfig {
-                    durable_name: Some(consumer_name.to_string()),
-                    filter_subject,
-                    // Give the consumer 30 seconds to process and ACK each message
-                    // before it becomes eligible for redelivery.
-                    ack_wait,
-                    // Redeliver up to 3 times before giving up on a message.
-                    // Prevents infinite redelivery loops for poison messages.
-                    max_deliver: DURABLE_MAX_DELIVER,
-                    ..Default::default()
-                },
-            )
+            .get_or_create_consumer(&consumer_name_owned, pull_config.clone())
             .await
             .map_err(PlatformError::messaging_source)?;
 
         // Do not prefetch a large batch that can expire while another event
         // compiles. Handler progress acknowledgements keep the current lease.
-        let actual_wait = consumer.cached_info().config.ack_wait;
-        let max_deliver = consumer.cached_info().config.max_deliver;
+        let mut actual_wait = consumer.cached_info().config.ack_wait;
+        let mut max_deliver = consumer.cached_info().config.max_deliver;
         let mut messages = consumer
             .stream()
             .max_messages_per_batch(1)
@@ -467,107 +467,185 @@ impl NatsBus {
             .map_err(PlatformError::messaging_source)?;
 
         let hmac_key = self.hmac_key;
+        let client = self.client.clone();
+        let handler = std::sync::Arc::new(handler);
+        let mut stream_created = stream_created;
         tokio::spawn(async move {
-            while let Some(message) = messages.next().await {
-                let msg = match message {
-                    Ok(msg) => msg,
-                    Err(error) => {
-                        // A transient pull-consumer error must not silently terminate the
-                        // node's control plane. The message stream can continue yielding
-                        // after an item-level error.
-                        tracing::warn!(
-                            error = %error,
-                            "JetStream consumer stream error; continuing"
-                        );
-                        continue;
-                    }
-                };
-                let info = match msg.info() {
-                    Ok(info) => info,
-                    Err(error) => {
-                        tracing::error!(%error, "invalid JetStream delivery metadata; leaving source unacknowledged");
-                        continue;
-                    }
-                };
-                let delivery = DurableDelivery {
-                    stream: info.stream.to_owned(),
-                    stream_created: stream_created.clone(),
-                    sequence: info.stream_sequence,
-                };
-                match Self::deserialize_event(&msg.payload, &msg.subject, hmac_key.as_ref()) {
-                    Ok(event) => {
-                        let result = {
-                            let processing = handler(event, delivery);
-                            tokio::pin!(processing);
-                            let period = if actual_wait.is_zero() {
-                                Duration::from_secs(10)
-                            } else {
-                                (actual_wait / 3).max(Duration::from_millis(1))
-                            };
-                            let mut progress = tokio::time::interval_at(
-                                tokio::time::Instant::now() + period,
-                                period,
+            let mut reconnect_backoff = Duration::from_millis(250);
+            loop {
+                while let Some(message) = messages.next().await {
+                    reconnect_backoff = Duration::from_millis(250);
+                    let msg = match message {
+                        Ok(msg) => msg,
+                        Err(error) => {
+                            // A transient pull-consumer error must not silently terminate the
+                            // node's control plane. The message stream can continue yielding
+                            // after an item-level error.
+                            tracing::warn!(
+                                error = %error,
+                                consumer = %consumer_name_owned,
+                                "JetStream consumer stream error; continuing"
                             );
-                            progress
-                                .set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                            loop {
-                                tokio::select! {
-                                    result = &mut processing => break result,
-                                    _ = progress.tick() => {
-                                        if !matches!(tokio::time::timeout(Duration::from_secs(2),
-                                            msg.ack_with(async_nats::jetstream::AckKind::Progress)).await, Ok(Ok(()))) {
-                                            tracing::warn!("JetStream processing acknowledgement failed");
+                            continue;
+                        }
+                    };
+                    let info = match msg.info() {
+                        Ok(info) => info,
+                        Err(error) => {
+                            tracing::error!(%error, "invalid JetStream delivery metadata; leaving source unacknowledged");
+                            continue;
+                        }
+                    };
+                    let delivery = DurableDelivery {
+                        stream: info.stream.to_owned(),
+                        stream_created: stream_created.clone(),
+                        sequence: info.stream_sequence,
+                    };
+                    match Self::deserialize_event(&msg.payload, &msg.subject, hmac_key.as_ref()) {
+                        Ok(event) => {
+                            let result = {
+                                let processing = handler(event, delivery);
+                                tokio::pin!(processing);
+                                let period = if actual_wait.is_zero() {
+                                    Duration::from_secs(10)
+                                } else {
+                                    (actual_wait / 3).max(Duration::from_millis(1))
+                                };
+                                let mut progress = tokio::time::interval_at(
+                                    tokio::time::Instant::now() + period,
+                                    period,
+                                );
+                                progress.set_missed_tick_behavior(
+                                    tokio::time::MissedTickBehavior::Skip,
+                                );
+                                loop {
+                                    tokio::select! {
+                                        result = &mut processing => break result,
+                                        _ = progress.tick() => {
+                                            if !matches!(tokio::time::timeout(Duration::from_secs(2),
+                                                msg.ack_with(async_nats::jetstream::AckKind::Progress)).await, Ok(Ok(()))) {
+                                                tracing::warn!("JetStream processing acknowledgement failed");
+                                            }
                                         }
                                     }
                                 }
-                            }
-                        };
-                        match result {
-                            Ok(()) => {
-                                if let Err(e) = msg.double_ack().await {
-                                    tracing::warn!(error = %e, "JetStream double_ack failed");
+                            };
+                            match result {
+                                Ok(()) => {
+                                    if let Err(e) = msg.double_ack().await {
+                                        tracing::warn!(error = %e, "JetStream double_ack failed");
+                                    }
+                                }
+                                Err(e) => {
+                                    if max_deliver > 0 && info.delivered >= max_deliver {
+                                        Self::quarantine_message(
+                                            &js,
+                                            &msg,
+                                            &stream_created,
+                                            format!("handler failed after retry exhaustion: {e}"),
+                                        )
+                                        .await;
+                                        continue;
+                                    }
+                                    tracing::warn!(
+                                        error = %e,
+                                        "JetStream handler failed; NAKing for redelivery"
+                                    );
+                                    let _ = msg
+                                        .ack_with(async_nats::jetstream::AckKind::Nak(None))
+                                        .await;
                                 }
                             }
-                            Err(e) => {
-                                if max_deliver > 0 && info.delivered >= max_deliver {
-                                    Self::quarantine_message(
-                                        &js,
-                                        &msg,
-                                        &stream_created,
-                                        format!("handler failed after retry exhaustion: {e}"),
-                                    )
-                                    .await;
-                                    continue;
+                        }
+                        Err(e) => {
+                            if max_deliver > 0 && info.delivered >= max_deliver {
+                                Self::quarantine_message(
+                                    &js,
+                                    &msg,
+                                    &stream_created,
+                                    format!("deserialization failed after retry exhaustion: {e}"),
+                                )
+                                .await;
+                                continue;
+                            }
+                            tracing::warn!(
+                                error = %e,
+                                "failed to deserialize or authenticate NATS JetStream message"
+                            );
+                            // NAK malformed messages so they can be redelivered (up to retry limit)
+                            let _ = msg
+                                .ack_with(async_nats::jetstream::AckKind::Nak(None))
+                                .await;
+                        }
+                    }
+                }
+
+                // Stream terminated (e.g. NATS restart or consumer recreation).
+                // Resubscribe with bounded exponential backoff so the node's
+                // control plane recovers automatically without restart.
+                tracing::warn!(
+                    stream = %stream_name_owned,
+                    consumer = %consumer_name_owned,
+                    connection_state = ?client.connection_state(),
+                    backoff_ms = reconnect_backoff.as_millis() as u64,
+                    "JetStream durable consumer stream ended; resubscribing"
+                );
+                tokio::time::sleep(reconnect_backoff).await;
+                reconnect_backoff = (reconnect_backoff * 2).min(Duration::from_secs(10));
+
+                match js.get_stream(&stream_name_owned).await {
+                    Ok(mut next_stream) => {
+                        if let Ok(info) = next_stream.info().await {
+                            stream_created = info.created.to_string();
+                        }
+                        match next_stream
+                            .get_or_create_consumer(&consumer_name_owned, pull_config.clone())
+                            .await
+                        {
+                            Ok(next_consumer) => {
+                                actual_wait = next_consumer.cached_info().config.ack_wait;
+                                max_deliver = next_consumer.cached_info().config.max_deliver;
+                                match next_consumer
+                                    .stream()
+                                    .max_messages_per_batch(1)
+                                    .messages()
+                                    .await
+                                {
+                                    Ok(next_messages) => {
+                                        messages = next_messages;
+                                        tracing::info!(
+                                            stream = %stream_name_owned,
+                                            consumer = %consumer_name_owned,
+                                            "JetStream durable consumer resubscribed"
+                                        );
+                                    }
+                                    Err(err) => {
+                                        tracing::warn!(
+                                            stream = %stream_name_owned,
+                                            consumer = %consumer_name_owned,
+                                            error = %err,
+                                            "failed to reopen JetStream message stream; will retry"
+                                        );
+                                    }
                                 }
+                            }
+                            Err(err) => {
                                 tracing::warn!(
-                                    error = %e,
-                                    "JetStream handler failed; NAKing for redelivery"
+                                    stream = %stream_name_owned,
+                                    consumer = %consumer_name_owned,
+                                    error = %err,
+                                    "failed to recreate JetStream durable consumer; will retry"
                                 );
-                                let _ = msg
-                                    .ack_with(async_nats::jetstream::AckKind::Nak(None))
-                                    .await;
                             }
                         }
                     }
-                    Err(e) => {
-                        if max_deliver > 0 && info.delivered >= max_deliver {
-                            Self::quarantine_message(
-                                &js,
-                                &msg,
-                                &stream_created,
-                                format!("deserialization failed after retry exhaustion: {e}"),
-                            )
-                            .await;
-                            continue;
-                        }
+                    Err(err) => {
                         tracing::warn!(
-                            error = %e,
-                            "failed to deserialize or authenticate NATS JetStream message"
+                            stream = %stream_name_owned,
+                            consumer = %consumer_name_owned,
+                            error = %err,
+                            "failed to re-open JetStream stream; will retry"
                         );
-                        // NAK malformed messages so they can be redelivered (up to retry limit)
-                        let _ = msg
-                            .ack_with(async_nats::jetstream::AckKind::Nak(None))
-                            .await;
                     }
                 }
             }
