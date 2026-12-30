@@ -100,10 +100,6 @@ impl DeployManifest {
             return Ok(Vec::new());
         };
 
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|elapsed| elapsed.as_secs())
-            .unwrap_or(0);
         let mut declared_routes = Vec::new();
         if let Some(host) = gw.host.as_ref() {
             declared_routes.push(RouteManifestSection {
@@ -132,6 +128,7 @@ impl DeployManifest {
                 );
             }
 
+            let now = common::types::next_route_timestamp_ms();
             routes.push(common::types::Route {
                 host,
                 app_id: app_id.clone(),

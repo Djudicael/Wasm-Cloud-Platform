@@ -76,6 +76,28 @@ pub struct Route {
     pub created_at: u64,
     pub updated_at: u64,
 }
+
+/// Return a monotonic Unix millisecond timestamp for `Route::{created_at, updated_at}`.
+///
+/// Guarantees strictly increasing values even when multiple route updates are
+/// generated within the same millisecond on the same process, while remaining
+/// strictly greater than legacy Unix-second timestamps (~1.7e9 vs ~1.7e12).
+pub fn next_route_timestamp_ms() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static LAST_TS_MS: AtomicU64 = AtomicU64::new(0);
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+    let mut prev = LAST_TS_MS.load(Ordering::Relaxed);
+    loop {
+        let next = now_ms.max(prev.saturating_add(1));
+        match LAST_TS_MS.compare_exchange_weak(prev, next, Ordering::AcqRel, Ordering::Relaxed) {
+            Ok(_) => return next,
+            Err(observed) => prev = observed,
+        }
+    }
+}
 impl AppId {
     pub fn new(name: &str, version: &str) -> Self {
         let id = format!("{name}:{version}");

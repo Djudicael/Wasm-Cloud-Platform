@@ -1252,10 +1252,6 @@ async fn deploy_app_to_state(state: &PersistedClusterState, req: DeployRequest) 
     .await?;
 
     if let Some(host) = req.route_host {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
         let route_paths = if req.route_paths.is_empty() {
             vec!["/".to_string()]
         } else {
@@ -1265,6 +1261,7 @@ async fn deploy_app_to_state(state: &PersistedClusterState, req: DeployRequest) 
             if !path_prefix.starts_with('/') {
                 bail!("route path must start with '/': {path_prefix}");
             }
+            let now = common::types::next_route_timestamp_ms();
             bus.publish(&Event::RouteAdd {
                 route: Route {
                     host: host.clone(),

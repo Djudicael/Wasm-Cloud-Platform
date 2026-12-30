@@ -627,25 +627,17 @@ async fn execute(state: &Control, grant: &Grant, app: &str, plan: &Plan) -> Resu
             strip_prefix,
         } => {
             let old = store
-                .load_route(host)
+                .load_route_prefix(host, path_prefix)
                 .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+            let ts_ms = common::types::next_route_timestamp_ms();
             let route = common::types::Route {
                 host: host.clone(),
                 app_id: id,
                 path_prefix: path_prefix.clone(),
                 strip_prefix: *strip_prefix,
-                created_at: old.as_ref().map(|r| r.created_at).unwrap_or(now() / 1000),
-                updated_at: now() / 1000,
+                created_at: old.as_ref().map(|r| r.created_at).unwrap_or(ts_ms),
+                updated_at: ts_ms,
             };
-            if let Some(old) = old {
-                if old.path_prefix != *path_prefix {
-                    state
-                        .dispatcher
-                        .host_router
-                        .remove_route(host, &old.path_prefix)
-                        .await;
-                }
-            }
             state
                 .dispatcher
                 .handle(messaging::events::Event::RouteAdd { route })

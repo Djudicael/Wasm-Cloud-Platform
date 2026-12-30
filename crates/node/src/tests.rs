@@ -672,6 +672,7 @@ fn test_subscription_matrix_covers_each_event_type_exactly_once() {
             "DEPLOY",
             Event::RouteRemove {
                 host: route.host.clone(),
+                path_prefix: None,
             },
         ),
         (

@@ -3,7 +3,20 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::RwLock;
 
-use crate::gateway::path::{normalize_request_path, path_matches_prefix};
+use crate::gateway::path::{canonical_prefix, normalize_request_path, path_matches_prefix};
+
+fn normalize_router_prefix(path_prefix: &str) -> String {
+    let trimmed = path_prefix.trim();
+    if trimmed.is_empty() || trimmed == "/" {
+        return "/".to_string();
+    }
+    let with_leading = if trimmed.starts_with('/') {
+        trimmed.to_string()
+    } else {
+        format!("/{trimmed}")
+    };
+    canonical_prefix(&with_leading).to_string()
+}
 
 /// Result of resolving a route against a host + path.
 #[derive(Debug, Clone)]
@@ -59,13 +72,9 @@ impl HostRouter {
         app_id: AppId,
         strip_prefix: bool,
     ) {
-        let prefix = if path_prefix.is_empty() {
-            "/".to_string()
-        } else {
-            path_prefix
-        };
+        let prefix = normalize_router_prefix(&path_prefix);
 
-        let host = host.to_ascii_lowercase();
+        let host = host.trim().to_ascii_lowercase();
         let mut routes = self.routes.write().await;
         let entries = routes.entry(host).or_default();
 
@@ -84,15 +93,11 @@ impl HostRouter {
 
     /// Remove a route by host and path_prefix.
     pub async fn remove_route(&self, host: &str, path_prefix: &str) {
-        let host = host.to_ascii_lowercase();
+        let host = host.trim().to_ascii_lowercase();
         let mut routes = self.routes.write().await;
-        let path_prefix = if path_prefix.is_empty() {
-            "/"
-        } else {
-            path_prefix
-        };
+        let prefix = normalize_router_prefix(path_prefix);
         if let Some(entries) = routes.get_mut(&host) {
-            entries.retain(|e| e.path_prefix != path_prefix);
+            entries.retain(|e| e.path_prefix != prefix);
             if entries.is_empty() {
                 routes.remove(&host);
             }
@@ -101,7 +106,10 @@ impl HostRouter {
 
     /// Remove all routes for a given host.
     pub async fn remove_host(&self, host: &str) {
-        self.routes.write().await.remove(&host.to_ascii_lowercase());
+        self.routes
+            .write()
+            .await
+            .remove(&host.trim().to_ascii_lowercase());
     }
 
     /// Resolve a request to its target app by host and path.
@@ -152,12 +160,9 @@ impl HostRouter {
                 let mut map = self.routes.write().await;
                 map.clear();
                 for r in route_list {
-                    let prefix = if r.path_prefix.is_empty() {
-                        "/".to_string()
-                    } else {
-                        r.path_prefix
-                    };
-                    let entries = map.entry(r.host.to_ascii_lowercase()).or_default();
+                    let prefix = normalize_router_prefix(&r.path_prefix);
+                    let entries = map.entry(r.host.trim().to_ascii_lowercase()).or_default();
+                    entries.retain(|e| e.path_prefix != prefix);
                     entries.push(RouteEntry {
                         app_id: r.app_id,
                         path_prefix: prefix,

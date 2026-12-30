@@ -660,6 +660,7 @@ mod test_helpers {
                 "RouteRemove",
                 Event::RouteRemove {
                     host: "".to_string(),
+                    path_prefix: None,
                 },
             ),
             (

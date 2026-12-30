@@ -80,10 +80,7 @@ async fn update_routes_for_swap(supervisor: &Supervisor, old_app_id: &AppId, new
             path_prefix: prefix.clone(),
             strip_prefix: strip,
             created_at: route.created_at,
-            updated_at: std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs(),
+            updated_at: common::types::next_route_timestamp_ms(),
         };
         if let Err(e) = supervisor.store().save_route(&updated_route) {
             tracing::error!(

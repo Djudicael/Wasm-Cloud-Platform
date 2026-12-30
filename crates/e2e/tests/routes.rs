@@ -95,6 +95,7 @@ async fn test_route_add_and_serve() {
     eprintln!("Removing route...");
     let remove_event = Event::RouteRemove {
         host: "route-test.local".to_string(),
+        path_prefix: None,
     };
     bus.publish(&remove_event).await.unwrap();
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;

@@ -304,19 +304,14 @@ pub async fn deploy_app(
 /// All nodes in the cluster receive this event and update their host
 /// router.
 pub async fn add_route(bus: &NatsBus, host: &str, app_id: &str) -> Result<(), String> {
+    let now = common::types::next_route_timestamp_ms();
     let route = common::types::Route {
         host: host.to_string(),
         app_id: common::types::AppId(app_id.to_string()),
         path_prefix: "/".to_string(),
         strip_prefix: false,
-        created_at: std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs(),
-        updated_at: std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs(),
+        created_at: now,
+        updated_at: now,
     };
 
     let event = messaging::events::Event::RouteAdd { route };
@@ -358,6 +353,7 @@ pub async fn remove_app(bus: &NatsBus, app_id: &str) -> Result<(), String> {
 pub async fn remove_route(bus: &NatsBus, host: &str) -> Result<(), String> {
     let event = messaging::events::Event::RouteRemove {
         host: host.to_string(),
+        path_prefix: None,
     };
 
     bus.publish(&event)

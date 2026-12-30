@@ -189,7 +189,9 @@ impl EventDispatcher {
             }
             Event::RemoveApp { app_id } => self.handle_remove(app_id).await,
             Event::RouteAdd { route } => self.handle_route_add(route).await,
-            Event::RouteRemove { host } => self.handle_route_remove(host).await,
+            Event::RouteRemove { host, path_prefix } => {
+                self.handle_route_remove(host, path_prefix).await
+            }
             Event::InstanceReady {
                 app_id,
                 addr,
@@ -538,15 +540,17 @@ impl EventDispatcher {
         // Persisted artifacts remain available for the storage GC grace period.
         self.supervisor.undeploy_app(&app_id).await?;
 
-        // Admissions are fenced while persisted routes are removed.
-        let route_hosts: std::collections::BTreeSet<_> = self
+        // Admissions are fenced while persisted routes owned by this app are removed.
+        // Remove only this app's specific (host, path_prefix) entries so sibling
+        // apps sharing the same host under other prefixes remain untouched.
+        let app_routes: Vec<(String, String)> = self
             .store
             .list_routes_for_app(&app_id.0)?
             .into_iter()
-            .map(|route| route.host)
+            .map(|route| (route.host, route.path_prefix))
             .collect();
-        for host in route_hosts {
-            self.handle_route_remove(host).await?;
+        for (host, path_prefix) in app_routes {
+            self.handle_route_remove(host, Some(path_prefix)).await?;
         }
 
         self.rate_limiter.remove_app_config(&app_id.0);
@@ -684,8 +688,13 @@ impl EventDispatcher {
         cluster_runtime::handle_route_add(self.cluster_runtime_context(), route).await
     }
 
-    async fn handle_route_remove(&self, host: String) -> Result<(), PlatformError> {
-        cluster_runtime::handle_route_remove(self.cluster_runtime_context(), host).await
+    async fn handle_route_remove(
+        &self,
+        host: String,
+        path_prefix: Option<String>,
+    ) -> Result<(), PlatformError> {
+        cluster_runtime::handle_route_remove(self.cluster_runtime_context(), host, path_prefix)
+            .await
     }
 
     async fn handle_node_load(

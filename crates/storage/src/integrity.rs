@@ -30,7 +30,10 @@ const ROUTE_REPLAY_EXPIRES_MS: u64 = 250;
 #[derive(Debug)]
 enum ReplayRouteEvent {
     Add(common::types::Route),
-    Remove(String),
+    Remove {
+        host: String,
+        path_prefix: Option<String>,
+    },
 }
 
 fn decode_replay_route_event(payload: &[u8]) -> Result<ReplayRouteEvent, PlatformError> {
@@ -71,7 +74,11 @@ fn decode_replay_route_event(payload: &[u8]) -> Result<ReplayRouteEvent, Platfor
                     PlatformError::messaging("route_remove replay payload missing host")
                 })?
                 .to_string();
-            Ok(ReplayRouteEvent::Remove(host))
+            let path_prefix = event_value
+                .get("path_prefix")
+                .and_then(|p| p.as_str())
+                .map(str::to_string);
+            Ok(ReplayRouteEvent::Remove { host, path_prefix })
         }
         other => Err(PlatformError::messaging(format!(
             "unexpected event type during routes replay: {other}"
@@ -268,9 +275,14 @@ impl Store {
                     ReplayRouteEvent::Add(route) => {
                         store.save_route(&route)?;
                     }
-                    ReplayRouteEvent::Remove(host) => {
-                        store.delete_route(&host)?;
-                    }
+                    ReplayRouteEvent::Remove { host, path_prefix } => match path_prefix {
+                        Some(prefix) => {
+                            let _ = store.delete_route_prefix(&host, &prefix)?;
+                        }
+                        None => {
+                            store.delete_route(&host)?;
+                        }
+                    },
                 }
 
                 msg.ack().await.map_err(|e| {
@@ -421,7 +433,7 @@ mod tests {
 
         match decode_replay_route_event(&payload).unwrap() {
             ReplayRouteEvent::Add(route) => assert_eq!(route.host, "example.com"),
-            ReplayRouteEvent::Remove(_) => panic!("expected route_add"),
+            ReplayRouteEvent::Remove { .. } => panic!("expected route_add"),
         }
     }
 
@@ -434,7 +446,10 @@ mod tests {
         .unwrap();
 
         match decode_replay_route_event(&payload).unwrap() {
-            ReplayRouteEvent::Remove(host) => assert_eq!(host, "example.com"),
+            ReplayRouteEvent::Remove { host, path_prefix } => {
+                assert_eq!(host, "example.com");
+                assert!(path_prefix.is_none());
+            }
             ReplayRouteEvent::Add(_) => panic!("expected route_remove"),
         }
     }
@@ -465,6 +480,7 @@ mod tests {
         .unwrap();
         bus.publish(&Event::RouteRemove {
             host: route_a_v1.host.clone(),
+            path_prefix: None,
         })
         .await
         .unwrap();

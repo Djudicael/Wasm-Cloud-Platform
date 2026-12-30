@@ -54,6 +54,10 @@ pub enum Event {
     },
     RouteRemove {
         host: String,
+        /// Optional path prefix to remove. When `None`, removes all routes
+        /// registered for `host` (backward-compatible with older publishers).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path_prefix: Option<String>,
     },
 
     // ── Instance Lifecycle ─────────────────────────────────────────
