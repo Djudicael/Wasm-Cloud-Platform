@@ -68,12 +68,20 @@ fn strip_hop_by_hop_headers(headers: &mut HeaderMap) {
         "keep-alive",
         "proxy-authenticate",
         "proxy-authorization",
-        "te",
+        "proxy-connection",
         "trailer",
         "transfer-encoding",
         "upgrade",
     ] {
         headers.remove(header);
+    }
+    if let Some(te) = headers.get(http::header::TE) {
+        if !te
+            .to_str()
+            .is_ok_and(|v| v.trim().eq_ignore_ascii_case("trailers"))
+        {
+            headers.remove(http::header::TE);
+        }
     }
 }
 
@@ -639,9 +647,21 @@ async fn forward_with_budget_pooled(
             let mut body = Some(body);
             let mut retry_needed = false;
             if let Some((conn_id, mut sender)) = pooled_entry {
-                let (first_body, can_retry) = match body.as_ref().and_then(|b| b.try_clone_body()) {
-                    Some(cloned) => (cloned, true),
-                    None => (body.take().unwrap().into_axum_body(), false),
+                let is_idempotent = matches!(
+                    method,
+                    http::Method::GET
+                        | http::Method::HEAD
+                        | http::Method::OPTIONS
+                        | http::Method::PUT
+                        | http::Method::DELETE
+                );
+                let (first_body, can_retry) = if is_idempotent {
+                    match body.as_ref().and_then(|b| b.try_clone_body()) {
+                        Some(cloned) => (cloned, true),
+                        None => (body.take().unwrap().into_axum_body(), false),
+                    }
+                } else {
+                    (body.take().unwrap().into_axum_body(), false)
                 };
                 let forward_req = build_req(first_body)?;
                 match sender.send_request(forward_req).await {
@@ -772,7 +792,8 @@ async fn forward_with_budget_pooled(
 }
 
 fn map_hyper_response(response: http::Response<Incoming>) -> Response<axum::body::Body> {
-    let (parts, body) = response.into_parts();
+    let (mut parts, body) = response.into_parts();
+    strip_hop_by_hop_headers(&mut parts.headers);
     Response::from_parts(parts, axum::body::Body::new(body))
 }
 
@@ -896,10 +917,35 @@ async fn proxy_handler(
         return Err(StatusCode::FORBIDDEN);
     };
 
-    let host_value = sanitized_headers.get("host").cloned();
-    let host_header = host_value
-        .as_ref()
-        .and_then(|v| v.to_str().ok())
+    // RFC 9112 §3.2 / RFC 9113 §8.3.1: reject duplicate Host headers or
+    // mismatched Host vs URI :authority, and fall back to URI authority for HTTP/2.
+    let mut host_values = sanitized_headers.get_all(http::header::HOST).iter();
+    let explicit_host = match host_values.next() {
+        Some(first) => {
+            if host_values.next().is_some() {
+                tracing::warn!("[INTERNAL-GW] rejecting request with duplicate Host headers");
+                return Err(StatusCode::BAD_REQUEST);
+            }
+            let s = first.to_str().map_err(|_| StatusCode::BAD_REQUEST)?;
+            Some(s.to_string())
+        }
+        None => None,
+    };
+    let uri_authority = parts.uri.authority().map(|a| a.as_str().to_string());
+    if let (Some(ref host), Some(ref authority)) = (&explicit_host, &uri_authority) {
+        if !host.is_empty() && !host.eq_ignore_ascii_case(authority) {
+            tracing::warn!(
+                host,
+                authority,
+                "[INTERNAL-GW] rejecting request with mismatched Host and URI authority"
+            );
+            return Err(StatusCode::BAD_REQUEST);
+        }
+    }
+    let host_header = explicit_host
+        .as_deref()
+        .filter(|h| !h.is_empty())
+        .or(uri_authority.as_deref())
         .unwrap_or("");
 
     let (target_app_name, target_namespace) =
@@ -1209,18 +1255,28 @@ async fn proxy_handler(
         }
     }
 
-    // Enforce max_body_size_bytes even for chunked / HTTP/2 streaming requests
-    // that omit or understate Content-Length.
-    let bounded_body_bytes = axum::body::to_bytes(body, gw.max_body_size_bytes)
-        .await
-        .map_err(|err| {
-            tracing::warn!(
-                error = %err,
-                max = gw.max_body_size_bytes,
-                "[INTERNAL-GW] request body exceeded limit or failed to read"
-            );
-            StatusCode::PAYLOAD_TOO_LARGE
-        })?;
+    // Enforce max_body_size_bytes and a bounded read deadline even for chunked /
+    // HTTP/2 streaming requests that omit Content-Length or stall mid-body.
+    let bounded_body_bytes = tokio::time::timeout(
+        FORWARDING_TIMEOUT,
+        axum::body::to_bytes(body, gw.max_body_size_bytes),
+    )
+    .await
+    .map_err(|_| {
+        tracing::warn!(
+            timeout_secs = FORWARDING_TIMEOUT.as_secs(),
+            "[INTERNAL-GW] timed out reading request body"
+        );
+        StatusCode::REQUEST_TIMEOUT
+    })?
+    .map_err(|err| {
+        tracing::warn!(
+            error = %err,
+            max = gw.max_body_size_bytes,
+            "[INTERNAL-GW] request body exceeded limit or failed to read"
+        );
+        StatusCode::PAYLOAD_TOO_LARGE
+    })?;
 
     let path_and_query = path_with_query(&path, parts.uri.query());
 

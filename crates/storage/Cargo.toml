@@ -9,7 +9,6 @@ edition = "2021"
 redb = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-thiserror = { workspace = true }
 tracing = { workspace = true }
 jiff = { workspace = true }
 common = { version = "0.1.9", path = "../common" }
@@ -20,10 +19,12 @@ tokio = { workspace = true, features = ["full"] }
 prometheus = { workspace = true }
 async-nats = { workspace = true }
 futures = "0.3.34"
-fs2 = "0.4.3"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.192"
+
+[target.'cfg(not(unix))'.dependencies]
+fs2 = "0.4.3"
 
 [target.'cfg(windows)'.dependencies]
 winapi = { version = "0.3.9", features = ["fileapi", "minwindef"] }

@@ -36,7 +36,6 @@ aws-sdk-kms = { version = "1.139.0", default-features = false, features = [
 ureq = { version = "3.6.0", features = ["json"] }
 hex = { workspace = true }
 sha2 = { workspace = true }
-hmac = { workspace = true }
 ed25519-dalek = "3.0.0"
 jiff = { workspace = true }
 tokio = { workspace = true }

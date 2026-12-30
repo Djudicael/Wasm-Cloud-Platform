@@ -11,6 +11,41 @@ pub use common::types::OidcConfig;
 /// Minimum interval between on-demand JWKS refreshes triggered by an unknown `kid`.
 const UNKNOWN_KID_REFRESH_COOLDOWN: Duration = Duration::from_secs(10);
 
+/// Maximum response body accepted for OIDC discovery / JWKS documents (256 KiB).
+const MAX_OIDC_RESPONSE_BYTES: usize = 256 * 1024;
+
+/// Maximum number of JWK entries cached per provider to bound memory.
+const MAX_JWKS_KEYS: usize = 64;
+
+async fn read_bounded_json<T: serde::de::DeserializeOwned>(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+    label: &str,
+) -> Result<T, GatewayError> {
+    if let Some(len) = resp.content_length() {
+        if len > max_bytes as u64 {
+            return Err(GatewayError::Oidc(format!(
+                "{label} response size {len} exceeds maximum {max_bytes} bytes"
+            )));
+        }
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| GatewayError::Oidc(format!("{label} read failed: {e}")))?
+    {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(GatewayError::Oidc(format!(
+                "{label} response exceeded maximum {max_bytes} bytes"
+            )));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&buf)
+        .map_err(|e| GatewayError::Oidc(format!("{label} parse failed: {e}")))
+}
+
 /// Validate an OIDC discovery or JWKS URL.
 ///
 /// Requires `https://` for all non-loopback hosts so JWKS material cannot be
@@ -302,10 +337,8 @@ impl OidcProvider {
         let resp = resp.error_for_status().map_err(|e| {
             GatewayError::Oidc(format!("OIDC discovery returned error status: {e}"))
         })?;
-        let discovery: OpenIdConfiguration = resp
-            .json()
-            .await
-            .map_err(|e| GatewayError::Oidc(format!("OIDC discovery parse failed: {e}")))?;
+        let discovery: OpenIdConfiguration =
+            read_bounded_json(resp, MAX_OIDC_RESPONSE_BYTES, "OIDC discovery").await?;
         let validated_jwks = validate_oidc_url(&discovery.jwks_uri, "discovered jwks_uri")?;
         Ok(validated_jwks.to_string())
     }
@@ -323,13 +356,10 @@ impl OidcProvider {
             .error_for_status()
             .map_err(|e| GatewayError::Oidc(format!("JWKS returned error status: {e}")))?;
 
-        let jwks: JsonWebKeySet = resp
-            .json()
-            .await
-            .map_err(|e| GatewayError::Oidc(format!("JWKS parse failed: {e}")))?;
+        let jwks: JsonWebKeySet = read_bounded_json(resp, MAX_OIDC_RESPONSE_BYTES, "JWKS").await?;
 
         let mut keys = HashMap::new();
-        for key in jwks.keys {
+        for key in jwks.keys.into_iter().take(MAX_JWKS_KEYS) {
             if let Some((kid, cached)) = parse_jwk(&key) {
                 keys.insert(kid, cached);
             }
@@ -412,6 +442,19 @@ impl OidcProvider {
     pub async fn validate_token(&self, token: &str) -> Result<UserIdentity, GatewayError> {
         let header = jsonwebtoken::decode_header(token)
             .map_err(|e| GatewayError::Auth(format!("invalid JWT header: {e}")))?;
+        // RFC 9068 / OIDC Back-Channel Logout §2.4: explicitly reject logout
+        // and security-event tokens so they can never be accepted as bearer credentials.
+        if let Some(ref typ) = header.typ {
+            let normalized = typ.trim().to_ascii_lowercase();
+            let subtype = normalized
+                .strip_prefix("application/")
+                .unwrap_or(normalized.as_str());
+            if matches!(subtype, "logout+jwt" | "secevent+jwt") {
+                return Err(GatewayError::Auth(format!(
+                    "rejected disallowed JWT typ '{typ}'"
+                )));
+            }
+        }
         let kid = header
             .kid
             .ok_or_else(|| GatewayError::Auth("JWT missing kid header".to_string()))?;
@@ -884,6 +927,18 @@ mod tests {
         )
         .unwrap();
         assert!(provider.validate_token(&conf_jwt).await.is_err());
+
+        // 5. OIDC Back-Channel Logout token (`typ: logout+jwt`) is rejected even with valid signature.
+        let mut logout_header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::EdDSA);
+        logout_header.kid = Some("ed-1".into());
+        logout_header.typ = Some("logout+jwt".into());
+        let logout_jwt = jsonwebtoken::encode(
+            &logout_header,
+            &claims,
+            &jsonwebtoken::EncodingKey::from_ed_der(ed_pkcs8.as_ref()),
+        )
+        .unwrap();
+        assert!(provider.validate_token(&logout_jwt).await.is_err());
 
         server.abort();
     }

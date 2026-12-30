@@ -135,14 +135,24 @@ async fn test_full_gateway_pipeline_cors_preflight() {
         "https://evil.com",
         &cors
     ));
-    // Wildcard
+    // Wildcard without credentials is allowed; wildcard WITH credentials fails closed.
     let wildcard_cors = common::types::CorsPolicy {
         allowed_origins: vec!["*".to_string()],
+        allow_credentials: false,
         ..cors.clone()
     };
     assert!(proxy::gateway::cors::is_origin_allowed(
         "https://anything.com",
         &wildcard_cors
+    ));
+    let wildcard_creds_cors = common::types::CorsPolicy {
+        allowed_origins: vec!["*".to_string()],
+        allow_credentials: true,
+        ..cors.clone()
+    };
+    assert!(!proxy::gateway::cors::is_origin_allowed(
+        "https://anything.com",
+        &wildcard_creds_cors
     ));
     // Subdomain wildcard
     let subdomain_cors = common::types::CorsPolicy {

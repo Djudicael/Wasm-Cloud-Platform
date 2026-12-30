@@ -177,8 +177,10 @@ impl OutboundMtlsClient {
     }
 
     fn matches_host(&self, host: &str) -> bool {
+        // Fail closed: never present workload client credentials to arbitrary hosts
+        // when no explicit outbound mTLS host allowlist is configured.
         if self.allowed_hosts.is_empty() {
-            return true;
+            return false;
         }
         canonical_http_host(host)
             .map(|canonical| self.allowed_hosts.contains(&canonical))

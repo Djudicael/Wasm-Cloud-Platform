@@ -280,7 +280,7 @@ impl CircuitBreakerManager {
         let before = self.circuits.len();
         self.circuits
             .retain(|app_id, _| active_app_ids.contains(app_id));
-        let pruned = before - self.circuits.len();
+        let pruned = before.saturating_sub(self.circuits.len());
         if pruned > 0 {
             tracing::info!(
                 pruned,

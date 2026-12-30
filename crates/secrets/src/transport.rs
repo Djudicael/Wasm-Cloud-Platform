@@ -38,7 +38,7 @@ impl SecretTransportEnvelope {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SecretTransportPayload {
     /// Development-compatible plaintext transport used for operator-driven
@@ -51,6 +51,25 @@ pub enum SecretTransportPayload {
     /// Bootstrap secret transfer encrypted for a specific joining node using
     /// its one-time bootstrap public key.
     BootstrapPeerCiphertextV1 { ciphertext: Vec<u8> },
+}
+
+impl std::fmt::Debug for SecretTransportPayload {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::PlaintextUtf8V1 { .. } => f
+                .debug_struct("PlaintextUtf8V1")
+                .field("value", &"[REDACTED]")
+                .finish(),
+            Self::NodeTransportCiphertextV1 { ciphertext } => f
+                .debug_struct("NodeTransportCiphertextV1")
+                .field("ciphertext_len", &ciphertext.len())
+                .finish(),
+            Self::BootstrapPeerCiphertextV1 { ciphertext } => f
+                .debug_struct("BootstrapPeerCiphertextV1")
+                .field("ciphertext_len", &ciphertext.len())
+                .finish(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -96,5 +115,19 @@ mod tests {
             envelope.payload,
             SecretTransportPayload::NodeTransportCiphertextV1 { ciphertext }
         );
+    }
+
+    #[test]
+    fn test_debug_redacts_secret_payload() {
+        let plain = SecretTransportEnvelope::plaintext_utf8("top-secret-password-42");
+        let plain_dbg = format!("{plain:?}");
+        assert!(!plain_dbg.contains("top-secret-password-42"));
+        assert!(plain_dbg.contains("[REDACTED]"));
+
+        let cipher =
+            SecretTransportEnvelope::node_transport_ciphertext(vec![0xde, 0xad, 0xbe, 0xef]);
+        let cipher_dbg = format!("{cipher:?}");
+        assert!(cipher_dbg.contains("ciphertext_len: 4"));
+        assert!(!cipher_dbg.contains("222"));
     }
 }

@@ -130,6 +130,27 @@ impl TokenBucket {
     }
 }
 
+/// Hard ceiling on distinct `(app_id, canonical_ip)` buckets kept in memory.
+const MAX_IP_BUCKETS: usize = 65_536;
+
+/// Canonicalize client IP addresses for fair rate limiting:
+/// - IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) map to their IPv4 address.
+/// - Global/ULA IPv6 addresses are masked to their `/64` prefix so a single
+///   host with a `/64` allocation cannot trivially evade per-IP limits.
+fn canonicalize_rate_limit_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                IpAddr::V4(v4)
+            } else {
+                let prefix_mask = u128::from(v6) & 0xffff_ffff_ffff_ffff_0000_0000_0000_0000;
+                IpAddr::V6(std::net::Ipv6Addr::from(prefix_mask))
+            }
+        }
+    }
+}
+
 /// Node-local rate limiter. No external dependencies.
 pub struct RateLimiter {
     /// Per-app token buckets (app_id → bucket).
@@ -258,16 +279,34 @@ impl RateLimiter {
             .map(|c| c.clone())
             .unwrap_or_else(|| self.default_config.read().unwrap().clone());
 
+        let key_ip = canonicalize_rate_limit_ip(source_ip);
+        let key = (app_id.to_string(), key_ip);
+
+        // Bound ip_buckets map growth under high-cardinality IP floods.
+        if !self.ip_buckets.contains_key(&key) && self.ip_buckets.len() >= MAX_IP_BUCKETS {
+            self.prune_stale_ip_buckets(Duration::from_secs(60));
+            if self.ip_buckets.len() >= MAX_IP_BUCKETS {
+                self.prune_stale_ip_buckets(Duration::from_secs(10));
+            }
+            if self.ip_buckets.len() >= MAX_IP_BUCKETS {
+                self.record_rejection(app_id, "ip_limit");
+                return Err(RateLimitDenied::IpLimitExceeded {
+                    ip: key_ip,
+                    limit: config.per_ip_limit,
+                });
+            }
+        }
+
         // 2. Check per-IP limit
         {
             let mut bucket = self
                 .ip_buckets
-                .entry((app_id.to_string(), source_ip))
+                .entry(key)
                 .or_insert_with(|| TokenBucket::new(config.per_ip_limit, config.per_ip_limit));
             if !bucket.try_acquire() {
                 self.record_rejection(app_id, "ip_limit");
                 return Err(RateLimitDenied::IpLimitExceeded {
-                    ip: source_ip,
+                    ip: key_ip,
                     limit: config.per_ip_limit,
                 });
             }
@@ -344,7 +383,7 @@ impl RateLimiter {
             .retain(|_, bucket| now.duration_since(bucket.last_refill) < max_age);
         self.route_buckets
             .retain(|_, bucket| now.duration_since(bucket.last_refill) < max_age);
-        let pruned = before - self.ip_buckets.len();
+        let pruned = before.saturating_sub(self.ip_buckets.len());
         if pruned > 0 {
             tracing::debug!(
                 pruned,
@@ -525,5 +564,27 @@ mod tests {
 
         // Should allow one more
         assert!(limiter.check_request("test-app", ip).is_ok());
+    }
+
+    #[test]
+    fn test_ipv6_prefix_and_ipv4_mapped_canonicalization() {
+        let limiter = RateLimiter::new(RateLimitConfig {
+            requests_per_second: 1000,
+            burst_capacity: 100,
+            per_ip_limit: 2,
+        });
+        // Two IPv6 addresses in the same /64 share one bucket.
+        let v6_a: IpAddr = "2001:db8:abcd:0001::1".parse().unwrap();
+        let v6_b: IpAddr = "2001:db8:abcd:0001::ffff".parse().unwrap();
+        assert!(limiter.check_request("app", v6_a).is_ok());
+        assert!(limiter.check_request("app", v6_b).is_ok());
+        assert!(limiter.check_request("app", v6_b).is_err());
+
+        // IPv4-mapped IPv6 shares the bucket with plain IPv4.
+        let v4: IpAddr = "203.0.113.10".parse().unwrap();
+        let v4_mapped: IpAddr = "::ffff:203.0.113.10".parse().unwrap();
+        assert!(limiter.check_request("app", v4).is_ok());
+        assert!(limiter.check_request("app", v4_mapped).is_ok());
+        assert!(limiter.check_request("app", v4).is_err());
     }
 }

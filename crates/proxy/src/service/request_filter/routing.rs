@@ -93,7 +93,11 @@ pub(super) async fn handle_cors_preflight(
     ctx: &RequestCtx,
 ) -> PingoraResult<bool> {
     if let Some(ref cfg) = ctx.route_config {
-        if cfg.cors.is_some() && session.req_header().method == "OPTIONS" {
+        let req = session.req_header();
+        let is_preflight = req.method == http::Method::OPTIONS
+            && req.headers.contains_key("origin")
+            && req.headers.contains_key("access-control-request-method");
+        if cfg.cors.is_some() && is_preflight {
             proxy.gateway.metrics.cors_preflight_total.inc();
             return crate::gateway::cors::handle_cors_preflight(session, cfg).await;
         }

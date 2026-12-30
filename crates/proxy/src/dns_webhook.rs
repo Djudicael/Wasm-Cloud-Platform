@@ -18,10 +18,16 @@ pub struct DnsWebhookClient {
 
 impl DnsWebhookClient {
     pub fn new(endpoint: String, auth_token: String) -> Self {
+        let client = reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(5))
+            .timeout(std::time::Duration::from_secs(5))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .expect("valid DNS webhook HTTP client");
         DnsWebhookClient {
             endpoint,
             auth_token,
-            client: reqwest::Client::new(),
+            client,
         }
     }
 

@@ -15,10 +15,11 @@ use aws_lc_rs::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_ASN1_SIGNING
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const CA_TTL: Duration = Duration::from_secs(7 * 24 * 3600);
+const CA_ROTATE_BEFORE: Duration = Duration::from_secs(24 * 3600);
 const WORKLOAD_TTL: Duration = Duration::from_secs(24 * 3600);
 const RENEW_BEFORE: Duration = Duration::from_secs(3600);
 
@@ -48,16 +49,19 @@ struct CaState {
     ca_key: EcdsaKeyPair,
     ca_subject_der: Vec<u8>,
     ca_cert_der: Vec<u8>,
+    not_after: SystemTime,
 }
 
 /// Ephemeral host-side Certificate Authority issuing X.509 v3 workload identities
 /// for authenticated East-West calls traversing `InternalGateway`.
 ///
 /// The internal ECDSA P-256 CA is initialized lazily on first use so nodes and
-/// tests that do not enable `forward_workload_mtls` incur zero keygen cost.
+/// tests that do not enable `forward_workload_mtls` incur zero keygen cost, and
+/// rotates proactively 24 hours before expiry so long-running nodes never mint
+/// certificates under an expired CA.
 pub struct WorkloadCertAuthority {
     trust_domain: String,
-    ca_state: std::sync::OnceLock<CaState>,
+    ca_state: RwLock<Option<Arc<CaState>>>,
     rng: SystemRandom,
     cache: Mutex<HashMap<String, WorkloadCert>>,
 }
@@ -77,16 +81,40 @@ impl WorkloadCertAuthority {
 
         Ok(Self {
             trust_domain,
-            ca_state: std::sync::OnceLock::new(),
+            ca_state: RwLock::new(None),
             rng: SystemRandom::new(),
             cache: Mutex::new(HashMap::new()),
         })
     }
 
-    fn ca_state(&self) -> Result<&CaState, String> {
-        if let Some(state) = self.ca_state.get() {
-            return Ok(state);
+    fn ca_is_usable(state: &CaState, now: SystemTime) -> bool {
+        state
+            .not_after
+            .duration_since(now)
+            .is_ok_and(|rem| rem > CA_ROTATE_BEFORE)
+    }
+
+    fn ca_state(&self) -> Result<Arc<CaState>, String> {
+        let now = SystemTime::now();
+        if let Ok(guard) = self.ca_state.read() {
+            if let Some(ref state) = *guard {
+                if Self::ca_is_usable(state, now) {
+                    return Ok(Arc::clone(state));
+                }
+            }
         }
+
+        let mut guard = self
+            .ca_state
+            .write()
+            .map_err(|_| "internal workload CA lock poisoned".to_string())?;
+        if let Some(ref state) = *guard {
+            if Self::ca_is_usable(state, now) {
+                return Ok(Arc::clone(state));
+            }
+        }
+
+        let rotating = guard.is_some();
         let ca_pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &self.rng)
             .map_err(|e| format!("failed to generate internal CA keypair: {e}"))?;
         let ca_key = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, ca_pkcs8.as_ref())
@@ -94,7 +122,6 @@ impl WorkloadCertAuthority {
 
         let ca_cn = format!("wasm-cloud-platform-ca.{}", self.trust_domain);
         let ca_subject_der = encode_cn_name(&ca_cn);
-        let now = SystemTime::now();
         let not_before = now
             .checked_sub(Duration::from_secs(60))
             .unwrap_or(UNIX_EPOCH);
@@ -114,12 +141,23 @@ impl WorkloadCertAuthority {
             None,
         )?;
 
-        let _ = self.ca_state.set(CaState {
+        let state = Arc::new(CaState {
             ca_key,
             ca_subject_der,
             ca_cert_der,
+            not_after,
         });
-        Ok(self.ca_state.get().expect("CA state just initialized"))
+        *guard = Some(Arc::clone(&state));
+        if rotating {
+            if let Ok(mut cache) = self.cache.lock() {
+                cache.clear();
+            }
+            tracing::info!(
+                trust_domain = %self.trust_domain,
+                "rotated ephemeral internal workload CA and cleared leaf cache"
+            );
+        }
+        Ok(state)
     }
 
     /// SPIFFE trust domain configured for this CA.
@@ -127,17 +165,17 @@ impl WorkloadCertAuthority {
         &self.trust_domain
     }
 
-    /// Raw DER bytes of the node's internal root CA certificate.
-    pub fn ca_cert_der(&self) -> &[u8] {
-        &self
-            .ca_state()
+    /// Raw DER bytes of the node's active internal root CA certificate.
+    pub fn ca_cert_der(&self) -> Vec<u8> {
+        self.ca_state()
             .expect("internal workload CA initialization failed")
             .ca_cert_der
+            .clone()
     }
 
-    /// PEM-encoded internal root CA certificate.
+    /// PEM-encoded active internal root CA certificate.
     pub fn ca_cert_pem(&self) -> String {
-        encode_pem("CERTIFICATE", self.ca_cert_der())
+        encode_pem("CERTIFICATE", &self.ca_cert_der())
     }
 
     /// Format the canonical SPIFFE URI SAN for an admitted workload `app_id`.
@@ -153,8 +191,10 @@ impl WorkloadCertAuthority {
     }
 
     /// Return a cached (or freshly minted) X.509 workload leaf certificate for
-    /// `app_id`. Automatically rotates certificates within 1 hour of expiry.
+    /// `app_id`. Automatically rotates certificates within 1 hour of expiry and
+    /// clamps leaf validity to the signing CA's `not_after`.
     pub fn cert_for_app(&self, app_id: &str) -> Result<WorkloadCert, String> {
+        let ca = self.ca_state()?;
         let now = SystemTime::now();
         if let Ok(guard) = self.cache.lock() {
             if let Some(existing) = guard.get(app_id) {
@@ -168,7 +208,6 @@ impl WorkloadCertAuthority {
             }
         }
 
-        let ca = self.ca_state()?;
         let spiffe_id = self.spiffe_id_for_app(app_id);
         let leaf_pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &self.rng)
             .map_err(|e| format!("failed to generate workload keypair: {e}"))?;
@@ -179,7 +218,7 @@ impl WorkloadCertAuthority {
         let not_before = now
             .checked_sub(Duration::from_secs(60))
             .unwrap_or(UNIX_EPOCH);
-        let expires_at = now + WORKLOAD_TTL;
+        let expires_at = (now + WORKLOAD_TTL).min(ca.not_after);
         let serial = random_serial(&self.rng)?;
         let subject_der = encode_cn_name(app_id);
 
@@ -525,9 +564,7 @@ mod tests {
 
         // Verify full WebPKI clientAuth chain validation against the internal CA.
         let mut roots = RootCertStore::empty();
-        roots
-            .add(CertificateDer::from(ca.ca_cert_der().to_vec()))
-            .unwrap();
+        roots.add(CertificateDer::from(ca.ca_cert_der())).unwrap();
         let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let verifier = WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider)
             .build()
@@ -539,5 +576,54 @@ mod tests {
                 UnixTime::now(),
             )
             .expect("minted workload cert must pass rustls WebPkiClientVerifier");
+    }
+
+    #[test]
+    fn workload_ca_rotates_proactively_and_clears_leaf_cache() {
+        let ca = WorkloadCertAuthority::new("cluster.local").unwrap();
+        let cert_before = ca.cert_for_app("agents/worker:v1").unwrap();
+        let ca_der_before = ca.ca_cert_der();
+
+        // Simulate the CA approaching expiry (< 24h remaining).
+        {
+            let mut guard = ca.ca_state.write().unwrap();
+            let old = guard.take().unwrap();
+            let pkcs8 =
+                EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &ca.rng).unwrap();
+            let expiring = CaState {
+                ca_key: EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref())
+                    .unwrap(),
+                ca_subject_der: old.ca_subject_der.clone(),
+                ca_cert_der: old.ca_cert_der.clone(),
+                not_after: SystemTime::now() + Duration::from_secs(600),
+            };
+            *guard = Some(Arc::new(expiring));
+        }
+
+        let cert_after = ca.cert_for_app("agents/worker:v1").unwrap();
+        let ca_der_after = ca.ca_cert_der();
+
+        assert_ne!(
+            ca_der_before, ca_der_after,
+            "CA must rotate within 24h of expiry"
+        );
+        assert_ne!(
+            cert_before.x5t_s256, cert_after.x5t_s256,
+            "leaf cache must be invalidated on CA rotation"
+        );
+
+        let mut roots = RootCertStore::empty();
+        roots.add(CertificateDer::from(ca_der_after)).unwrap();
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let verifier = WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider)
+            .build()
+            .unwrap();
+        verifier
+            .verify_client_cert(
+                &CertificateDer::from(cert_after.leaf_der),
+                &[],
+                UnixTime::now(),
+            )
+            .expect("post-rotation leaf must validate against rotated CA");
     }
 }

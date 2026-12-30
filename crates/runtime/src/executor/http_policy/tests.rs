@@ -941,6 +941,7 @@ async fn outbound_mtls_presents_host_managed_client_cert_only_to_allowed_hosts()
     for (allowed_hosts, should_succeed) in [
         (vec!["allowed.test".to_string()], true),
         (vec!["other.test".to_string()], false),
+        (vec![], false),
     ] {
         let seen_client_cert = Arc::new(AtomicBool::new(false));
         let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());

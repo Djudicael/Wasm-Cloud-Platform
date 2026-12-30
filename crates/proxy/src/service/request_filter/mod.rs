@@ -42,6 +42,13 @@ pub(super) async fn request_filter(
         }
     }
 
+    // Reject HTTP CONNECT tunneling attempts on the reverse-proxy edge.
+    if session.req_header().method == http::Method::CONNECT {
+        tracing::warn!("rejecting HTTP CONNECT method on reverse-proxy edge");
+        session.respond_error(405).await?;
+        return Ok(true);
+    }
+
     // Fail-closed anti-spoofing: strip any caller-supplied client certificate
     // headers immediately before routing or gateway auth evaluates the request.
     {
@@ -53,13 +60,41 @@ pub(super) async fn request_filter(
         req.remove_header(&proxy.mtls_forwarding.verify_header_name);
     }
 
-    let host = session
-        .req_header()
-        .headers
-        .get("host")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .to_string();
+    // RFC 9112 §3.2 / RFC 9113 §8.3.1: reject duplicate Host headers or
+    // mismatched Host vs URI :authority to prevent request-routing smuggling.
+    let mut host_values = session.req_header().headers.get_all("host").iter();
+    let host = match host_values.next() {
+        Some(first) => {
+            if host_values.next().is_some() {
+                tracing::warn!("rejecting request with duplicate Host headers");
+                session.respond_error(400).await?;
+                return Ok(true);
+            }
+            match first.to_str() {
+                Ok(s) => s.to_string(),
+                Err(_) => {
+                    tracing::warn!("rejecting request with non-ASCII Host header");
+                    session.respond_error(400).await?;
+                    return Ok(true);
+                }
+            }
+        }
+        None => String::new(),
+    };
+    if !host.is_empty() {
+        if let Some(authority) = session.req_header().uri.authority() {
+            if !host.eq_ignore_ascii_case(authority.as_str()) {
+                tracing::warn!(
+                    host,
+                    authority = authority.as_str(),
+                    "rejecting request with mismatched Host and URI authority"
+                );
+                session.respond_error(400).await?;
+                return Ok(true);
+            }
+        }
+    }
+
     let normalized_host = super::extract_request_host(session);
     let raw_path = session.req_header().uri.path();
     let path = match normalize_request_path(raw_path) {
@@ -73,7 +108,23 @@ pub(super) async fn request_filter(
     ctx.normalized_path = Some(path.clone());
 
     if path == "/_platform/health" {
-        return Ok(false);
+        let (status, body): (u16, &'static [u8]) = if proxy.backpressure.is_accepting() {
+            (200, b"ok")
+        } else {
+            (503, b"draining")
+        };
+        let mut resp = pingora::http::ResponseHeader::build(status, None).map_err(|e| {
+            pingora_core::Error::because(
+                pingora_core::ErrorType::InternalError,
+                "health response build",
+                e,
+            )
+        })?;
+        let _ = resp.insert_header("Content-Type", "text/plain; charset=utf-8");
+        let _ = resp.insert_header("Content-Length", body.len().to_string());
+        session.write_response_header(Box::new(resp), false).await?;
+        session.write_response_body(Some(body.into()), true).await?;
+        return Ok(true);
     }
     if normalized_host.is_empty() {
         tracing::warn!(path, "rejecting request without Host or :authority");

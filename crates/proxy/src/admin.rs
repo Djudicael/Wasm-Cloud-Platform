@@ -62,12 +62,12 @@ async fn auth_middleware(
         return next.run(request).await;
     }
 
-    // Extract and validate Bearer token
-    // Use constant-time comparison to prevent timing attacks
+    // Extract and validate Bearer token (RFC 7235 case-insensitive scheme)
+    // using constant-time comparison to prevent timing attacks.
     let authorized = headers
         .get("Authorization")
         .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
+        .and_then(common::auth::extract_bearer_token)
         .map(|token| common::crypto::constant_time_eq(token.as_bytes(), expected_token.as_bytes()))
         .unwrap_or(false);
 
@@ -145,6 +145,15 @@ mod tests {
             .unwrap();
         let resp = app.oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
+
+        let app_lower = test_router(Some("secret123".to_string()));
+        let req_lower = Request::builder()
+            .uri("/upstreams")
+            .header("Authorization", "bearer secret123")
+            .body(Body::empty())
+            .unwrap();
+        let resp_lower = app_lower.oneshot(req_lower).await.unwrap();
+        assert_eq!(resp_lower.status(), StatusCode::OK);
     }
 
     #[tokio::test]

@@ -80,6 +80,27 @@ pub fn configure_async_request_store<T>(
     Ok(())
 }
 
+/// Configure a scheduled-trigger async store whose wall-clock epoch deadline
+/// tracks the validated `ScheduleTrigger::timeout` duration directly (which
+/// may be shorter than 1 s in tests or longer than the HTTP request ceiling).
+pub fn configure_async_trigger_store<T>(
+    store: &mut Store<T>,
+    fuel: FuelQuota,
+    deadline: std::time::Duration,
+) -> Result<(), PlatformError> {
+    let ticks = u64::try_from(deadline.as_millis())
+        .unwrap_or(u64::MAX)
+        .div_ceil(10)
+        .max(1);
+    configure_fuel(store, fuel)?;
+    store.epoch_deadline_trap();
+    store.set_epoch_deadline(ticks);
+    store
+        .fuel_async_yield_interval(Some(ASYNC_FUEL_YIELD_INTERVAL))
+        .map_err(|e| PlatformError::runtime(format!("fuel async yield error: {e}")))?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod request_budget_tests {
     use super::*;

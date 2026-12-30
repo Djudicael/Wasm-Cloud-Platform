@@ -49,15 +49,22 @@ pub fn format_rfc9440_client_cert(der: &[u8]) -> Option<String> {
     Some(format!(":{}:", STANDARD.encode(der)))
 }
 
-/// Parse an RFC 9440 Structured Fields Byte Sequence (`:<base64>:`) into raw DER bytes.
+/// Parse an RFC 9440 Structured Fields Byte Sequence (`:<base64>:` with
+/// optional SF parameters `;key=val`) into raw DER bytes.
 pub fn parse_rfc9440_client_cert(header_value: &str) -> Result<Vec<u8>, String> {
     let trimmed = header_value.trim();
-    let inner = trimmed
-        .strip_prefix(':')
-        .and_then(|s| s.strip_suffix(':'))
-        .ok_or_else(|| {
-            "Client-Cert header must be an RFC 9440 byte sequence (:<base64>:)".to_string()
-        })?;
+    let rest = trimmed.strip_prefix(':').ok_or_else(|| {
+        "Client-Cert header must be an RFC 9440 byte sequence (:<base64>:)".to_string()
+    })?;
+    let (inner, trailing) = rest.split_once(':').ok_or_else(|| {
+        "Client-Cert header must be an RFC 9440 byte sequence (:<base64>:)".to_string()
+    })?;
+    let trailing = trailing.trim();
+    if !trailing.is_empty() && !trailing.starts_with(';') {
+        return Err(
+            "Client-Cert header has invalid trailing data after RFC 9440 byte sequence".to_string(),
+        );
+    }
     let der = STANDARD
         .decode(inner)
         .map_err(|e| format!("invalid base64 in Client-Cert header: {e}"))?;
@@ -891,6 +898,13 @@ pub(crate) mod tests {
         assert!(header.starts_with(':') && header.ends_with(':'));
         let decoded = parse_rfc9440_client_cert(header).unwrap();
         assert_eq!(decoded, client.cert_der);
+        // RFC 9440 / RFC 8941 optional structured-field parameters after closing ':'.
+        let with_params = format!("{header};sf-param=1");
+        assert_eq!(
+            parse_rfc9440_client_cert(&with_params).unwrap(),
+            client.cert_der
+        );
+        assert!(parse_rfc9440_client_cert(&format!("{header}garbage")).is_err());
 
         // RFC 8705 §3 x5t#S256 must match base64url_nopad(SHA-256(DER)).
         let expected_thumbprint = URL_SAFE_NO_PAD.encode(Sha256::digest(&client.cert_der));

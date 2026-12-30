@@ -141,6 +141,10 @@ jobs:
         run: cargo test -p proxy --tests
         timeout-minutes: 10
 
+      - name: Run CLI policy integration tests
+        run: cargo test -p ctl --test policy_explain
+        timeout-minutes: 5
+
       - name: Run supervisor integration tests
         run: cargo test -p supervisor --tests
         timeout-minutes: 10
