@@ -26,6 +26,26 @@ For a private NATS PKI, configure `--nats-ca-cert`,
 be supplied together. `--nats-creds` remains available for NATS user/account
 credentials and can be combined with mutual TLS.
 
+When the cluster enforces NATS control-plane HMAC-SHA256 envelope signing
+(required in production nodes via `nats.auth_hmac_key_env`), pass
+`--nats-auth-hmac-key-env <ENV_VAR_NAME>` (or `WASM_CTL_NATS_AUTH_HMAC_KEY_ENV`)
+pointing to an environment variable containing the 64-hex-character shared key.
+
+### Global Flags
+
+| Flag | Environment variable | Default | Purpose |
+|------|----------------------|---------|---------|
+| `--nats-url` | `WASM_CTL_NATS_URL` | `nats://127.0.0.1:4222` | NATS control-plane endpoint |
+| `--node-api` | `WASM_CTL_NODE_API` | `http://127.0.0.1:9090` | Node Admin API base URL |
+| `--deploy-api` | `WASM_CTL_DEPLOY_API` | — | Dedicated `wasm-deploy-ingress` URL for remote deploys and artifact credentials |
+| `--auth-token` | `WASM_CTL_AUTH_TOKEN` | `~/.wasm-ctl/config.toml` | Bearer token for Admin API / deploy ingress |
+| `--ca-cert` | `WASM_CTL_CA_CERT` | — | PEM CA bundle trusted for private-PKI HTTPS endpoints |
+| `--nats-creds` | `WASM_CTL_NATS_CREDS` | — | NATS user credentials file |
+| `--nats-ca-cert` | `WASM_CTL_NATS_CA_CERT` | — | NATS server CA PEM |
+| `--nats-client-cert` | `WASM_CTL_NATS_CLIENT_CERT` | — | NATS mTLS client certificate PEM |
+| `--nats-client-key` | `WASM_CTL_NATS_CLIENT_KEY` | — | NATS mTLS client key PEM |
+| `--nats-auth-hmac-key-env` | `WASM_CTL_NATS_AUTH_HMAC_KEY_ENV` | — | Env var name holding the 32-byte (64-hex) NATS envelope HMAC key |
+
 ### Commands
 
 | Command | Description |
@@ -34,19 +54,59 @@ credentials and can be combined with mutual TLS.
 | `remove` | Remove a deployed application |
 | `list` | List deployed applications |
 | `instances` | Show running instances across the cluster |
-| `routes` | Add or remove host routes; `list` currently redirects operators to `status` |
-| `secrets` | Manage application secrets |
-| `app` | Application-level operations |
+| `routes` | Add or remove host and path-prefix routes (`--path-prefix`, `--strip-prefix`); `list` redirects operators to `status` |
+| `secrets` | Manage application secrets and deploy-ingress artifact credentials |
+| `app` | Application-level operations (`list`, `manifest`) |
 | `logs` | Stream application logs |
-| `logging` | Configure logging levels |
+| `logging` | Configure logging levels and sampling rates |
 | `status` | Platform status overview |
-| `platform` | Platform information |
-| `gc` | Trigger garbage collection |
-| `node` | Node management operations |
-| `cluster` | Cluster-wide operations |
-| `billing` | Billing and usage information |
-| `policy` | Policy management |
-| `gateway` | Gateway configuration |
+| `platform` | Platform binary management and rolling upgrades |
+| `gc` | Inspect/update GC config (`/admin/config`), force GC (`/admin/gc/force`), and check disk usage (`/status`) |
+| `node` | Node management operations (`health`, `startup`, `liveness`, `readiness`, `rebuild`, `drain`, `ebpf-status`, `ebpf-config`, `config`) |
+| `cluster` | Cluster-wide health overview (bounded ephemeral fetch over the `HEALTH` JetStream stream) |
+| `billing` | Local `redb` billing reports, per-node hash-chain verification (`verify`), record listing, and export |
+| `policy` | Policy management (`explain` via `/admin/policy/explain`, `policy`, `policy-violations`, `policy-profiles`) |
+| `gateway` | Gateway configuration (`set-auth`, `set-cors`, `set-rate-limit`, `set-circuit-breaker`, `set-mtls`, `show`, `reset`) |
+
+### Routes & Multi-Prefix Bindings
+
+`wasm-ctl routes` supports both host-level and multi-prefix routes on the same
+host, using namespaced or default `AppId` values. Nodes persist routes under a
+composite `(host, normalized_path_prefix)` key with strictly monotonic
+millisecond timestamps so rapid multi-prefix updates on the same host never
+collide or trigger stale rejections:
+
+```bash
+# Bind multiple path prefixes on the same host
+wasm-ctl routes add --host app.example.com --app product/api:v1 --path-prefix /api/v1
+wasm-ctl routes add --host app.example.com --app product/chat:v1 --path-prefix /
+
+# Strip the matched prefix before forwarding upstream
+wasm-ctl routes add --host app.example.com --app product/admin:v1 --path-prefix /admin --strip-prefix
+
+# Remove a single prefix without affecting other prefixes on the same host
+wasm-ctl routes remove --host app.example.com --path-prefix /admin
+
+# Omit --path-prefix to remove all routes for that host
+wasm-ctl routes remove --host app.example.com
+```
+
+### Gateway Subcommands
+
+All mutating `wasm-ctl gateway set-*` commands fetch the existing
+`GatewayRouteConfig` from `GET /admin/gateway/{*app_id}` before publishing the
+update, preserving unrelated fields (`auth`, `mtls`, `cors`, `rate_limit`,
+`circuit_breaker`, `endpoints`) and failing closed on non-404 HTTP errors:
+
+```bash
+wasm-ctl gateway set-auth api-users:v2 --policy roles --roles admin,user --client-id api-users
+wasm-ctl gateway set-cors api-users:v2 --origins "https://app.example.com" --credentials --max-age 3600
+wasm-ctl gateway set-rate-limit api-users:v2 --rps 500 --burst 100 --distributed
+wasm-ctl gateway set-circuit-breaker api-users:v2 --failure-threshold 5 --reset-timeout 30
+wasm-ctl gateway set-mtls agents/oidc-hub:v1 --mtls present --forward-workload-mtls
+wasm-ctl gateway show agents/oidc-hub:v1
+wasm-ctl gateway reset agents/oidc-hub:v1
+```
 
 ### Remote deploys
 
@@ -190,7 +250,7 @@ This crate produces the `wasm-ctl` binary. It is not intended to be used as a li
 ### Command boundaries
 
 - `instances` reports the cluster-wide list and has no `--app` or `--health` filter.
-- `routes` supports host-level `add` and `remove`. Path-prefix bindings belong in `[[gateway.routes]]` in a deployment manifest.
+- `routes` supports both host-level and `--path-prefix` / `--strip-prefix` `add` and targeted `--path-prefix` `remove`; declarative bindings are also supported via `[[gateway.routes]]` in deployment manifests.
 - `secrets` supports `set`, `set-artifact-credential`, and `delete`; it intentionally does not list secret values.
 - The proxy understands API-key records, but `wasm-ctl gateway` has no API-key lifecycle subcommand.
 

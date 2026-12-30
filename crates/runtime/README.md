@@ -235,7 +235,7 @@ run the explicit integration test:
 
 The P2 linker releases the owned `request-options` handle after delegating to
 Wasmtime's HTTP handler (originally added for Wasmtime 48.0.1 and kept on the
-current pinned Wasmtime 51.0.1 runtime so consumed options handles never leak
+current pinned Wasmtime 52.0.1 runtime so consumed options handles never leak
 resource-table slots).
 The filesystem `max_open_fds` resource-table ceiling remains unchanged. The
 guest regression performs 128 consecutive requests with fresh timeout options

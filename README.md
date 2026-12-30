@@ -14,7 +14,7 @@ This project targets Linux production environments. Windows is not a production 
 ## Core platform goals
 
 - **Low cold-start latency** via AOT-compiled Wasm artifacts and runtime caching
-- **WASI Preview 2 & Preview 3 runtime** (`wasmtime 51.0.1`, `wasm32-wasip2` and `wasm32-wasip3` components, async `wasi:http`/`wasi:sockets`, and `wasi-pg-client` PQ TLS)
+- **WASI Preview 2 & Preview 3 runtime** (`wasmtime 52.0.1`, `wasm32-wasip2` and `wasm32-wasip3` components, async `wasi:http`/`wasi:sockets`, and `wasi-pg-client` PQ TLS)
 - **Post-Quantum Hybrid TLS** (`X25519MLKEM768`) enabled by default across platform TLS paths via `rustls` + `aws-lc-rs` (`prefer-post-quantum`)
 - **Fuel-based CPU accounting** for deterministic multi-tenant fairness
 - **Shared-nothing node architecture** with local `redb` persistence
@@ -41,7 +41,7 @@ flowchart LR
     NATS --> Node["wasm-node (--features ebpf)"]
     Client["External Client"] -->|PQC Hybrid TLS X25519MLKEM768| Proxy["Pingora Proxy & API Gateway"]
     Proxy --> Node
-    Node --> Wasm["Wasmtime 51 (WASI P2 / P3)"]
+    Node --> Wasm["Wasmtime 52 (WASI P2 / P3)"]
     Node --> Mesh["Node-local Internal Gateway (.internal)"]
     Node --> EBPF["7 eBPF ELF Objects (ebpf/)"]
 ```
@@ -150,6 +150,7 @@ The index routes to one operator guide per level, so each audience gets a concre
 | Guide | Description |
 |-------|-------------|
 | [`docs/gateway/oidc-setup.md`](docs/gateway/oidc-setup.md) | Configuring OIDC providers (Keycloak, etc.) |
+| [`docs/gateway/mtls-setup.md`](docs/gateway/mtls-setup.md) | Mutual TLS termination (RFC 8705 / RFC 9440), SPIFFE mesh certs, outbound mTLS |
 | [`docs/gateway/cors-examples.md`](docs/gateway/cors-examples.md) | CORS configuration examples |
 | [`docs/gateway/circuit-breaker-tuning.md`](docs/gateway/circuit-breaker-tuning.md) | Tuning circuit breaker thresholds |
 
@@ -223,7 +224,9 @@ Selected parameters can be changed at runtime without restarting the node:
 - Health check interval and idle timeout
 - Log level
 
-Non-reloadable parameters (require restart): NATS URL, proxy ports, TLS certs, port range, database path, node ID, key source.
+Non-reloadable parameters (require restart): NATS URL, proxy ports, server TLS certs, port range, database path, node ID, key source.
+
+Sending `SIGHUP` to `wasm-node` reloads admin auth tokens, artifact peer tokens, and mTLS client CA bundles (`client_ca_cert` / `mtls_client_ca_cert`) live while enforcing production auth invariants fail-closed.
 
 See `INFRA_IMPL/32_CONFIGURATION_MANAGEMENT.md` for the full specification.
 
@@ -233,10 +236,12 @@ The platform includes a Pingora-based API Gateway. Operators can configure authe
 
 ### Gateway Features
 
-- **JWT/OIDC Authentication** — Validate JWTs from Keycloak or any OIDC-compliant IdP
+- **HTTP/2 ALPN (`h2` + `http/1.1`) & Post-Quantum TLS** — Edge HTTPS listeners negotiate HTTP/2 or HTTP/1.1 over `rustls` + `aws-lc-rs`, with strict `Host`/`:authority` validation and `/_platform/health` data-plane readiness
+- **JWT/OIDC Authentication** — Validate asymmetric JWTs (`RS*`/`PS*`/`ES256`/`ES384`/`EdDSA`) from Keycloak or any OIDC-compliant IdP, with RFC 8705 §3 `cnf["x5t#S256"]` certificate-bound token verification
+- **Mutual TLS (RFC 8705 / RFC 9440)** — Dedicated edge `mtls_port`, `Client-Cert` / `X-Ssl-Client-Verify` anti-spoofing, rotating host-managed SPIFFE internal workload certificates, and host-managed outbound mTLS
 - **Role-based Authorization** — Check realm and client roles from JWT claims
 - **Distributed Rate Limiting** — Share rate-limit counters across nodes via NATS KV
-- **CORS** — Per-route CORS policies with preflight handling
+- **CORS** — Per-route CORS policies with preflight handling, `Vary: Origin`, and fail-closed credential checks
 - **Circuit Breaker** — Per-app circuit breaker with Closed → Open → HalfOpen states
 - **Request Transformation** — Header injection, removal, path rewriting, query param stripping
 - **Gateway Metrics** — Prometheus metrics for auth, rate limiting, circuit breaker, CORS
@@ -260,18 +265,24 @@ wasm-ctl deploy \
   --gateway-cors-origins "https://app.example.com" \
   --gateway-rps 500
 
-# Set gateway config via CLI
+# Add host or path-prefix routes (multiple prefixes on the same host are supported)
+wasm-ctl routes add --host api.example.com --app production/api-users:v2 --path-prefix /api/v2
+wasm-ctl routes remove --host api.example.com --path-prefix /api/v2
+
+# Set gateway config via CLI (set-* commands read-modify-write and preserve unrelated fields)
 wasm-ctl gateway set-auth api-users:v2 --policy roles --roles admin,user
 wasm-ctl gateway set-cors api-users:v2 --origins "https://app.example.com" --credentials
 wasm-ctl gateway set-rate-limit api-users:v2 --rps 500 --burst 100 --distributed
+wasm-ctl gateway set-circuit-breaker api-users:v2 --failure-threshold 5 --reset-timeout 30
+wasm-ctl gateway set-mtls api-users:v2 --mtls verified --forward-workload-mtls
 wasm-ctl gateway show api-users:v2
 wasm-ctl gateway reset api-users:v2
 
-# Admin API endpoints
-GET  /admin/gateway              # List all gateway configs
-GET  /admin/gateway/{app_id}     # Get config for an app
-POST /admin/gateway/{app_id}     # Set config for an app
-DELETE /admin/gateway/{app_id}   # Remove config for an app
+# Admin API endpoints (namespaced app IDs like production/api-users:v2 are supported)
+GET  /admin/gateway                # List all gateway configs
+GET  /admin/gateway/{*app_id}      # Get config for an app
+POST /admin/gateway/{*app_id}      # Set config for an app
+DELETE /admin/gateway/{*app_id}    # Remove config for an app
 ```
 
 ### Deploy Manifest Format
@@ -381,7 +392,7 @@ See `INFRA_IMPL/39_API_GATEWAY.md` for the full specification.
 │   ├── metrics/              # Prometheus metrics and OpenTelemetry export
 │   ├── node/                 # Node daemon entrypoint (wasm-node)
 │   ├── proxy/                # Pingora HTTP/PQC-TLS proxy + API Gateway
-│   ├── runtime/              # Wasmtime 51 WASI P2/P3 host, policy enforcement, virtual DNS
+│   ├── runtime/              # Wasmtime 52 WASI P2/P3 host, policy enforcement, virtual DNS
 │   ├── secrets/              # Envelope encryption, bootstrap crypto, KMS/Vault providers
 │   ├── storage/              # redb persistence layer and artifact server
 │   ├── supervisor/           # Instance lifecycle management and policy gate

@@ -83,13 +83,13 @@ Or set via environment variables:
 | `issuer_url` | — | OIDC issuer URL (required) |
 | `audience` | — | Expected `aud` claim in JWT (required) |
 | `jwks_url` | — | Optional private JWKS endpoint override (split-horizon deployments) |
-| `ca_cert` | — | Optional PEM CA bundle trusted when fetching OIDC discovery/JWKS over HTTPS from a private-PKI IdP |
+| `ca_cert` | — | Optional PEM CA bundle trusted when fetching OIDC discovery/JWKS over HTTPS from a private-PKI IdP (validated fail-closed at node startup) |
 | `jwks_refresh_secs` | 3600 | How often to refresh the signing key cache |
 | `clock_skew_secs` | 30 | Tolerance for clock differences between nodes |
 
 ## Step 7: Verify JWKS Endpoint
 
-The platform fetches signing keys from the OIDC issuer's JWKS endpoint using a bounded, no-redirect HTTPS client (non-loopback `http://` URLs are rejected). Unknown-`kid` JWKS refreshes are single-flight and rate-limited, `nbf` claims and non-empty `sub` claims are enforced, and incoming request paths are normalized (RFC 3986) before route, endpoint-rule, and scope matching:
+The platform fetches signing keys from the OIDC issuer's JWKS endpoint using a bounded, no-redirect HTTPS client (non-loopback `http://` URLs are rejected; JWKS payloads are capped at 256 KiB and 64 keys). Unknown-`kid` JWKS refreshes are single-flight and rate-limited, `nbf` claims and non-empty `sub` claims are enforced, `logout+jwt` tokens are rejected fail-closed, and incoming request paths are normalized (RFC 3986) before route, endpoint-rule, and scope matching:
 
 ```bash
 curl https://keycloak.example.com/realms/my-realm/protocol/openid-connect/certs

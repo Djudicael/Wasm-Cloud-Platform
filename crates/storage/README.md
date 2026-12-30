@@ -155,6 +155,12 @@ Exposes metrics including:
 - Billing queries scan and deserialize the billing table. Retention and query cost must be monitored as the table grows.
 - `artifact_exists()` checks the stored key without copying artifact bytes. App and tenant billing queries deserialize rows as they scan and retain only matching records.
 
+### Storage compaction, routes, and AOT cache integrity
+
+- `Store::open()` configures a 64 MiB `redb` cache and performs startup compaction when the database file is at least 8 MiB, while wiring GC metrics into Prometheus.
+- Routes are persisted under composite `{host}|{normalized_path_prefix}` keys (with transparent legacy bare-host key migration on read/write/delete) and strictly monotonic millisecond `updated_at` timestamps, supporting multiple path prefixes on the same host and targeted `delete_route_prefix()` removal without affecting sibling prefixes.
+- Compiled `.cwasm` AOT cache entries are authenticated with a persistent HMAC key derived from the node KEK so restarts reuse valid AOT caches instead of recompiling all applications.
+
 ### Schema behavior
 
 Schema version 8 is current. Opening a database written by a newer binary returns a storage error; it no longer panics. Supported older schemas are backed up and migrated sequentially during `Store::open()`.

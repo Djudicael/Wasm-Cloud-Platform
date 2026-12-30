@@ -200,7 +200,8 @@ For allowed requests, the gateway adds these headers:
 
 | Header | Value |
 |--------|-------|
-| `Access-Control-Allow-Origin` | Matched origin (or `*`) |
+| `Access-Control-Allow-Origin` | Matched origin (or `*` when `allow_credentials = false`) |
+| `Vary` | `Origin` (and `Access-Control-Request-Method, Access-Control-Request-Headers` on preflight) whenever a specific origin is emitted |
 | `Access-Control-Allow-Methods` | Comma-separated methods |
 | `Access-Control-Allow-Headers` | Comma-separated headers |
 | `Access-Control-Allow-Credentials` | `true` (if configured) |

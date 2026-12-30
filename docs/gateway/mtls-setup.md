@@ -24,7 +24,7 @@ The implementation is strictly IdP-agnostic and interoperates with any standards
 
 ## 1. Edge mTLS Termination (`[proxy]`)
 
-RFC 8705 §5 recommends a **dedicated mTLS listener** (`mtls_port`) separate from the primary browser-facing `https_port` (`mtls_endpoint_aliases`), so browsers visiting normal HTTPS routes never receive client-certificate selection prompts. Both listeners share the same `HostRouter` and API Gateway configuration.
+RFC 8705 §5 recommends a **dedicated mTLS listener** (`mtls_port`) separate from the primary browser-facing `https_port` (`mtls_endpoint_aliases`), so browsers visiting normal HTTPS routes never receive client-certificate selection prompts. Both listeners share the same `HostRouter` and API Gateway configuration, negotiate **HTTP/2 (`h2`) or HTTP/1.1 (`http/1.1`) via ALPN** over `rustls` + `aws-lc-rs`, enforce strict `Host`/`:authority` validation, reject `CONNECT` with `405`, and re-verify `PeerClientCert` `notAfter` expiry on every request over long-lived HTTP/2 connections.
 
 ```toml
 [proxy]
@@ -57,9 +57,9 @@ workload_trust_domain = "cluster.local"
 | `required` (default on `mtls_port`) | Yes | Client certificate chaining to CA is mandatory (`tls_client_auth`) | `SUCCESS` |
 | `optional_unverified` | Optional | Validates DER structure (≤ 16 KiB), `notBefore..notAfter`, and mandatory TLS `CertificateVerify` Proof-of-Possession; allows self-signed (`self_signed_tls_client_auth`) | `SUCCESS` if CA-verified, `NONE` otherwise |
 
-### Live CA Bundle Rotation (`SIGHUP`)
+### Live CA Bundle & Auth Rotation (`SIGHUP`)
 
-Sending `SIGHUP` to `wasm-node` reloads `client_ca_cert` / `mtls_client_ca_cert` atomically on live listeners via `MtlsCaReloader` without restarting or dropping connections. If the updated PEM file is invalid, the active verifier is preserved and an error is logged.
+Sending `SIGHUP` to `wasm-node` reloads `client_ca_cert` / `mtls_client_ca_cert` atomically on live listeners via `MtlsCaReloader` without restarting or dropping connections, and reloads admin auth tokens and artifact peer tokens from the config file while enforcing production invariants (`auth.enabled`, `auth.require_tls`, strong 64-hex tokens) fail-closed. If an updated PEM file or config is invalid, the active verifier and auth state are preserved and an error is logged.
 
 ---
 
@@ -111,7 +111,7 @@ wasm-ctl gateway set-mtls agents/sm-api:v1 --mtls verified --forward-workload-mt
 
 ## 3. Node-Local Internal Mesh Workload X.509 Identity
 
-For same-node WASI → WASI traffic over `<app>.<namespace>.internal:9080` (`InternalGateway`), the host lazily initializes an ephemeral ECDSA P-256 internal CA (`WorkloadCertAuthority`) and mints cached 24-hour X.509 v3 certificates carrying a canonical SPIFFE URI SAN:
+For same-node WASI → WASI traffic over `<app>.<namespace>.internal:9080` (`InternalGateway`), the host lazily initializes an ephemeral ECDSA P-256 internal CA (`WorkloadCertAuthority`, automatically rotated on a 7-day CA lifetime) and mints cached 24-hour X.509 v3 certificates carrying a canonical SPIFFE URI SAN:
 
 ```text
 spiffe://<workload_trust_domain>/ns/<namespace>/app/<name>:<version>
@@ -167,9 +167,9 @@ server_ca_secret = "EXT_MTLS_CA_PEM"         # optional private server CA
 allowed_hosts = ["mtls.external-idp.example"] # client cert presented ONLY to these hosts
 ```
 
-- `Supervisor` resolves these secrets strictly on the host at instance spawn and attaches a `rustls::ClientConfig` to the runtime `PolicyHttpHooks`.
+- `Supervisor` resolves these secrets strictly on the host at instance spawn and attaches a `rustls::ClientConfig` (negotiating ALPN `h2` / `http/1.1`) to the runtime `PolicyHttpHooks`.
 - These secrets are **not** added to guest WASI environment variables unless explicitly listed in `secret_keys` (which operators should never do for private keys).
-- Requests to HTTPS hosts outside `allowed_hosts` use standard TLS without client authentication.
+- `allowed_hosts` fails closed when empty; requests to HTTPS hosts outside `allowed_hosts` use standard TLS without client authentication.
 
 ---
 

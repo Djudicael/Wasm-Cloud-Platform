@@ -603,12 +603,13 @@ The platform exposes multiple health endpoints for orchestrators and load balanc
 
 ### Endpoints
 
-| Endpoint | Purpose | Checks |
-|----------|---------|--------|
-| `GET /livez` | Startup probe | Node startup has completed |
-| `GET /readyz` | Readiness probe | All dependencies healthy |
-| `GET /healthz` | Liveness probe | Node process is running |
-| `GET /status` | Full status | Detailed health report with dependencies |
+| Endpoint | Listener | Purpose | Checks |
+|----------|----------|---------|--------|
+| `GET /livez` | Admin (`9090`) | Startup probe | Node startup has completed |
+| `GET /readyz` | Admin (`9090`) | Readiness probe | All dependencies healthy |
+| `GET /healthz` | Admin (`9090`) | Liveness probe | Node process is running |
+| `GET /status` | Admin (`9090`) | Full status | Detailed health report with dependencies |
+| `GET /_platform/health` | Proxy (`8080`/`8443`) | Data-plane LB probe | Returns `200` when accepting traffic, `503` when draining or under backpressure |
 
 When backpressure is active, `/readyz` and its `/health` alias return 503 with
 the backpressure dependency without first probing disk/database dependencies.

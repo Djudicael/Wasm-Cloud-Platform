@@ -19,7 +19,7 @@ The proxy crate serves as the front-door to the Wasm Cloud Platform. It handles 
 - **DNS webhooks** — notify external DNS providers of instance changes
 - **Admin API** — internal management endpoints with their own rate limiting
 - **Prometheus metrics** — request counters, latency histograms, error rates
-- **TLS** — TLS termination for HTTPS listeners
+- **TLS & HTTP/2 ALPN** — Post-Quantum hybrid TLS (`X25519MLKEM768`) termination on `https_port` and dedicated `mtls_port`, negotiating HTTP/2 (`h2`) or HTTP/1.1 (`http/1.1`), rejecting `CONNECT` (`405`), exposing `/_platform/health`, and enforcing RFC 8705/9440 mTLS with per-request `notAfter` checks on long-lived connections
 
 ## Architecture
 
@@ -132,7 +132,7 @@ The configured body limit currently relies on `Content-Length`. An upstream load
 
 ### CORS
 
-When credentials are enabled with a wildcard origin, the proxy echoes the validated request origin instead of returning the invalid `Access-Control-Allow-Origin: *` combination. Restrict `allowed_origins` rather than using a wildcard for sensitive routes.
+`allow_credentials = true` combined with wildcard `"*"` is rejected fail-closed — the proxy never reflects an arbitrary `Origin` with credentials, and emits `Vary: Origin` (plus preflight `Vary` headers) whenever a specific origin is returned. Restrict `allowed_origins` explicitly for credentialed routes.
 
 ### Internal identity
 

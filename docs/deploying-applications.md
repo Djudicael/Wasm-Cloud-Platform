@@ -432,18 +432,45 @@ Runtime app secrets stay separate. CI should not send plaintext `DATABASE_URL`, 
 ### Add a public route
 
 ```bash
-# Route external traffic to the app
+# Route external traffic to the app (default path prefix "/")
 wasm-ctl routes add \
   --host api.example.com \
   --app hello-api:v1
+
+# Bind multiple path prefixes on the same host (including namespaced AppIds)
+wasm-ctl routes add \
+  --host app.example.com \
+  --app product/app-api:v1 \
+  --path-prefix /api/v1
+
+wasm-ctl routes add \
+  --host app.example.com \
+  --app product/chat:v1 \
+  --path-prefix /
+
+# Optional prefix stripping before forwarding upstream
+wasm-ctl routes add \
+  --host app.example.com \
+  --app product/admin:v1 \
+  --path-prefix /admin \
+  --strip-prefix
+
+# Remove a single prefix without affecting other prefixes on the same host
+wasm-ctl routes remove --host app.example.com --path-prefix /admin
+
+# Omit --path-prefix to remove all routes for that host
+wasm-ctl routes remove --host app.example.com
 
 # The app is now reachable at:
 curl http://api.example.com/
 # → Hello from Wasm!
 ```
 
-This is still useful for manual operations, but manifest deploys can now create
-the public route bindings automatically.
+This is still useful for manual operations, and manifest deploys can also create
+the public route bindings automatically. Routes are persisted per composite
+`(host, normalized_path_prefix)` key with strictly monotonic millisecond
+timestamps, so rapid multi-prefix updates on the same host never collide or get
+rejected as stale.
 
 ---
 
@@ -637,7 +664,11 @@ Route declarations are validated during deploy:
 
 - host must be non-empty
 - duplicate `host + path_prefix` entries in one manifest are rejected
-- path prefixes are normalized so `v1` becomes `/v1`
+- path prefixes are normalized so `v1` and `/v1/` resolve canonically to `/v1`
+- each `(host, path_prefix)` route is persisted under its own composite storage
+  key with a strictly monotonic millisecond timestamp, so multiple prefixes on
+  the same host survive node restarts and undeploying one app removes only the
+  prefixes targeting that app
 
 ### Manifest overrides
 
@@ -1059,12 +1090,14 @@ supervisor substitutes the assigned instance port at spawn time.
 
 Both P2 `wasi:http/incoming-handler` and P3 async `wasi:http/handler` services
 can be hosted. The latter use the pinned Wasmtime experimental P3 ABI, while
-still compiling with Rust's `wasm32-wasip2` target. P3 preserves the same outgoing
-HTTP policy transport and dedicated identity thread. Its request/response
-bodies are bounded at 16 MiB and the complete handler/body execution at 30 seconds
-by default, or the explicitly configured per-application request budget below.
-Responses are buffered, so indefinite streaming is not supported. P3 native
-schedule triggers are rejected; existing P2 schedule applications keep working.
+still compiling with Rust's `wasm32-wasip2` or `wasm32-wasip3` target. P3
+preserves the same outgoing HTTP policy transport and dedicated identity thread.
+Its request/response bodies are bounded at 16 MiB and the complete handler/body
+execution at 30 seconds by default, or the explicitly configured per-application
+request budget below. Responses are buffered, so indefinite streaming is not
+supported. Both P2 and P3 components support native `[[triggers]]` schedule
+invocations; P3 scheduled ticks reuse the component's warm instance pool when
+healthy and recycle the slot after a trap or execution failure.
 
 P3 raw networking currently supports outbound TCP with the same destination,
 supervisor, connection-slot and byte-quota controls. Connect is bounded at
