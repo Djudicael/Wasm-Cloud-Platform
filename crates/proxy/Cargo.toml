@@ -1,7 +1,7 @@
 
 [package]
 name = "proxy"
-version = "0.1.9"
+version = "0.1.10"
 license.workspace = true
 edition = "2021"
 
@@ -13,16 +13,16 @@ tokio = { workspace = true }
 tracing = { workspace = true }
 tracing-opentelemetry = "0.34.0"
 opentelemetry = { version = "0.33.1", features = ["trace"] }
-common = { version = "0.1.9", path = "../common" }
+common = { version = "0.1.10", path = "../common" }
 async-trait = "0.1.92"
 futures = "0.3.34"
 axum.workspace = true
 serde_json.workspace = true
-storage = { version = "0.1.9", path = "../storage" }
+storage = { version = "0.1.10", path = "../storage" }
 prometheus = { workspace = true }
 reqwest = { workspace = true }
 serde = { workspace = true }
-messaging = { version = "0.1.9", path = "../messaging" }
+messaging = { version = "0.1.10", path = "../messaging" }
 dashmap = { workspace = true }
 rand = "0.10.5"
 hex = { workspace = true }
@@ -40,7 +40,7 @@ x509-parser = "0.18.1"
 
 [dev-dependencies]
 tower = "0.5.3"
-e2e = { version = "0.1.9", path = "../e2e" }
+e2e = { version = "0.1.10", path = "../e2e" }
 pkcs8 = "0.11.0"
 tokio-rustls = "0.26.6"
 hyper = { version = "1.13.1", features = ["client", "server", "http1", "http2"] }

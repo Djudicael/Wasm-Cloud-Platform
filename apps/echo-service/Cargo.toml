@@ -1,6 +1,6 @@
 [package]
 name = "echo-service"
-version = "0.1.9"
+version = "0.1.10"
 license.workspace = true
 edition = "2021"
 

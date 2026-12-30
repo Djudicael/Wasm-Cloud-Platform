@@ -1,7 +1,7 @@
 
 [package]
 name = "supervisor"
-version = "0.1.9"
+version = "0.1.10"
 license.workspace = true
 edition = "2021"
 
@@ -13,15 +13,15 @@ tokio = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 jiff = { workspace = true }
-common = { version = "0.1.9", path = "../common" }
-runtime = { version = "0.1.9", path = "../runtime" }
-storage = { version = "0.1.9", path = "../storage" }
-secrets = { version = "0.1.9", path = "../secrets" }
-metrics = { version = "0.1.9", path = "../metrics" }
-billing = { version = "0.1.9", path = "../billing" }
-ebpf-monitor = { version = "0.1.9", path = "../ebpf-monitor" }
-messaging = { version = "0.1.9", path = "../messaging" }
-proxy = { version = "0.1.9", path = "../proxy" }
+common = { version = "0.1.10", path = "../common" }
+runtime = { version = "0.1.10", path = "../runtime" }
+storage = { version = "0.1.10", path = "../storage" }
+secrets = { version = "0.1.10", path = "../secrets" }
+metrics = { version = "0.1.10", path = "../metrics" }
+billing = { version = "0.1.10", path = "../billing" }
+ebpf-monitor = { version = "0.1.10", path = "../ebpf-monitor" }
+messaging = { version = "0.1.10", path = "../messaging" }
+proxy = { version = "0.1.10", path = "../proxy" }
 uuid.workspace = true
 reqwest = { workspace = true }
 libc = "0.2.192"

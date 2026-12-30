@@ -934,7 +934,7 @@ checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
 
 [[package]]
 name = "billing"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "async-trait",
  "common",
@@ -1256,7 +1256,7 @@ dependencies = [
 
 [[package]]
 name = "common"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "async-nats",
  "ed25519-dalek 3.0.0",
@@ -1291,7 +1291,7 @@ dependencies = [
 
 [[package]]
 name = "config"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "common",
  "hex",
@@ -1675,7 +1675,7 @@ dependencies = [
 
 [[package]]
 name = "ctl"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "anyhow",
  "async-nats",
@@ -1837,7 +1837,7 @@ dependencies = [
 
 [[package]]
 name = "deploy-ingress"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "anyhow",
  "argon2",
@@ -2037,7 +2037,7 @@ checksum = "92773504d58c093f6de2459af4af33faa518c13451eb8f2b5698ed3d36e7c813"
 
 [[package]]
 name = "e2e"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "assert_cmd",
  "async-nats",
@@ -2074,7 +2074,7 @@ dependencies = [
 
 [[package]]
 name = "ebpf-monitor"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "anyhow",
  "aya",
@@ -2107,7 +2107,7 @@ dependencies = [
 
 [[package]]
 name = "echo-service"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "axum",
  "tokio",
@@ -2600,7 +2600,7 @@ dependencies = [
 
 [[package]]
 name = "grpc-echo"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "prost",
  "protoc-bin-vendored",
@@ -2695,7 +2695,7 @@ checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
 
 [[package]]
 name = "hello-axum"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "axum",
  "tokio",
@@ -2767,14 +2767,14 @@ dependencies = [
 
 [[package]]
 name = "http-hello-component"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "wit-bindgen 0.64.1",
 ]
 
 [[package]]
 name = "http-p3-probe"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "bytes",
  "http",
@@ -3041,7 +3041,7 @@ dependencies = [
 
 [[package]]
 name = "internal_gateway"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "aws-lc-rs",
  "axum",
@@ -3463,7 +3463,7 @@ dependencies = [
 
 [[package]]
 name = "messaging"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "async-nats",
  "common",
@@ -3480,7 +3480,7 @@ dependencies = [
 
 [[package]]
 name = "metrics"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "async-nats",
  "axum",
@@ -3624,7 +3624,7 @@ checksum = "3f23a60c850e1144fc1dd9435152e0cfdc7dd18725350b4243584118013a52a4"
 
 [[package]]
 name = "node"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "anyhow",
  "argon2",
@@ -4475,7 +4475,7 @@ dependencies = [
 
 [[package]]
 name = "postgres-app"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "axum",
  "serde_json",
@@ -4811,7 +4811,7 @@ checksum = "263a3f48f01e7309e857138bd47f785585b4a005e8e56c6d2824ce91195999c3"
 
 [[package]]
 name = "proxy"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "async-nats",
  "async-trait",
@@ -5277,7 +5277,7 @@ dependencies = [
 
 [[package]]
 name = "runtime"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5547,7 +5547,7 @@ dependencies = [
 
 [[package]]
 name = "secrets"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "aes-gcm",
  "async-trait",
@@ -6130,7 +6130,7 @@ checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
 
 [[package]]
 name = "storage"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "async-nats",
  "axum",
@@ -6200,7 +6200,7 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 
 [[package]]
 name = "supervisor"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "async-trait",
  "billing",
@@ -7036,7 +7036,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "vm-testbed"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "anyhow",
  "assert_cmd",
@@ -7089,7 +7089,7 @@ checksum = "ccf3ec651a847eb01de73ccad15eb7d99f80485de043efb2f370cd654f4ea44b"
 
 [[package]]
 name = "wasi-grpc-echo"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "prost",
  "prost-build",

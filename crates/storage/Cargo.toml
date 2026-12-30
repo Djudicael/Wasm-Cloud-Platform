@@ -1,7 +1,7 @@
 
 [package]
 name = "storage"
-version = "0.1.9"
+version = "0.1.10"
 license.workspace = true
 edition = "2021"
 
@@ -11,7 +11,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 tracing = { workspace = true }
 jiff = { workspace = true }
-common = { version = "0.1.9", path = "../common" }
+common = { version = "0.1.10", path = "../common" }
 axum = { workspace = true }
 sha2 = { workspace = true }
 hex = { workspace = true }
@@ -36,4 +36,4 @@ reqwest = { version = "0.13.5", features = [
     "rustls",
     "json",
 ], default-features = false }
-messaging = { version = "0.1.9", path = "../messaging" }
+messaging = { version = "0.1.10", path = "../messaging" }

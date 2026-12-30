@@ -1,6 +1,6 @@
 [package]
 name = "internal_gateway"
-version = "0.1.9"
+version = "0.1.10"
 license.workspace = true
 edition = "2021"
 
@@ -10,10 +10,10 @@ axum = { workspace = true }
 tracing = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-common = { version = "0.1.9", path = "../common" }
-supervisor = { version = "0.1.9", path = "../supervisor" }
-proxy = { version = "0.1.9", path = "../proxy" }
-ebpf-monitor = { version = "0.1.9", path = "../ebpf-monitor" }
+common = { version = "0.1.10", path = "../common" }
+supervisor = { version = "0.1.10", path = "../supervisor" }
+proxy = { version = "0.1.10", path = "../proxy" }
+ebpf-monitor = { version = "0.1.10", path = "../ebpf-monitor" }
 jiff = { workspace = true }
 http = "1.6.0"
 hyper = { version = "1.13.1", features = ["client", "http1", "http2"] }

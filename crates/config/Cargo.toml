@@ -1,6 +1,6 @@
 [package]
 name = "config"
-version = "0.1.9"
+version = "0.1.10"
 license.workspace = true
 edition = "2021"
 
@@ -9,8 +9,8 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 toml = "1.2.3"
 tracing = { workspace = true }
-common = { version = "0.1.9", path = "../common" }
-storage = { version = "0.1.9", path = "../storage" }
+common = { version = "0.1.10", path = "../common" }
+storage = { version = "0.1.10", path = "../storage" }
 tokio = { workspace = true, features = ["full"] }
 url = { workspace = true }
 hex = { workspace = true }
