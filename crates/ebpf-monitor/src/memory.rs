@@ -77,30 +77,42 @@ impl ActionDispatcher {
     /// Kernel memory notifications are hints, except explicit critical evidence.
     pub(crate) fn dispatch_kernel(&self, event: MonitorEvent) {
         if let MonitorEvent::MemPressure { pressure_level, .. } = &event {
-            let mut state = self.memory_state.lock().unwrap_or_else(|e| e.into_inner());
-            let count_notification = || {
-                self.metrics.events_processed.inc();
-                self.metrics
-                    .events_by_type
-                    .with_label_values(&[event.event_type().as_str()])
-                    .inc();
-            };
-            if *pressure_level == 2 {
-                let first = state.level != 2;
-                state.critical();
-                if first {
-                    self.dispatch(event);
+            let level = *pressure_level;
+            let event_type = event.event_type().as_str();
+            enum Action {
+                Dispatch,
+                CountOnly,
+            }
+            let action = {
+                let mut state = self.memory_state.lock().unwrap_or_else(|e| e.into_inner());
+                if level == 2 {
+                    let first = state.level != 2;
+                    state.critical();
+                    if first {
+                        Action::Dispatch
+                    } else {
+                        Action::CountOnly
+                    }
+                } else if level == 1 {
+                    state.last_reclaim = Some(Instant::now());
+                    self.metrics.memory_reclaim_hints.inc();
+                    Action::CountOnly
+                } else if level == 0 {
+                    Action::CountOnly
                 } else {
-                    count_notification();
+                    Action::Dispatch
                 }
-            } else if *pressure_level == 1 {
-                count_notification();
-                state.last_reclaim = Some(Instant::now());
-                self.metrics.memory_reclaim_hints.inc();
-            } else if *pressure_level == 0 {
-                count_notification();
-            } else {
-                self.dispatch(event);
+            };
+            // Always invoke callbacks AFTER dropping `memory_state` lock.
+            match action {
+                Action::Dispatch => self.dispatch(event),
+                Action::CountOnly => {
+                    self.metrics.events_processed.inc();
+                    self.metrics
+                        .events_by_type
+                        .with_label_values(&[event_type])
+                        .inc();
+                }
             }
             // A kernel LOW notification cannot release a different active cause.
         } else if let MonitorEvent::ProcessExit {
@@ -111,8 +123,10 @@ impl ActionDispatcher {
         } = &event
         {
             let (pid, tid) = (*pid, *tid);
-            let mut state = self.memory_state.lock().unwrap_or_else(|e| e.into_inner());
-            state.critical();
+            {
+                let mut state = self.memory_state.lock().unwrap_or_else(|e| e.into_inner());
+                state.critical();
+            }
             self.dispatch(event);
             self.dispatch(MonitorEvent::MemPressure {
                 pid,
@@ -179,11 +193,14 @@ pub(crate) fn spawn(
                 }
             };
             let config = dispatcher.current_config();
-            let mut state = dispatcher
-                .memory_state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if let Some(level) = state.sample(sample, &config, Instant::now()) {
+            let transitioned_level = {
+                let mut state = dispatcher
+                    .memory_state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                state.sample(sample, &config, Instant::now())
+            };
+            if let Some(level) = transitioned_level {
                 dispatcher.dispatch(MonitorEvent::MemPressure {
                     pid: node_pid,
                     tid: node_pid,

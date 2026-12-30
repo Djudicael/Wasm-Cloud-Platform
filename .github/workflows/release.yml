@@ -110,6 +110,8 @@ jobs:
       - name: Build frozen release artifact set
         # Firecracker, guest kernels, rootfs images, and service VMs belong to
         # the separate testbed workflow and are intentionally excluded here.
+        env:
+          RUSTFLAGS: "--remap-path-prefix=${{ github.workspace }}=/src"
         run: |
           cargo build --locked --frozen --release --bin wasm-node --features ebpf
           cargo build --locked --frozen --release --bin wasm-ctl
@@ -256,9 +258,8 @@ jobs:
             downloaded-release/release-attestations/release-bundle-provenance.jsonl
           )
           if gh release view "$RELEASE_REF" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release upload "$RELEASE_REF" "${assets[@]}" \
-              --repo "$GITHUB_REPOSITORY" \
-              --clobber
+            echo "ERROR: release $RELEASE_REF already exists; refusing to overwrite immutable release assets" >&2
+            exit 1
           else
             gh release create "$RELEASE_REF" "${assets[@]}" \
               --repo "$GITHUB_REPOSITORY" \

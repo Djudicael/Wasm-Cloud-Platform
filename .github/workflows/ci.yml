@@ -111,7 +111,11 @@ jobs:
             --config 'profile.dev.package.cranelift-codegen.opt-level=2' \
             --config 'profile.dev.package.regalloc2.opt-level=2' \
             -- --ignored --skip p3_postgres
-        timeout-minutes: 10
+          cargo test --locked -p node --test https_h2_wasi \
+            --config 'profile.dev.package.cranelift-codegen.opt-level=2' \
+            --config 'profile.dev.package.regalloc2.opt-level=2' \
+            -- --ignored
+        timeout-minutes: 12
 
   # Job 3: Critical gateway + supervisor integration suites
   gateway-supervisor-tests:
@@ -371,6 +375,8 @@ jobs:
         run: |
           cargo clippy --workspace --all-targets -- -D warnings
           cargo clippy --bin wasm-node --features ebpf -- -D warnings
+          cargo clippy --target wasm32-wasip2 -p http-hello-component -p hello-axum -- -D warnings
+          cargo clippy --target wasm32-wasip3 -p http-p3-probe -p postgres-app -- -D warnings
         timeout-minutes: 15
 
   # Job 7: Code formatting
@@ -465,7 +471,9 @@ jobs:
         run: cargo install cargo-audit --version 0.22.1 --locked
 
       - name: Run security audit
-        run: cargo audit --deny warnings
+        run: |
+          cargo audit --deny warnings
+          cargo audit --deny warnings --file crates/ebpf-monitor/bpf/Cargo.lock
         timeout-minutes: 5
 
   # Job 10: Dependency policy checks

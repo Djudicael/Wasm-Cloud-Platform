@@ -33,6 +33,17 @@ pub fn enforce_mtls_requirement(
     requirement: MtlsRequirement,
     peer_cert: Option<&PeerClientCert>,
 ) -> Result<(), MtlsAuthError> {
+    if requirement != MtlsRequirement::None {
+        if let Some(cert) = peer_cert {
+            if cert.is_expired() {
+                return Err(MtlsAuthError {
+                    status_code: 401,
+                    error_code: "mtls_cert_expired",
+                    message: "client certificate has expired; reconnect with a valid certificate",
+                });
+            }
+        }
+    }
     match requirement {
         MtlsRequirement::None => Ok(()),
         MtlsRequirement::Present => {

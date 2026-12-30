@@ -2667,7 +2667,9 @@ async fn async_main() -> anyhow::Result<()> {
                     "status_code": info.status_code,
                 }),
             };
-            supervisor::audit::write_audit_event("/var/log/wasm-node/audit.jsonl", &event);
+            drop(tokio::task::spawn_blocking(move || {
+                supervisor::audit::write_audit_event("/var/log/wasm-node/audit.jsonl", &event);
+            }));
         },
     );
 
@@ -3974,7 +3976,12 @@ async fn async_main() -> anyhow::Result<()> {
                             "token_type": req.token_type,
                         }),
                     };
-                    supervisor::audit::write_audit_event("/var/log/wasm-node/audit.jsonl", &audit_event);
+                    drop(tokio::task::spawn_blocking(move || {
+                        supervisor::audit::write_audit_event(
+                            "/var/log/wasm-node/audit.jsonl",
+                            &audit_event,
+                        );
+                    }));
 
                     drop(config);
 

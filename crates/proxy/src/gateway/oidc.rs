@@ -257,14 +257,16 @@ impl OidcProvider {
             .redirect(reqwest::redirect::Policy::none());
 
         if let Some(ref ca_path) = config.ca_cert {
+            use rustls::pki_types::pem::PemObject;
             let pem = std::fs::read(ca_path).map_err(|err| {
                 GatewayError::Oidc(format!(
                     "failed to read gateway.oidc.ca_cert '{ca_path}': {err}"
                 ))
             })?;
-            let mut reader = std::io::BufReader::new(pem.as_slice());
             let mut added = 0usize;
-            for cert_der in rustls_pemfile::certs(&mut reader).flatten() {
+            for cert_der in
+                rustls::pki_types::CertificateDer::pem_slice_iter(pem.as_slice()).flatten()
+            {
                 if let Ok(cert) = reqwest::Certificate::from_der(cert_der.as_ref()) {
                     builder = builder.add_root_certificate(cert);
                     added += 1;

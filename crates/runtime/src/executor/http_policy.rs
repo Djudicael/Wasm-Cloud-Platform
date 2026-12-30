@@ -11,7 +11,8 @@ use futures::future::poll_fn;
 use http_body_util::BodyExt;
 use hyper::body::{Body, Frame, Incoming, SizeHint};
 use hyper::{Request, Response};
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioExecutor, TokioIo};
+use rustls::pki_types::pem::PemObject;
 use std::future::Future;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
@@ -27,6 +28,7 @@ use wasmtime_wasi_http::{Error, RequestOptions, WasiBody, WasiHttpHooks};
 
 type IoFuture = Box<dyn Future<Output = Result<(), Error>> + Send>;
 type SendFuture = Box<dyn Future<Output = Result<(Response<WasiBody>, IoFuture), Error>> + Send>;
+type ConnFuture = Pin<Box<dyn Future<Output = Result<(), hyper::Error>> + Send>>;
 type ResolveFuture = Pin<Box<dyn Future<Output = io::Result<Vec<SocketAddr>>> + Send>>;
 type Resolver = Arc<dyn Fn(String, u16) -> ResolveFuture + Send + Sync>;
 
@@ -108,9 +110,8 @@ impl OutboundMtlsClient {
     pub(super) fn from_material(
         material: &OutboundMtlsMaterial,
     ) -> Result<Self, common::error::PlatformError> {
-        let mut cert_reader = std::io::BufReader::new(material.client_cert_pem.as_slice());
         let cert_chain: Vec<rustls::pki_types::CertificateDer<'static>> =
-            rustls_pemfile::certs(&mut cert_reader)
+            rustls::pki_types::CertificateDer::pem_slice_iter(material.client_cert_pem.as_slice())
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(|e| {
                     common::error::PlatformError::ConfigValidation(format!(
@@ -123,24 +124,18 @@ impl OutboundMtlsClient {
             ));
         }
 
-        let mut key_reader = std::io::BufReader::new(material.client_key_pem.as_slice());
-        let private_key = rustls_pemfile::private_key(&mut key_reader)
-            .map_err(|e| {
-                common::error::PlatformError::ConfigValidation(format!(
-                    "invalid outbound mTLS client private key PEM: {e}"
-                ))
-            })?
-            .ok_or_else(|| {
-                common::error::PlatformError::ConfigValidation(
-                    "outbound mTLS client private key PEM contains no private key".into(),
-                )
-            })?;
+        let private_key =
+            rustls::pki_types::PrivateKeyDer::from_pem_slice(material.client_key_pem.as_slice())
+                .map_err(|e| {
+                    common::error::PlatformError::ConfigValidation(format!(
+                        "invalid outbound mTLS client private key PEM: {e}"
+                    ))
+                })?;
 
         let roots = match material.server_ca_pem.as_deref() {
             Some(ca_pem) => {
-                let mut ca_reader = std::io::BufReader::new(ca_pem);
                 let ca_certs: Vec<rustls::pki_types::CertificateDer<'static>> =
-                    rustls_pemfile::certs(&mut ca_reader)
+                    rustls::pki_types::CertificateDer::pem_slice_iter(ca_pem)
                         .collect::<Result<Vec<_>, _>>()
                         .map_err(|e| {
                             common::error::PlatformError::ConfigValidation(format!(
@@ -169,7 +164,7 @@ impl OutboundMtlsClient {
             );
         }
 
-        let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
+        let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(
             rustls::crypto::aws_lc_rs::default_provider(),
         ))
         .with_safe_default_protocol_versions()
@@ -181,6 +176,7 @@ impl OutboundMtlsClient {
                 "invalid outbound mTLS client cert/key pair: {e}"
             ))
         })?;
+        tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
 
         Ok(Self {
             tls: Arc::new(tls),
@@ -216,15 +212,15 @@ fn shared_default_tls_config() -> Arc<rustls::ClientConfig> {
         let roots = rustls::RootCertStore {
             roots: webpki_roots::TLS_SERVER_ROOTS.into(),
         };
-        Arc::new(
-            rustls::ClientConfig::builder_with_provider(Arc::new(
-                rustls::crypto::aws_lc_rs::default_provider(),
-            ))
-            .with_safe_default_protocol_versions()
-            .expect("default TLS protocols")
-            .with_root_certificates(roots)
-            .with_no_client_auth(),
-        )
+        let mut cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .expect("default TLS protocols")
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+        cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        Arc::new(cfg)
     })
     .clone()
 }
@@ -427,7 +423,7 @@ impl PolicyHttpHooks {
             .map_err(|_| Error::ConnectionTimeout)??;
         // Always derive TLS identity from the original authority, never the
         // approved address or a caller-supplied Host header.
-        let stream: Box<dyn HttpStream> = if tls {
+        let (stream, negotiated_h2): (Box<dyn HttpStream>, bool) = if tls {
             let name = rustls::pki_types::ServerName::try_from(host.to_owned())
                 .map_err(|_| Error::HttpRequestUriInvalid)?;
             let tls_config = self
@@ -437,36 +433,15 @@ impl PolicyHttpHooks {
                 .map(|mtls| mtls.tls.clone())
                 .unwrap_or_else(|| self.tls.clone());
             let connector = tokio_rustls::TlsConnector::from(tls_config);
-            Box::new(
-                timeout_at(connect_deadline, connector.connect(name, stream))
-                    .await
-                    .map_err(|_| Error::ConnectionTimeout)?
-                    .map_err(Error::Tls)?,
-            )
+            let tls_stream = timeout_at(connect_deadline, connector.connect(name, stream))
+                .await
+                .map_err(|_| Error::ConnectionTimeout)?
+                .map_err(Error::Tls)?;
+            let is_h2 = tls_stream.get_ref().1.alpn_protocol() == Some(b"h2");
+            (Box::new(tls_stream), is_h2)
         } else {
-            Box::new(stream)
+            (Box::new(stream), false)
         };
-        let (mut sender, connection) = timeout_at(
-            connect_deadline,
-            hyper::client::conn::http1::handshake(TokioIo::new(stream)),
-        )
-        .await
-        .map_err(|_| Error::ConnectionTimeout)??;
-        request.headers_mut().insert(
-            hyper::header::HOST,
-            hyper::header::HeaderValue::from_str(authority.as_str())
-                .map_err(|_| Error::HttpRequestUriInvalid)?,
-        );
-        *request.uri_mut() = hyper::Uri::builder()
-            .path_and_query(
-                request
-                    .uri()
-                    .path_and_query()
-                    .map(|p| p.as_str())
-                    .unwrap_or("/"),
-            )
-            .build()
-            .map_err(|_| Error::HttpRequestUriInvalid)?;
         let first_deadline = deadline.min(
             Instant::now()
                 + options
@@ -474,34 +449,95 @@ impl PolicyHttpHooks {
                     .unwrap_or(self.limits.first_byte)
                     .min(self.limits.first_byte),
         );
-        let send = timeout_at(first_deadline, sender.send_request(request));
-        let mut send = pin!(send);
-        let mut connection = Some(Box::pin(connection));
-        // Drive Hyper on the same dedicated runtime thread as the workload.
-        let response = poll_fn(|cx| {
-            if let Poll::Ready(result) = send.as_mut().poll(cx) {
-                return Poll::Ready(
-                    result
-                        .map_err(|_| Error::ConnectionReadTimeout)?
-                        .map_err(Error::from),
-                );
-            }
-            if let Some(conn) = connection.as_mut() {
-                if let Poll::Ready(result) = conn.as_mut().poll(cx) {
-                    connection = None;
-                    if let Err(err) = result {
-                        return Poll::Ready(Err(Error::from(err)));
-                    }
-                    return send.as_mut().poll(cx).map(|result| {
+        let (response, connection): (Response<Incoming>, Option<ConnFuture>) = if negotiated_h2 {
+            // HTTP/2 uses `:scheme` and `:authority` pseudo-headers from the full URI.
+            request.headers_mut().remove(hyper::header::HOST);
+            let (mut sender, conn) = timeout_at(
+                connect_deadline,
+                hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(stream)),
+            )
+            .await
+            .map_err(|_| Error::ConnectionTimeout)??;
+            let send = timeout_at(first_deadline, sender.send_request(request));
+            let mut send = pin!(send);
+            let mut conn: Option<ConnFuture> = Some(Box::pin(conn));
+            let response = poll_fn(|cx| {
+                if let Poll::Ready(result) = send.as_mut().poll(cx) {
+                    return Poll::Ready(
                         result
                             .map_err(|_| Error::ConnectionReadTimeout)?
-                            .map_err(Error::from)
-                    });
+                            .map_err(Error::from),
+                    );
                 }
-            }
-            Poll::Pending
-        })
-        .await?;
+                if let Some(c) = conn.as_mut() {
+                    if let Poll::Ready(result) = c.as_mut().poll(cx) {
+                        conn = None;
+                        if let Err(err) = result {
+                            return Poll::Ready(Err(Error::from(err)));
+                        }
+                        return send.as_mut().poll(cx).map(|result| {
+                            result
+                                .map_err(|_| Error::ConnectionReadTimeout)?
+                                .map_err(Error::from)
+                        });
+                    }
+                }
+                Poll::Pending
+            })
+            .await?;
+            (response, conn)
+        } else {
+            let (mut sender, conn) = timeout_at(
+                connect_deadline,
+                hyper::client::conn::http1::handshake(TokioIo::new(stream)),
+            )
+            .await
+            .map_err(|_| Error::ConnectionTimeout)??;
+            request.headers_mut().insert(
+                hyper::header::HOST,
+                hyper::header::HeaderValue::from_str(authority.as_str())
+                    .map_err(|_| Error::HttpRequestUriInvalid)?,
+            );
+            *request.uri_mut() = hyper::Uri::builder()
+                .path_and_query(
+                    request
+                        .uri()
+                        .path_and_query()
+                        .map(|p| p.as_str())
+                        .unwrap_or("/"),
+                )
+                .build()
+                .map_err(|_| Error::HttpRequestUriInvalid)?;
+            let send = timeout_at(first_deadline, sender.send_request(request));
+            let mut send = pin!(send);
+            let mut conn: Option<ConnFuture> = Some(Box::pin(conn));
+            // Drive Hyper on the same dedicated runtime thread as the workload.
+            let response = poll_fn(|cx| {
+                if let Poll::Ready(result) = send.as_mut().poll(cx) {
+                    return Poll::Ready(
+                        result
+                            .map_err(|_| Error::ConnectionReadTimeout)?
+                            .map_err(Error::from),
+                    );
+                }
+                if let Some(c) = conn.as_mut() {
+                    if let Poll::Ready(result) = c.as_mut().poll(cx) {
+                        conn = None;
+                        if let Err(err) = result {
+                            return Poll::Ready(Err(Error::from(err)));
+                        }
+                        return send.as_mut().poll(cx).map(|result| {
+                            result
+                                .map_err(|_| Error::ConnectionReadTimeout)?
+                                .map_err(Error::from)
+                        });
+                    }
+                }
+                Poll::Pending
+            })
+            .await?;
+            (response, conn)
+        };
         let io_count = timeout_count.clone();
         let io = Box::new(async move {
             if let Some(conn) = connection {

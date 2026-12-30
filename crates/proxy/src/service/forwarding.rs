@@ -217,9 +217,10 @@ pub(super) fn upstream_request_filter(
     upstream_request.remove_header(&mtls_forwarding.verify_header_name);
 
     // Inject RFC 9440 Client-Cert + X-Ssl-Client-Verify strictly from the TLS
-    // layer when mTLS forwarding is enabled for this listener.
+    // layer when mTLS forwarding is enabled for this listener and the leaf has
+    // not expired over a long-lived HTTP/2 connection.
     if mtls_forwarding.forward_client_cert_header {
-        if let Some(cert) = peer_cert {
+        if let Some(cert) = peer_cert.filter(|c| !c.is_expired()) {
             if let Some(rfc9440_value) = cert.rfc9440_header_value() {
                 let _ = upstream_request
                     .insert_header(mtls_forwarding.cert_header_name.clone(), rfc9440_value);

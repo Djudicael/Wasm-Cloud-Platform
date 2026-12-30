@@ -13,13 +13,13 @@ use rustls::client::danger::HandshakeSignatureValid;
 use rustls::crypto::{
     verify_tls12_signature, verify_tls13_signature, CryptoProvider, WebPkiSupportedAlgorithms,
 };
+use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, UnixTime};
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::server::WebPkiClientVerifier;
 use rustls::{CertificateError, DigitallySignedStruct, DistinguishedName, RootCertStore};
 use sha2::{Digest, Sha256};
 use std::any::Any;
-use std::io::BufReader;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
@@ -98,6 +98,9 @@ pub struct PeerClientCert {
     pub verified: bool,
     rfc9440_header: Option<String>,
     x5t_s256: String,
+    /// Parsed X.509 `notAfter` Unix timestamp (seconds) so long-lived HTTP/2
+    /// connections can reject requests after the peer certificate expires.
+    not_after_unix_secs: Option<i64>,
 }
 
 impl std::fmt::Debug for PeerClientCert {
@@ -115,12 +118,29 @@ impl PeerClientCert {
     pub fn new(leaf_der: Vec<u8>, verified: bool) -> Self {
         let rfc9440_header = format_rfc9440_client_cert(&leaf_der);
         let x5t_s256 = compute_x5t_s256(&leaf_der);
+        let not_after_unix_secs = x509_parser::parse_x509_certificate(&leaf_der)
+            .ok()
+            .map(|(_, cert)| cert.validity().not_after.timestamp());
         Self {
             leaf_der,
             verified,
             rfc9440_header,
             x5t_s256,
+            not_after_unix_secs,
         }
+    }
+
+    /// Returns `true` if the peer certificate has a parsed X.509 `notAfter`
+    /// timestamp that is now in the past (protects long-lived H2 connections).
+    pub fn is_expired(&self) -> bool {
+        let Some(not_after) = self.not_after_unix_secs else {
+            return false;
+        };
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        now > not_after
     }
 
     pub fn rfc9440_header_value(&self) -> Option<&str> {
@@ -236,8 +256,7 @@ pub fn load_ca_root_store(path: &Path) -> Result<Arc<RootCertStore>, String> {
 
 /// Parse PEM CA certificates into a `rustls::RootCertStore`. Fails closed if 0 valid certificates exist.
 pub fn load_ca_root_store_from_pem(pem: &[u8]) -> Result<Arc<RootCertStore>, String> {
-    let mut reader = BufReader::new(pem);
-    let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut reader)
+    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(pem)
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| format!("failed to parse client CA PEM bundle: {e}"))?;
     if certs.is_empty() {

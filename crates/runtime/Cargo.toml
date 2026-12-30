@@ -21,7 +21,7 @@ anyhow.workspace = true
 bytes = "1.12.2"
 async-trait = "0.1.92"
 ipnet = "2.12.3"
-hyper = { version = "1.13.1", features = ["server", "http1", "http2"] }
+hyper = { version = "1.13.1", features = ["client", "server", "http1", "http2"] }
 hyper-util = { version = "0.1.22", features = [
     "server-auto",
     "http1",
@@ -29,7 +29,6 @@ hyper-util = { version = "0.1.22", features = [
     "tokio",
 ] }
 rustls = { workspace = true }
-rustls-pemfile = "2.2.0"
 tokio-rustls = "0.26.6"
 webpki-roots = "1.0.12"
 http-body-util = "0.1.5"
