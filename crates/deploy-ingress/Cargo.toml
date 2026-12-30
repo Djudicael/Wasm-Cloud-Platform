@@ -1,6 +1,6 @@
 [package]
 name = "deploy-ingress"
-version = "0.1.10"
+version = "0.1.11"
 license.workspace = true
 edition = "2021"
 
