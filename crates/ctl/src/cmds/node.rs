@@ -136,27 +136,31 @@ pub async fn cluster_health(bus: &NatsBus) -> Result<()> {
         }
     };
 
-    let consumer = match stream.get_consumer("ctl-cluster-health").await {
-        Ok(c) => c,
-        Err(_) => {
-            let config = async_nats::jetstream::consumer::pull::Config {
-                durable_name: Some("ctl-cluster-health".to_string()),
-                ..Default::default()
-            };
-            stream.create_consumer(config).await?
-        }
-    };
+    let consumer = stream
+        .create_consumer(async_nats::jetstream::consumer::pull::Config {
+            durable_name: None,
+            deliver_policy: async_nats::jetstream::consumer::DeliverPolicy::All,
+            inactive_threshold: std::time::Duration::from_secs(15),
+            ..Default::default()
+        })
+        .await?;
 
-    let mut messages = consumer.messages().await?;
+    let mut messages = consumer
+        .fetch()
+        .max_messages(100)
+        .expires(std::time::Duration::from_secs(2))
+        .messages()
+        .await?;
     let mut node_statuses: std::collections::HashMap<String, NodeStatus> =
         std::collections::HashMap::new();
 
-    let mut count = 0u32;
     while let Some(msg) = messages.next().await {
-        if count >= 100 {
-            break;
-        }
-        let msg = msg?;
+        let msg = msg.map_err(|e| anyhow::anyhow!("{e}"))?;
+        let event = serde_json::from_slice::<
+            common::protocol::MessageEnvelope<messaging::events::Event>,
+        >(&msg.payload)
+        .map(|env| env.payload)
+        .or_else(|_| serde_json::from_slice::<messaging::events::Event>(&msg.payload));
         if let Ok(messaging::events::Event::NodeHealthSnapshot {
             node_id,
             status,
@@ -166,7 +170,7 @@ pub async fn cluster_health(bus: &NatsBus) -> Result<()> {
             disk_free_mb,
             memory_used_mb,
             ..
-        }) = serde_json::from_slice::<messaging::events::Event>(&msg.payload)
+        }) = event
         {
             let entry = node_statuses.entry(node_id.clone()).or_default();
             entry.status = Some(status);
@@ -177,7 +181,6 @@ pub async fn cluster_health(bus: &NatsBus) -> Result<()> {
             entry.memory_used_mb = Some(memory_used_mb);
         }
         let _ = msg.ack().await;
-        count += 1;
     }
 
     println!("Cluster Health Status");

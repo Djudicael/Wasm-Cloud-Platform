@@ -74,6 +74,18 @@ pub struct OutboundMtlsMaterial {
     pub allowed_hosts: Vec<String>,
 }
 
+impl Drop for OutboundMtlsMaterial {
+    fn drop(&mut self) {
+        // Scrub private key PEM bytes from heap memory on drop.
+        for byte in &mut self.client_key_pem {
+            unsafe {
+                std::ptr::write_volatile(byte, 0);
+            }
+        }
+        std::sync::atomic::compiler_fence(Ordering::SeqCst);
+    }
+}
+
 impl std::fmt::Debug for OutboundMtlsMaterial {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         // Never print raw private key or certificate bytes in logs.

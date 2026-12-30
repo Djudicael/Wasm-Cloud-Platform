@@ -92,6 +92,11 @@ async fn auth_middleware(
         return next.run(request).await;
     }
 
+    // Bounded global auth-failure window to throttle brute-force token guessing.
+    static AUTH_FAIL_WINDOW: std::sync::OnceLock<std::sync::Mutex<(std::time::Instant, u32)>> =
+        std::sync::OnceLock::new();
+    const MAX_AUTH_FAILURES_PER_MINUTE: u32 = 60;
+
     let auth = state.auth.read().await;
     let auth_header = headers.get("authorization").and_then(|v| v.to_str().ok());
     let result = auth.authenticate(auth_header);
@@ -101,14 +106,50 @@ async fn auth_middleware(
         Permission::Write
     };
     if result.permission < required {
-        return (
-            if result.permission == Permission::None {
-                StatusCode::UNAUTHORIZED
+        let throttled = {
+            let window = AUTH_FAIL_WINDOW
+                .get_or_init(|| std::sync::Mutex::new((std::time::Instant::now(), 0)));
+            if let Ok(mut guard) = window.lock() {
+                if guard.0.elapsed() >= std::time::Duration::from_secs(60) {
+                    *guard = (std::time::Instant::now(), 1);
+                    false
+                } else {
+                    guard.1 = guard.1.saturating_add(1);
+                    guard.1 > MAX_AUTH_FAILURES_PER_MINUTE
+                }
             } else {
-                StatusCode::FORBIDDEN
-            },
+                false
+            }
+        };
+        let status = if throttled {
+            StatusCode::TOO_MANY_REQUESTS
+        } else if result.permission == Permission::None {
+            StatusCode::UNAUTHORIZED
+        } else {
+            StatusCode::FORBIDDEN
+        };
+        write_audit(
+            &state.audit_path,
+            &serde_json::json!({
+                "timestamp": jiff::Timestamp::now().to_string(),
+                "ingress_id": state.ingress_id,
+                "event": "auth_rejected",
+                "method": request.method().as_str(),
+                "path": request.uri().path(),
+                "status": status.as_u16(),
+                "throttled": throttled,
+            }),
+        );
+        return (
+            status,
             Json(serde_json::json!({
-                "error": if result.permission == Permission::None { "unauthorized" } else { "forbidden" },
+                "error": if throttled {
+                    "rate_limit_exceeded"
+                } else if result.permission == Permission::None {
+                    "unauthorized"
+                } else {
+                    "forbidden"
+                },
             })),
         )
             .into_response();

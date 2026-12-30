@@ -270,7 +270,7 @@ fn ensure_authorized_peer_read(
 #[derive(Clone)]
 struct ArtifactServerState {
     store: Store,
-    peer_tokens: Vec<ArtifactPeerTokenConfig>,
+    peer_tokens: Arc<tokio::sync::RwLock<Vec<ArtifactPeerTokenConfig>>>,
     manifest_authority: Option<ArtifactTransferAuthority>,
     used_transfer_ids: Arc<Mutex<HashMap<String, u64>>>,
 }
@@ -318,15 +318,17 @@ async fn put_artifact(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<(StatusCode, Json<ArtifactUploadAuthorizationResponse>), StatusCode> {
+    let peer_tokens = s.peer_tokens.read().await;
     ensure_authorized_peer(
         peer_addr,
         &headers,
-        &s.peer_tokens,
+        &peer_tokens,
         s.manifest_authority.as_ref(),
         &s.used_transfer_ids,
         ArtifactRequestAction::Write,
         &sha256,
     )?;
+    drop(peer_tokens);
 
     if body.len() > MAX_ARTIFACT_SIZE {
         tracing::warn!(
@@ -370,15 +372,17 @@ async fn authorize_artifact(
     headers: HeaderMap,
     Json(request): Json<ArtifactManifestBatchRequest>,
 ) -> Result<Json<ArtifactManifestBatchResponse>, StatusCode> {
+    let peer_tokens = s.peer_tokens.read().await;
     ensure_authorized_peer(
         peer_addr,
         &headers,
-        &s.peer_tokens,
+        &peer_tokens,
         s.manifest_authority.as_ref(),
         &s.used_transfer_ids,
         ArtifactRequestAction::Write,
         &sha256,
     )?;
+    drop(peer_tokens);
 
     if !s
         .store
@@ -411,10 +415,11 @@ async fn authorize_artifact(
     Ok(Json(ArtifactManifestBatchResponse { sha256, manifests }))
 }
 
-/// Build the artifact server router.
-pub fn artifact_router(
+/// Build the artifact server router with hot-reloadable shared peer tokens
+/// (updated on SIGHUP token rotation).
+pub fn artifact_router_with_shared_tokens(
     store: Store,
-    peer_tokens: Vec<ArtifactPeerTokenConfig>,
+    peer_tokens: Arc<tokio::sync::RwLock<Vec<ArtifactPeerTokenConfig>>>,
     manifest_authority: Option<ArtifactTransferAuthority>,
 ) -> Router {
     let state = ArtifactServerState {
@@ -429,6 +434,19 @@ pub fn artifact_router(
         .route("/artifacts/{sha256}/authorize", post(authorize_artifact))
         .layer(DefaultBodyLimit::max(MAX_ARTIFACT_SIZE))
         .with_state(state)
+}
+
+/// Build the artifact server router.
+pub fn artifact_router(
+    store: Store,
+    peer_tokens: Vec<ArtifactPeerTokenConfig>,
+    manifest_authority: Option<ArtifactTransferAuthority>,
+) -> Router {
+    artifact_router_with_shared_tokens(
+        store,
+        Arc::new(tokio::sync::RwLock::new(peer_tokens)),
+        manifest_authority,
+    )
 }
 
 #[cfg(test)]

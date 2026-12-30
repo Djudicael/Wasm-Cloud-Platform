@@ -7,7 +7,7 @@
 //! only the new node can decrypt them.
 
 use chacha20poly1305::{
-    aead::{Aead, Generate, KeyInit},
+    aead::{Aead, Generate, KeyInit, Payload},
     ChaCha20Poly1305, Nonce,
 };
 use common::error::PlatformError;
@@ -62,6 +62,16 @@ impl BootstrapKeyPair {
     /// Returns an error if the ciphertext is malformed, uses a low-order peer
     /// key, or decryption fails.
     pub fn decrypt(&self, ciphertext: &[u8]) -> Result<Vec<u8>, PlatformError> {
+        self.decrypt_with_aad(ciphertext, b"")
+    }
+
+    /// Decrypt ciphertext bound to explicit Additional Authenticated Data (AAD),
+    /// such as `app_id/key_name`, preventing cross-key ciphertext substitution.
+    pub fn decrypt_with_aad(
+        &self,
+        ciphertext: &[u8],
+        aad: &[u8],
+    ) -> Result<Vec<u8>, PlatformError> {
         if ciphertext.len() < 32 + 12 {
             return Err(PlatformError::encryption(format!(
                 "Ciphertext too short: got {} bytes, need at least 44",
@@ -94,7 +104,13 @@ impl BootstrapKeyPair {
         let nonce = Nonce::try_from(&ciphertext[32..44])
             .map_err(|_| PlatformError::encryption("Invalid nonce length"))?;
         cipher
-            .decrypt(&nonce, &ciphertext[44..])
+            .decrypt(
+                &nonce,
+                Payload {
+                    msg: &ciphertext[44..],
+                    aad,
+                },
+            )
             .map_err(|e| PlatformError::encryption(format!("Decryption failed: {}", e)))
     }
 
@@ -117,6 +133,16 @@ impl BootstrapKeyPair {
 pub fn encrypt_for_peer(
     peer_public_bytes: &[u8],
     plaintext: &[u8],
+) -> Result<Vec<u8>, PlatformError> {
+    encrypt_for_peer_with_aad(peer_public_bytes, plaintext, b"")
+}
+
+/// Encrypt plaintext for a peer's public key with explicit AEAD Additional
+/// Authenticated Data (AAD) bound to the ciphertext.
+pub fn encrypt_for_peer_with_aad(
+    peer_public_bytes: &[u8],
+    plaintext: &[u8],
+    aad: &[u8],
 ) -> Result<Vec<u8>, PlatformError> {
     let mut rng = rand::rng();
     let ephemeral = EphemeralSecret::random_from_rng(&mut rng);
@@ -147,7 +173,13 @@ pub fn encrypt_for_peer(
     let mut out = ephemeral_public.as_bytes().to_vec();
     out.extend(nonce.to_vec());
     let ciphertext = cipher
-        .encrypt(&nonce, plaintext)
+        .encrypt(
+            &nonce,
+            Payload {
+                msg: plaintext,
+                aad,
+            },
+        )
         .map_err(|e| PlatformError::encryption(format!("Encryption failed: {}", e)))?;
     out.extend(ciphertext);
     Ok(out)
@@ -233,5 +265,25 @@ mod tests {
         }
         let result = keypair.decrypt(&ciphertext);
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_bootstrap_encryption_with_aad_binds_context() {
+        let keypair = BootstrapKeyPair::generate();
+        let ct = encrypt_for_peer_with_aad(
+            keypair.public.as_bytes(),
+            b"db-password",
+            b"agents/app:v1/DB_PASS",
+        )
+        .unwrap();
+        assert_eq!(
+            keypair
+                .decrypt_with_aad(&ct, b"agents/app:v1/DB_PASS")
+                .unwrap(),
+            b"db-password"
+        );
+        assert!(keypair
+            .decrypt_with_aad(&ct, b"agents/other:v1/DB_PASS")
+            .is_err());
     }
 }

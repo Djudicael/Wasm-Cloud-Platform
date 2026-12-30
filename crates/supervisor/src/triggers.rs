@@ -184,37 +184,39 @@ impl Scheduler {
             self.supervisor.trigger_idle.send_replace(true);
             return;
         }
-        const ACTIVE_POLL_INTERVAL: Duration = Duration::from_millis(50);
-        const IDLE_POLL_INTERVAL: Duration = Duration::from_millis(250);
+        const MIN_POLL_INTERVAL: Duration = Duration::from_millis(50);
+        const MAX_ACTIVE_POLL_INTERVAL: Duration = Duration::from_secs(1);
+        const IDLE_POLL_INTERVAL: Duration = Duration::from_millis(500);
         let mut entries: HashMap<(AppId, String), Entry> = HashMap::new();
         let mut jobs = JoinSet::new();
         let global = Arc::new(Semaphore::new(256));
-        let mut current_period = IDLE_POLL_INTERVAL;
-        let mut interval = tokio::time::interval(current_period);
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut sleep_dur = Duration::ZERO;
         loop {
+            let sleep = tokio::time::sleep(sleep_dur);
+            tokio::pin!(sleep);
             tokio::select! {
                 biased;
                 _ = stop.changed() => break,
                 _ = terminal.changed() => break,
                 _ = jobs.join_next(), if !jobs.is_empty() => {},
-                _ = interval.tick() => {
+                _ = &mut sleep => {
                     if *stop.borrow() { break; }
-                    if let Err(error) = self.tick(&mut entries, &mut jobs, &global).await {
-                        // Fail closed: stop outstanding delivery when authoritative state is unavailable.
-                        entries.clear();
-                        tracing::error!(%error, "schedule reconciliation failed");
-                    }
-                    let desired_period = if entries.is_empty() {
-                        IDLE_POLL_INTERVAL
-                    } else {
-                        ACTIVE_POLL_INTERVAL
-                    };
-                    if desired_period != current_period {
-                        current_period = desired_period;
-                        interval = tokio::time::interval(current_period);
-                        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                        interval.tick().await;
+                    match self.tick(&mut entries, &mut jobs, &global).await {
+                        Ok(Some(next_due_ms)) => {
+                            let now = now_ms();
+                            let wait_ms = next_due_ms.saturating_sub(now);
+                            sleep_dur = Duration::from_millis(wait_ms)
+                                .clamp(MIN_POLL_INTERVAL, MAX_ACTIVE_POLL_INTERVAL);
+                        }
+                        Ok(None) => {
+                            sleep_dur = IDLE_POLL_INTERVAL;
+                        }
+                        Err(error) => {
+                            // Fail closed: stop outstanding delivery when authoritative state is unavailable.
+                            entries.clear();
+                            tracing::error!(%error, "schedule reconciliation failed");
+                            sleep_dur = IDLE_POLL_INTERVAL;
+                        }
                     }
                 }
             }
@@ -232,7 +234,7 @@ impl Scheduler {
         entries: &mut HashMap<(AppId, String), Entry>,
         jobs: &mut JoinSet<()>,
         global: &Arc<Semaphore>,
-    ) -> Result<(), String> {
+    ) -> Result<Option<u64>, String> {
         let paused_apps: HashSet<String> = self.supervisor.paused_triggers.read().await.clone();
         let store = self.supervisor.store.clone();
         type ActiveSchedules = Vec<(AppId, Vec<ScheduleTrigger>)>;
@@ -283,11 +285,12 @@ impl Scheduler {
             .map_err(|e| format!("schedule snapshot task failed: {e}"))??;
 
         let Some(active_apps) = snapshot else {
-            return Ok(());
+            return Ok(None);
         };
 
         let now = now_ms();
         let mut present = HashSet::new();
+        let mut earliest_next_due_ms: Option<u64> = None;
         for (app, schedules) in active_apps {
             for schedule in schedules {
                 let schedule = &schedule;
@@ -308,7 +311,13 @@ impl Scheduler {
                         cancel: watch::channel(false).0,
                     }
                 });
-                let bucket = now / duration(&schedule.every)?.as_millis() as u64;
+                let every_ms = duration(&schedule.every)?.as_millis() as u64;
+                let bucket = now / every_ms;
+                let next_due = bucket.saturating_add(1).saturating_mul(every_ms);
+                earliest_next_due_ms = Some(match earliest_next_due_ms {
+                    Some(prev) => prev.min(next_due),
+                    None => next_due,
+                });
                 if entry.bucket.is_some_and(|old| bucket <= old) {
                     continue;
                 }
@@ -389,7 +398,7 @@ impl Scheduler {
                 ))
                 .map_err(|e| e.to_string())?;
         }
-        Ok(())
+        Ok(earliest_next_due_ms)
     }
 
     async fn deliver(

@@ -1,5 +1,6 @@
 use crate::tables::{
-    ARTIFACTS, ARTIFACT_HASHES, CONFIGS, METRICS, RAW_WASM, ROUTES, SCHEMA_META, SECRETS,
+    API_KEYS, ARTIFACTS, ARTIFACT_HASHES, ARTIFACT_VERIFICATIONS, BILLING, CLUSTER_NODES, CONFIGS,
+    GATEWAY_CONFIGS, KEK, METRICS, RAW_WASM, ROUTES, SCHEMA_META, SECRETS,
 };
 use crate::Store;
 use common::{error::PlatformError, protocol::MessageEnvelope};
@@ -22,7 +23,7 @@ pub enum RecoveryAction {
     FullRebootstrap,
 }
 
-const CRITICAL_TABLES: &[&str] = &["artifacts", "configs"];
+const CRITICAL_TABLES: &[&str] = &["artifacts", "configs", "kek"];
 const ROUTE_REPLAY_BATCH_SIZE: usize = 256;
 const ROUTE_REPLAY_EXPIRES_MS: u64 = 250;
 
@@ -89,6 +90,12 @@ impl Store {
             "raw_wasm",
             "schema_meta",
             "artifact_hashes",
+            "billing",
+            "kek",
+            "gateway_configs",
+            "api_keys",
+            "cluster_nodes",
+            "artifact_verifications",
         ];
 
         let mut report = IntegrityReport {
@@ -166,6 +173,12 @@ impl Store {
             "raw_wasm" => verify_and_count!(RAW_WASM),
             "schema_meta" => verify_and_count!(SCHEMA_META),
             "artifact_hashes" => verify_and_count!(ARTIFACT_HASHES),
+            "billing" => verify_and_count!(BILLING),
+            "kek" => verify_and_count!(KEK),
+            "gateway_configs" => verify_and_count!(GATEWAY_CONFIGS),
+            "api_keys" => verify_and_count!(API_KEYS),
+            "cluster_nodes" => verify_and_count!(CLUSTER_NODES),
+            "artifact_verifications" => verify_and_count!(ARTIFACT_VERIFICATIONS),
             other => Err(PlatformError::storage(format!("unknown table: {other}"))),
         }
     }

@@ -93,7 +93,7 @@ async fn show_config(node_api: &str, http: &reqwest::Client) -> anyhow::Result<(
     println!("📋 GC Configuration");
     println!();
 
-    let config_url = format!("{}/api/gc/config", node_api);
+    let config_url = format!("{}/admin/config", node_api);
     let resp = http.get(&config_url).send().await?;
 
     if !resp.status().is_success() {
@@ -104,7 +104,12 @@ async fn show_config(node_api: &str, http: &reqwest::Client) -> anyhow::Result<(
         return Ok(());
     }
 
-    let config: GcConfig = resp.json().await?;
+    let body: serde_json::Value = resp.json().await?;
+    let config: GcConfig = body
+        .get("gc")
+        .cloned()
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default();
     print_config(&config);
 
     Ok(())
@@ -144,9 +149,15 @@ async fn update_config(
     println!("🔧 Updating GC Configuration");
 
     // Get current config
-    let config_url = format!("{}/api/gc/config", node_api);
+    let config_url = format!("{}/admin/config", node_api);
     let current: GcConfig = match http.get(&config_url).send().await {
-        Ok(resp) => resp.json().await.unwrap_or_default(),
+        Ok(resp) => resp
+            .json::<serde_json::Value>()
+            .await
+            .ok()
+            .and_then(|v| v.get("gc").cloned())
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default(),
         Err(_) => GcConfig::default(),
     };
 
@@ -159,8 +170,14 @@ async fn update_config(
         disk_warning_threshold: disk_warning_threshold.unwrap_or(current.disk_warning_threshold),
     };
 
-    // Send update
-    let resp = http.put(&config_url).json(&updated).send().await?;
+    // Send hot-reloadable GC updates via PATCH /admin/config
+    let patch_body = serde_json::json!({
+        "gc": {
+            "gc_interval_secs": updated.gc_interval_secs,
+            "disk_warning_threshold": updated.disk_warning_threshold,
+        }
+    });
+    let resp = http.patch(&config_url).json(&patch_body).send().await?;
 
     if !resp.status().is_success() {
         anyhow::bail!("Failed to update config: {}", resp.status());
@@ -180,11 +197,11 @@ async fn trigger_gc(
 ) -> anyhow::Result<()> {
     println!("🗑️  Triggering garbage collection");
 
-    let gc_url = if let Some(node_id) = node {
-        format!("{}/api/gc/run?node={}", node_api, node_id)
-    } else {
-        format!("{}/api/gc/run", node_api)
-    };
+    // Force GC via the node's admin endpoint
+    let gc_url = format!("{}/admin/gc/force", node_api);
+    if let Some(node_id) = node {
+        println!("  (targeting node via admin API: {node_id})");
+    }
 
     let resp = http.post(&gc_url).send().await?;
 
@@ -228,11 +245,10 @@ async fn show_disk_usage(
     println!("💾 Disk Usage");
     println!();
 
-    let disk_url = if let Some(node_id) = node {
-        format!("{}/api/gc/disk?node={}", node_api, node_id)
-    } else {
-        format!("{}/api/gc/disk", node_api)
-    };
+    let disk_url = format!("{}/status", node_api);
+    if let Some(node_id) = node {
+        println!("  (targeting node via admin API: {node_id})");
+    }
 
     let resp = http.get(&disk_url).send().await?;
 

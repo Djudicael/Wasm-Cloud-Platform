@@ -119,11 +119,34 @@ pub fn tune_process_allocator() {
     }
 }
 
-/// Return unused heap pages across glibc arenas back to the OS kernel.
+/// Minimum interval between process-wide glibc `malloc_trim(0)` calls so
+/// concurrent P3 instance sweeps do not contend on global arena locks.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+const HEAP_TRIM_MIN_INTERVAL_SECS: u64 = 10;
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+static LAST_HEAP_TRIM_UNIX_SECS: AtomicU64 = AtomicU64::new(0);
+
+/// Return unused heap pages across glibc arenas back to the OS kernel
+/// (rate-limited process-wide to prevent arena lock contention across P3 threads).
 /// No-op on non-glibc targets.
 pub fn trim_process_heap() {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let prev = LAST_HEAP_TRIM_UNIX_SECS.load(Ordering::Relaxed);
+        if now.saturating_sub(prev) < HEAP_TRIM_MIN_INTERVAL_SECS {
+            return;
+        }
+        if LAST_HEAP_TRIM_UNIX_SECS
+            .compare_exchange(prev, now, Ordering::AcqRel, Ordering::Relaxed)
+            .is_err()
+        {
+            return;
+        }
         extern "C" {
             fn malloc_trim(pad: usize) -> i32;
         }

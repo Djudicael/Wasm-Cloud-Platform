@@ -1919,7 +1919,11 @@ async fn async_main() -> anyhow::Result<()> {
         }
         None => None,
     };
-    let gateway = Arc::new(proxy::gateway::Gateway::new(oidc_provider));
+    let gateway = Arc::new(proxy::gateway::Gateway::with_circuit_breaker_defaults(
+        oidc_provider,
+        config.gateway.circuit_breaker.default_failure_threshold,
+        config.gateway.circuit_breaker.default_reset_timeout_secs,
+    ));
 
     // Construct the application limiter before the event dispatcher so
     // DeployApp and ConfigUpdate can apply per-application overrides.
@@ -3069,7 +3073,7 @@ async fn async_main() -> anyhow::Result<()> {
             }),
         )
         .route(
-            "/admin/gateway/{app_id}",
+            "/admin/gateway/{*app_id}",
             axum::routing::get({
                 let store = store.clone();
                 move |axum::extract::Path(app_id): axum::extract::Path<String>| {
@@ -3103,7 +3107,7 @@ async fn async_main() -> anyhow::Result<()> {
             }),
         )
         .route(
-            "/admin/gateway/{app_id}",
+            "/admin/gateway/{*app_id}",
             axum::routing::post({
                 let store = store.clone();
                 let bus = bus.clone();
@@ -3152,7 +3156,7 @@ async fn async_main() -> anyhow::Result<()> {
             }),
         )
         .route(
-            "/admin/gateway/{app_id}",
+            "/admin/gateway/{*app_id}",
             axum::routing::delete({
                 let store = store.clone();
                 let bus = bus.clone();
@@ -3584,7 +3588,7 @@ async fn async_main() -> anyhow::Result<()> {
             .layer(axum::extract::DefaultBodyLimit::max(256 * 1024)),
         )
         .route(
-            "/admin/api_keys/{app_id}",
+            "/admin/api_keys/{*app_id}",
             axum::routing::post({
                 let store = store.clone();
                 let bus = bus.clone();
@@ -4197,14 +4201,31 @@ async fn async_main() -> anyhow::Result<()> {
     }
 
     // -- SIGHUP Handler for Auth Config Reload --------------------------
+    let mut initial_artifact_peer_tokens: Vec<storage::artifact_server::ArtifactPeerTokenConfig> =
+        Vec::new();
+    if let Some(token) = effective_auth_config.write_token.clone() {
+        if !initial_artifact_peer_tokens
+            .iter()
+            .any(|existing| existing.token == token)
+        {
+            initial_artifact_peer_tokens.push(
+                storage::artifact_server::ArtifactPeerTokenConfig::new(token, None, true, true),
+            );
+        }
+    }
+    let artifact_peer_tokens_shared =
+        Arc::new(tokio::sync::RwLock::new(initial_artifact_peer_tokens));
+
     // When the operator edits the config file with new tokens and sends
     // SIGHUP, the node reads the updated file and applies the new tokens
-    // immediately. Old tokens are invalidated as soon as the new config
-    // is loaded into the RwLock.
+    // immediately (for both Admin API and Artifact Server). Old tokens are
+    // invalidated as soon as the new config is loaded into the RwLock.
     setup_sighup_handler(
         auth_config_shared.clone(),
+        artifact_peer_tokens_shared.clone(),
         args.config.clone(),
         mtls_ca_reloaders,
+        config.node.environment == common::config::DeploymentEnvironment::Production,
     );
 
     // -- Periodic Rate Limiter Pruning ----------------------------------
@@ -4264,21 +4285,9 @@ async fn async_main() -> anyhow::Result<()> {
         }
     });
 
-    let mut artifact_peer_tokens: Vec<storage::artifact_server::ArtifactPeerTokenConfig> =
-        Vec::new();
-    if let Some(token) = effective_auth_config.write_token.clone() {
-        if !artifact_peer_tokens
-            .iter()
-            .any(|existing| existing.token == token)
-        {
-            artifact_peer_tokens.push(storage::artifact_server::ArtifactPeerTokenConfig::new(
-                token, None, true, true,
-            ));
-        }
-    }
-    let artifact_app = storage::artifact_server::artifact_router(
+    let artifact_app = storage::artifact_server::artifact_router_with_shared_tokens(
         store.clone(),
-        artifact_peer_tokens,
+        artifact_peer_tokens_shared,
         Some(artifact_transfer_authority.clone()),
     );
     let artifact_addr = bind_socket_address(

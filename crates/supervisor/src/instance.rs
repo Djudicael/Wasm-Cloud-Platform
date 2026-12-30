@@ -137,15 +137,16 @@ impl ManagedInstance {
     }
 
     /// Initiate graceful shutdown by sending HTTP request to /_platform/shutdown endpoint
-    /// and the internal shutdown signal channel.
+    /// (for CLI HTTP/1.1 instances) and the internal shutdown signal channel.
     pub async fn begin_shutdown(&mut self) {
         let id = self.id.clone();
         let addr = self.addr;
 
         tracing::info!(instance = %id.0, addr = %addr, "initiating graceful shutdown");
 
-        // Try HTTP shutdown endpoint first (gives app chance to cleanup)
-        if initiate_http_shutdown(addr).await.is_ok() {
+        // WASI P2/P3 HTTP instances (`trigger_handle.is_some()`) serve h2c and
+        // shut down cleanly via `shutdown_tx` without a legacy HTTP/1.1 POST.
+        if self.trigger_handle.is_none() && initiate_http_shutdown(addr).await.is_ok() {
             tracing::debug!(instance = %id.0, "HTTP shutdown signal sent");
         }
 

@@ -88,11 +88,17 @@ pub struct CircuitBreakerManager {
 
 impl CircuitBreakerManager {
     pub fn new() -> Self {
+        Self::with_defaults(5, 30)
+    }
+
+    /// Create a circuit breaker manager with custom default failure threshold
+    /// and reset timeout (seconds) for routes without explicit overrides.
+    pub fn with_defaults(default_failure_threshold: u32, default_reset_timeout_secs: u32) -> Self {
         CircuitBreakerManager {
             circuits: DashMap::new(),
             configs: DashMap::new(),
-            default_failure_threshold: 5,
-            default_reset_timeout_secs: 30,
+            default_failure_threshold: default_failure_threshold.max(1),
+            default_reset_timeout_secs: default_reset_timeout_secs.max(1),
         }
     }
 

@@ -53,10 +53,21 @@ pub struct Gateway {
 
 impl Gateway {
     pub fn new(oidc: Option<Arc<OidcProvider>>) -> Self {
+        Self::with_circuit_breaker_defaults(oidc, 5, 30)
+    }
+
+    pub fn with_circuit_breaker_defaults(
+        oidc: Option<Arc<OidcProvider>>,
+        default_failure_threshold: u32,
+        default_reset_timeout_secs: u32,
+    ) -> Self {
         let registry = Arc::new(Registry::new());
         Gateway {
             oidc,
-            circuit_breaker: Arc::new(circuit_breaker::CircuitBreakerManager::new()),
+            circuit_breaker: Arc::new(circuit_breaker::CircuitBreakerManager::with_defaults(
+                default_failure_threshold,
+                default_reset_timeout_secs,
+            )),
             distributed_limiters: Arc::new(RwLock::new(HashMap::new())),
             route_configs: Arc::new(RwLock::new(HashMap::new())),
             api_key_validators: Arc::new(RwLock::new(HashMap::new())),
