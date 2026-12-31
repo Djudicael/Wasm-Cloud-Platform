@@ -1,6 +1,6 @@
 [package]
 name = "e2e"
-version = "0.1.11"
+version = "0.1.12"
 license.workspace = true
 edition = "2021"
 description = "End-to-end and chaos testing framework for the Wasm Cloud Platform"
