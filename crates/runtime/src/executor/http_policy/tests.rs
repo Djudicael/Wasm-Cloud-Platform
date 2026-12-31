@@ -461,7 +461,7 @@ async fn host_transport_close_is_marked_before_kernel_observation() {
     let hooks = hooks();
     hooks.enforcer.counters.enable_host_tcp_close_tracking();
     let stream = hooks
-        .connect("127.0.0.1", server.addr.port())
+        .connect("127.0.0.1", server.addr.port(), false)
         .await
         .unwrap();
     let port = stream.stream.local_addr().unwrap().port();
@@ -1007,4 +1007,532 @@ async fn outbound_mtls_presents_host_managed_client_cert_only_to_allowed_hosts()
         }
         server_task.abort();
     }
+}
+
+fn test_tls_client_config() -> Arc<rustls::ClientConfig> {
+    let cert = rustls::pki_types::CertificateDer::from(
+        include_bytes!("../../../testdata/http-policy-cert.der").to_vec(),
+    );
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(cert).unwrap();
+    let mut cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Arc::new(cfg)
+}
+
+async fn spawn_tls_public_test_server(response: &'static [u8]) -> Server {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        let cert = rustls::pki_types::CertificateDer::from(
+            include_bytes!("../../../testdata/http-policy-cert.der").to_vec(),
+        );
+        let key = rustls::pki_types::PrivatePkcs8KeyDer::from(
+            include_bytes!("../../../testdata/http-policy-key.der").to_vec(),
+        );
+        let config = Arc::new(
+            rustls::ServerConfig::builder_with_provider(Arc::new(
+                rustls::crypto::aws_lc_rs::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert], key.into())
+            .unwrap(),
+        );
+        let acceptor = tokio_rustls::TlsAcceptor::from(config);
+        while let Ok((stream, _)) = listener.accept().await {
+            let acceptor = acceptor.clone();
+            tokio::spawn(async move {
+                let Ok(mut tls_stream) = acceptor.accept(stream).await else {
+                    return;
+                };
+                // Verify TLS SNI matches the original DNS hostname (never the IP).
+                assert_eq!(tls_stream.get_ref().1.server_name(), Some("allowed.test"));
+                let mut headers = Vec::new();
+                while !headers.ends_with(b"\r\n\r\n") {
+                    let mut byte = [0];
+                    if tls_stream.read_exact(&mut byte).await.is_err() {
+                        return;
+                    }
+                    headers.push(byte[0]);
+                }
+                let text = String::from_utf8(headers).unwrap();
+                assert!(text.to_ascii_lowercase().contains("host: allowed.test"));
+                let _ = tls_stream.write_all(response).await;
+                let _ = tls_stream.shutdown().await;
+            });
+        }
+    });
+    Server { addr, task }
+}
+
+fn public_https_hooks(
+    profile: Option<NetworkProfile>,
+    gate: Option<SocketAddrCheckFn>,
+) -> PolicyHttpHooks {
+    let cfg = common::policy::PolicyConfig {
+        network: Some(common::policy::NetworkPolicyConfig {
+            profile,
+            allow_public_https: Some(true),
+            max_egress_bytes: Some(1024 * 1024),
+            max_outbound_connections: Some(4),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let mut hooks = PolicyHttpHooks::new(PolicyEnforcer::new(cfg.resolve(8080).unwrap()), gate);
+    hooks.tls = test_tls_client_config();
+    hooks
+}
+
+#[tokio::test]
+async fn allow_public_https_permits_public_https_443_and_prevents_dns_rebinding() {
+    let server = spawn_tls_public_test_server(OK).await;
+    let public_ip: SocketAddr = "93.184.216.34:443".parse().unwrap();
+    let gate_addrs = Arc::new(std::sync::Mutex::new(Vec::<SocketAddr>::new()));
+    let seen_gate = gate_addrs.clone();
+    let gate: SocketAddrCheckFn = Arc::new(move |addr, _| {
+        seen_gate.lock().unwrap().push(addr);
+        Box::pin(async { true })
+    });
+
+    let mut hooks = public_https_hooks(Some(NetworkProfile::EgressAllowlist), Some(gate));
+    let dialed = Arc::new(std::sync::Mutex::new(Vec::<SocketAddr>::new()));
+    let dialed_ref = dialed.clone();
+    let local_addr = server.addr;
+    hooks.dial_override = Some(Arc::new(move |validated| {
+        dialed_ref.lock().unwrap().push(validated);
+        local_addr
+    }));
+
+    // Simulate DNS rebinding: 1st resolution returns strictly public IP,
+    // 2nd resolution flips to loopback 127.0.0.1.
+    let dns_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let dns_ref = dns_calls.clone();
+    hooks.resolver = Arc::new(move |host, port| {
+        assert_eq!(host, "allowed.test");
+        assert_eq!(port, 443);
+        let call = dns_ref.fetch_add(1, Ordering::SeqCst);
+        let addrs = if call == 0 {
+            vec![public_ip]
+        } else {
+            vec!["127.0.0.1:443".parse().unwrap()]
+        };
+        Box::pin(async move { Ok(addrs) })
+    });
+
+    // Request 1: https://allowed.test/ succeeds with a single DNS resolution,
+    // dials the validated public IP directly, and verifies SNI = allowed.test.
+    let (resp, io) = send(&mut hooks, "https://allowed.test/")
+        .await
+        .expect("public HTTPS:443 request must succeed");
+    assert_eq!(resp.status(), hyper::StatusCode::OK);
+    assert_eq!(collect(resp, io).await.unwrap(), Bytes::from_static(b"ok"));
+    assert_eq!(dns_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(*gate_addrs.lock().unwrap(), vec![public_ip]);
+    assert_eq!(*dialed.lock().unwrap(), vec![public_ip]);
+    assert_eq!(
+        hooks
+            .enforcer
+            .counters
+            .outbound_connections_active
+            .load(Ordering::Relaxed),
+        0
+    );
+    assert!(
+        hooks.enforcer.counters.egress_bytes.load(Ordering::Relaxed) > 0,
+        "egress bytes must still be metered under allow_public_https"
+    );
+
+    // Request 2: DNS rebinds to 127.0.0.1 -> rejected BEFORE gate or TCP dial.
+    assert!(matches!(
+        send(&mut hooks, "https://allowed.test/").await,
+        Err(Error::DestinationIpProhibited)
+    ));
+    assert_eq!(dns_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(gate_addrs.lock().unwrap().len(), 1);
+    assert_eq!(dialed.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn allow_public_https_rejects_plaintext_non443_ip_literals_reserved_domains_and_private_dns()
+{
+    for profile in [Some(NetworkProfile::EgressAllowlist), None] {
+        let gate_called = Arc::new(AtomicBool::new(false));
+        let seen = gate_called.clone();
+        let gate: SocketAddrCheckFn = Arc::new(move |_, _| {
+            seen.store(true, Ordering::SeqCst);
+            Box::pin(async { true })
+        });
+        let mut hooks = public_https_hooks(profile, Some(gate));
+        let dns = resolve_to(&mut hooks, vec!["93.184.216.34:443".parse().unwrap()]);
+
+        // Plaintext HTTP, non-443 ports, IP literals, and reserved local/internal domains
+        // must all fail immediately before DNS or TCP.
+        for blocked_url in [
+            "http://example.com/",
+            "http://example.com:443/",
+            "https://example.com:8443/",
+            "https://example.com:80/",
+            "https://127.0.0.1/",
+            "https://169.254.169.254/",
+            "https://10.0.0.1/",
+            "https://[::1]/",
+            "https://1.1.1.1/",
+            "https://93.184.216.34/",
+            "https://localhost/",
+            "https://api.localhost/",
+            "https://printer.local/",
+            "https://svc.agents.internal/",
+            "https://foo.internal/",
+            "https://box.lan/",
+            "https://router.home.arpa/",
+            "https://home.arpa/",
+            "http://svc.agents.internal:9080/",
+            "http://127.0.0.1:9080/",
+        ] {
+            assert!(
+                send(&mut hooks, blocked_url).await.is_err(),
+                "profile={profile:?} must reject {blocked_url}"
+            );
+        }
+        assert_eq!(
+            dns.load(Ordering::Relaxed),
+            0,
+            "profile={profile:?} must not resolve DNS for pre-rejected URLs"
+        );
+        assert!(
+            !gate_called.load(Ordering::SeqCst),
+            "profile={profile:?} must never reach socket gate for pre-rejected URLs"
+        );
+
+        // Public-looking DNS hostname resolving to any non-public IP must be rejected
+        // immediately before socket gate / TCP connect.
+        for private_ip in [
+            "127.0.0.1:443",
+            "[::1]:443",
+            "10.0.0.1:443",
+            "172.16.0.1:443",
+            "192.168.1.1:443",
+            "100.64.0.1:443",
+            "100.100.100.200:443",
+            "169.254.169.254:443",
+            "[fe80::1]:443",
+            "[fc00::1]:443",
+            "[fd00:ec2::254]:443",
+            "224.0.0.1:443",
+            "[ff02::1]:443",
+            "0.0.0.0:443",
+            "[::]:443",
+            "[::ffff:127.0.0.1]:443",
+            "[::ffff:10.0.0.1]:443",
+            "[::ffff:169.254.169.254]:443",
+        ] {
+            resolve_to(&mut hooks, vec![private_ip.parse().unwrap()]);
+            assert!(
+                matches!(
+                    send(&mut hooks, "https://ssrf.example.com/").await,
+                    Err(Error::DestinationIpProhibited)
+                ),
+                "profile={profile:?} must reject DNS resolving to {private_ip}"
+            );
+            assert!(
+                !gate_called.load(Ordering::SeqCst),
+                "profile={profile:?} must not dial or invoke gate for {private_ip}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn allow_public_https_rejects_302_redirects_to_private_ip_plaintext_or_rebound_dns() {
+    let cases: &[(&'static [u8], Option<&str>)] = &[
+        (
+            b"HTTP/1.1 302 Found\r\nLocation: https://169.254.169.254/latest/meta-data/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            None,
+        ),
+        (
+            b"HTTP/1.1 302 Found\r\nLocation: https://10.0.0.1/secret\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            None,
+        ),
+        (
+            b"HTTP/1.1 302 Found\r\nLocation: http://allowed.test/downgrade\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            None,
+        ),
+        (
+            b"HTTP/1.1 302 Found\r\nLocation: https://rebind.example.com/internal\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            Some("10.0.0.1:443"),
+        ),
+    ];
+
+    let public_ip: SocketAddr = "93.184.216.34:443".parse().unwrap();
+    for &(redirect_response, rebind_ip) in cases {
+        let server = spawn_tls_public_test_server(redirect_response).await;
+        let mut hooks = public_https_hooks(Some(NetworkProfile::EgressAllowlist), None);
+        let local_addr = server.addr;
+        hooks.dial_override = Some(Arc::new(move |_| local_addr));
+        let rebind = rebind_ip.map(|s| s.parse::<SocketAddr>().unwrap());
+        hooks.resolver = Arc::new(move |host, _| {
+            let addrs = if host == "allowed.test" {
+                vec![public_ip]
+            } else if let Some(ip) = rebind {
+                vec![ip]
+            } else {
+                vec![]
+            };
+            Box::pin(async move { Ok(addrs) })
+        });
+
+        let (resp, io) = send(&mut hooks, "https://allowed.test/")
+            .await
+            .expect("initial public HTTPS:443 request must return 302");
+        assert_eq!(resp.status(), hyper::StatusCode::FOUND);
+        let location = resp.headers()[hyper::header::LOCATION]
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let _ = collect(resp, io).await.unwrap();
+
+        assert!(
+            send(&mut hooks, &location).await.is_err(),
+            "302 redirect target {location} must be rejected"
+        );
+        assert_eq!(
+            hooks
+                .enforcer
+                .counters
+                .outbound_connections_total
+                .load(Ordering::Relaxed),
+            1,
+            "redirect target {location} must never open a second TCP connection"
+        );
+    }
+}
+
+#[tokio::test]
+async fn allow_public_https_coexists_with_explicit_allowlist_mesh_and_preserves_default_false() {
+    let server = spawn_tls_public_test_server(OK).await;
+    let public_ip: SocketAddr = "93.184.216.34:443".parse().unwrap();
+    let gate_addrs = Arc::new(std::sync::Mutex::new(Vec::<SocketAddr>::new()));
+    let seen = gate_addrs.clone();
+    let gate: SocketAddrCheckFn = Arc::new(move |addr, _| {
+        seen.lock().unwrap().push(addr);
+        // Allow public IP so TLS completes; deny internal targets after recording
+        // so we prove policy admitted them up to the supervisor gate.
+        Box::pin(async move { addr == public_ip })
+    });
+
+    let cfg = common::policy::PolicyConfig {
+        network: Some(common::policy::NetworkPolicyConfig {
+            profile: Some(NetworkProfile::EgressAllowlist),
+            allow_public_https: Some(true),
+            allowed_http_hosts: Some(vec!["internal.corp.test".into()]),
+            allowed_cidrs: Some(vec!["10.20.0.5/32".into(), "127.0.0.1/32".into()]),
+            denied_cidrs: Some(vec!["1.1.1.1/32".into()]),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let mut hooks =
+        PolicyHttpHooks::new(PolicyEnforcer::new(cfg.resolve(8080).unwrap()), Some(gate));
+    hooks.tls = test_tls_client_config();
+    let local_addr = server.addr;
+    hooks.dial_override = Some(Arc::new(move |_| local_addr));
+    hooks.resolver = Arc::new(move |host, port| {
+        let addrs = match host.as_str() {
+            "allowed.test" => vec![public_ip],
+            "internal.corp.test" => vec![SocketAddr::new("10.20.0.5".parse().unwrap(), port)],
+            "unlisted-internal.example" => {
+                vec![SocketAddr::new("10.20.0.5".parse().unwrap(), port)]
+            }
+            "denied-public.example" => vec![SocketAddr::new("1.1.1.1".parse().unwrap(), port)],
+            _ => vec![],
+        };
+        Box::pin(async move { Ok(addrs) })
+    });
+
+    // 1. Public HTTPS:443 succeeds even though public IP is not in allowed_cidrs.
+    let (resp, io) = send(&mut hooks, "https://allowed.test/").await.unwrap();
+    assert_eq!(resp.status(), hyper::StatusCode::OK);
+    assert_eq!(collect(resp, io).await.unwrap(), Bytes::from_static(b"ok"));
+
+    // 2. Explicit allowed_http_hosts + allowed_cidrs is still honored (even plaintext HTTP:8080).
+    gate_addrs.lock().unwrap().clear();
+    assert!(send(&mut hooks, "http://internal.corp.test:8080/")
+        .await
+        .is_err());
+    assert_eq!(
+        *gate_addrs.lock().unwrap(),
+        vec!["10.20.0.5:8080".parse::<SocketAddr>().unwrap()]
+    );
+
+    // 3. Local mesh is honored when 127.0.0.1/32 is in allowed_cidrs.
+    gate_addrs.lock().unwrap().clear();
+    assert!(send(&mut hooks, "http://svc.agents.internal:9080/")
+        .await
+        .is_err());
+    assert_eq!(
+        *gate_addrs.lock().unwrap(),
+        vec!["127.0.0.1:9080".parse::<SocketAddr>().unwrap()]
+    );
+
+    // 4. Unlisted domain resolving to allowed_cidrs private IP is STILL blocked by allow_public_https.
+    gate_addrs.lock().unwrap().clear();
+    assert!(matches!(
+        send(&mut hooks, "https://unlisted-internal.example/").await,
+        Err(Error::DestinationIpProhibited)
+    ));
+    assert!(gate_addrs.lock().unwrap().is_empty());
+
+    // 5. Operator denied_cidrs still blocks matching public IPs.
+    assert!(matches!(
+        send(&mut hooks, "https://denied-public.example/").await,
+        Err(Error::DestinationIpProhibited)
+    ));
+    assert!(gate_addrs.lock().unwrap().is_empty());
+
+    // 6. Default allow_public_https = false preserves strict allowlist behavior with zero regression.
+    let strict_cfg = common::policy::PolicyConfig {
+        network: Some(common::policy::NetworkPolicyConfig {
+            profile: Some(NetworkProfile::EgressAllowlist),
+            allowed_http_hosts: Some(vec!["models.example.com".into()]),
+            allowed_cidrs: Some(vec!["93.184.216.0/24".into()]),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let strict_policy = strict_cfg.resolve(8080).unwrap();
+    assert!(!strict_policy.network.allow_public_https);
+    let mut strict_hooks = PolicyHttpHooks::new(PolicyEnforcer::new(strict_policy), None);
+    let strict_dns = resolve_to(&mut strict_hooks, vec![public_ip]);
+    assert!(matches!(
+        send(&mut strict_hooks, "https://allowed.test/").await,
+        Err(Error::HttpRequestDenied)
+    ));
+    assert_eq!(strict_dns.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
+async fn allow_public_https_enforces_egress_concurrency_obfuscated_ip_and_trailing_dot_sni() {
+    let server = spawn_tls_public_test_server(OK).await;
+    let public_ip: SocketAddr = "93.184.216.34:443".parse().unwrap();
+
+    // 1. Trailing-dot and explicit :443 normalize cleanly for SNI & Host.
+    let mut hooks = public_https_hooks(Some(NetworkProfile::EgressAllowlist), None);
+    let local_addr = server.addr;
+    hooks.dial_override = Some(Arc::new(move |_| local_addr));
+    let dns = resolve_to(&mut hooks, vec![public_ip]);
+    for url in ["https://ALLOWED.TEST./", "https://allowed.test:443/"] {
+        let (resp, io) = send(&mut hooks, url).await.expect(url);
+        assert_eq!(resp.status(), hyper::StatusCode::OK);
+        assert_eq!(collect(resp, io).await.unwrap(), Bytes::from_static(b"ok"));
+    }
+    assert_eq!(dns.load(Ordering::Relaxed), 2);
+
+    // 2. Octal, hex, and shorthand IPv4 literals are rejected BEFORE DNS.
+    for obfuscated in [
+        "https://0177.0.0.1/",
+        "https://127.1/",
+        "https://10.1/",
+        "https://0x7f.0.0.1/",
+        "https://0x01.0x01.0x01.0x01/",
+        "https://1.1/",
+    ] {
+        assert!(
+            matches!(
+                send(&mut hooks, obfuscated).await,
+                Err(Error::HttpRequestDenied)
+            ),
+            "obfuscated IP literal {obfuscated} must be rejected before DNS"
+        );
+    }
+    assert_eq!(dns.load(Ordering::Relaxed), 2);
+
+    // 3. Egress byte ceiling (1 byte) is enforced on allow_public_https TLS wire writes.
+    let tight_egress_cfg = common::policy::PolicyConfig {
+        network: Some(common::policy::NetworkPolicyConfig {
+            profile: Some(NetworkProfile::EgressAllowlist),
+            allow_public_https: Some(true),
+            max_egress_bytes: Some(1),
+            max_outbound_connections: Some(2),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let mut tight_hooks = PolicyHttpHooks::new(
+        PolicyEnforcer::new(tight_egress_cfg.resolve(8080).unwrap()),
+        None,
+    );
+    tight_hooks.tls = test_tls_client_config();
+    tight_hooks.dial_override = Some(Arc::new(move |_| local_addr));
+    resolve_to(&mut tight_hooks, vec![public_ip]);
+    assert!(send(&mut tight_hooks, "https://allowed.test/")
+        .await
+        .is_err());
+    assert!(
+        tight_hooks
+            .enforcer
+            .counters
+            .egress_denied_total
+            .load(Ordering::Relaxed)
+            > 0
+    );
+    assert_eq!(
+        tight_hooks
+            .enforcer
+            .counters
+            .outbound_connections_active
+            .load(Ordering::Relaxed),
+        0
+    );
+
+    // 4. Concurrency ceiling (max_outbound_connections = 1) blocks concurrent public HTTPS.
+    let tight_conn_cfg = common::policy::PolicyConfig {
+        network: Some(common::policy::NetworkPolicyConfig {
+            profile: Some(NetworkProfile::EgressAllowlist),
+            allow_public_https: Some(true),
+            max_egress_bytes: Some(1024 * 1024),
+            max_outbound_connections: Some(1),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let mut conn_hooks = PolicyHttpHooks::new(
+        PolicyEnforcer::new(tight_conn_cfg.resolve(8080).unwrap()),
+        None,
+    );
+    conn_hooks.tls = test_tls_client_config();
+    conn_hooks.dial_override = Some(Arc::new(move |_| local_addr));
+    resolve_to(&mut conn_hooks, vec![public_ip]);
+    // Pre-occupy the single connection slot.
+    conn_hooks
+        .enforcer
+        .check_outbound_public_https_connect(public_ip.ip(), 443)
+        .unwrap();
+    assert!(matches!(
+        send(&mut conn_hooks, "https://allowed.test/").await,
+        Err(Error::DestinationIpProhibited)
+    ));
+    assert!(
+        conn_hooks
+            .enforcer
+            .counters
+            .connection_denied_total
+            .load(Ordering::Relaxed)
+            > 0
+    );
+    conn_hooks.enforcer.record_outbound_disconnect();
+    // Releasing the slot restores public HTTPS access.
+    let (resp, io) = send(&mut conn_hooks, "https://allowed.test/")
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), hyper::StatusCode::OK);
+    let _ = collect(resp, io).await.unwrap();
 }

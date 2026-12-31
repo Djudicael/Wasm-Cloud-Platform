@@ -121,13 +121,26 @@ impl SocketPolicyCheck {
     }
 }
 
+#[derive(Clone, Copy)]
+enum ConnectMode {
+    Raw,
+    Http,
+    PublicHttps,
+}
+
 #[cfg(test)]
 pub(crate) fn compose_socket_addr_check(
     policy_check: SocketPolicyCheck,
     policy_enforcer: PolicyEnforcer,
     extra_check: Option<SocketAddrCheckFn>,
 ) -> SocketAddrCheckFn {
-    compose_addr_check(policy_check, policy_enforcer, extra_check, false, false)
+    compose_addr_check(
+        policy_check,
+        policy_enforcer,
+        extra_check,
+        ConnectMode::Raw,
+        false,
+    )
 }
 
 pub(super) fn compose_resource_socket_addr_check(
@@ -135,7 +148,13 @@ pub(super) fn compose_resource_socket_addr_check(
     policy_enforcer: PolicyEnforcer,
     extra_check: Option<SocketAddrCheckFn>,
 ) -> SocketAddrCheckFn {
-    compose_addr_check(policy_check, policy_enforcer, extra_check, false, true)
+    compose_addr_check(
+        policy_check,
+        policy_enforcer,
+        extra_check,
+        ConnectMode::Raw,
+        true,
+    )
 }
 
 pub(super) fn compose_http_addr_check(
@@ -143,14 +162,34 @@ pub(super) fn compose_http_addr_check(
     policy_enforcer: PolicyEnforcer,
     extra_check: Option<SocketAddrCheckFn>,
 ) -> SocketAddrCheckFn {
-    compose_addr_check(policy_check, policy_enforcer, extra_check, true, false)
+    compose_addr_check(
+        policy_check,
+        policy_enforcer,
+        extra_check,
+        ConnectMode::Http,
+        false,
+    )
+}
+
+pub(super) fn compose_public_https_addr_check(
+    policy_check: SocketPolicyCheck,
+    policy_enforcer: PolicyEnforcer,
+    extra_check: Option<SocketAddrCheckFn>,
+) -> SocketAddrCheckFn {
+    compose_addr_check(
+        policy_check,
+        policy_enforcer,
+        extra_check,
+        ConnectMode::PublicHttps,
+        false,
+    )
 }
 
 fn compose_addr_check(
     policy_check: SocketPolicyCheck,
     policy_enforcer: PolicyEnforcer,
     extra_check: Option<SocketAddrCheckFn>,
-    http: bool,
+    mode: ConnectMode,
     resource_managed: bool,
 ) -> SocketAddrCheckFn {
     Arc::new(move |addr, use_type| {
@@ -200,10 +239,15 @@ fn compose_addr_check(
                     false
                 }
                 SocketAddrUse::TcpConnect => {
-                    let decision = if http {
-                        policy_enforcer.check_outbound_http_connect(addr.ip(), addr.port())
-                    } else {
-                        policy_enforcer.check_outbound_tcp_connect(addr.ip(), addr.port())
+                    let decision = match mode {
+                        ConnectMode::Http => {
+                            policy_enforcer.check_outbound_http_connect(addr.ip(), addr.port())
+                        }
+                        ConnectMode::PublicHttps => policy_enforcer
+                            .check_outbound_public_https_connect(addr.ip(), addr.port()),
+                        ConnectMode::Raw => {
+                            policy_enforcer.check_outbound_tcp_connect(addr.ip(), addr.port())
+                        }
                     };
                     match decision {
                         Ok(()) => true,

@@ -714,3 +714,69 @@ async fn p3_pooling_allocator_64_concurrent_requests_default_sizing() {
     .await
     .expect("P3 64-concurrent pooling allocator test timed out");
 }
+
+/// Requires `cargo build --target wasm32-wasip3 -p http-p3-probe` first.
+#[tokio::test]
+#[ignore = "requires the explicitly built P3 WASI probe"]
+async fn p3_allow_public_https_enforces_ssrf_and_protocol_boundaries() {
+    let _shared = TELEMETRY_ISOLATION.read().await;
+    let artifact = compiled_p3_probe();
+    tokio::time::timeout(std::time::Duration::from_secs(90), async {
+        let runtime = WasmRuntime::new().unwrap();
+        for blocked_target in [
+            "http://example.com/",
+            "https://example.com:8443/",
+            "https://127.0.0.1/",
+            "https://169.254.169.254/",
+            "https://10.0.0.1/",
+            "https://[::1]/",
+            "https://0177.0.0.1/",
+            "https://printer.local/",
+            "https://svc.agents.internal/",
+            "https://router.home.arpa/",
+        ] {
+            let mut config = AppConfig::default_for(AppId("agents/p3-web-collector:v1".into()));
+            config.fuel_quota = FuelQuota(2_000_000_000);
+            config.memory_limit = MemoryPages(2048);
+            config.policy = Some(common::policy::PolicyConfig {
+                network: Some(common::policy::NetworkPolicyConfig {
+                    profile: Some(common::policy::NetworkProfile::EgressAllowlist),
+                    allow_public_https: Some(true),
+                    max_egress_bytes: Some(16 * 1024 * 1024),
+                    max_outbound_connections: Some(4),
+                    ..Default::default()
+                }),
+                filesystem: None,
+            });
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            drop(listener);
+            let prepared = runtime.prepare(artifact, config).unwrap();
+            let server = prepared
+                .spawn_http_server(
+                    vec![("PROBE_HTTP_TARGET".into(), blocked_target.into())],
+                    addr,
+                    None,
+                    None,
+                )
+                .unwrap();
+            assert_eq!(
+                request(addr, "/probe/http").await,
+                (200, "denied".into()),
+                "real WASI P3 component must be denied for {blocked_target}"
+            );
+            assert_eq!(
+                server
+                    .policy_counters
+                    .outbound_connections_total
+                    .load(Ordering::Relaxed),
+                0,
+                "blocked target {blocked_target} must never establish a TCP connection"
+            );
+            let _ = server.shutdown_tx.send(());
+            assert!(server.task.await.unwrap().trap.is_none());
+        }
+    })
+    .await
+    .expect("P3 allow_public_https SSRF test timed out");
+}

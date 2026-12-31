@@ -21,6 +21,87 @@ impl PolicyEnforcer {
         self.check_outbound_connect(ip, port, true)
     }
 
+    /// Check an outbound connection authorized via `allow_public_https = true`.
+    /// Enforces strictly public IPs on port 443, `allow_outbound_tcp`,
+    /// `denied_cidrs`, and the shared `max_outbound_connections` ceiling
+    /// without requiring the public IP to belong to explicit `allowed_cidrs`.
+    pub(crate) fn check_outbound_public_https_connect(
+        &self,
+        ip: IpAddr,
+        port: u16,
+    ) -> Result<(), PolicyDenied> {
+        let dest_ip = ip.to_canonical();
+        if !self.policy.network.allow_public_https {
+            self.counters
+                .connection_denied_total
+                .fetch_add(1, Ordering::Relaxed);
+            return Err(PolicyDenied::DestinationDenied {
+                ip: dest_ip.to_string(),
+                reason: "allow_public_https is disabled".into(),
+            });
+        }
+        if port != 443 {
+            self.counters
+                .connection_denied_total
+                .fetch_add(1, Ordering::Relaxed);
+            return Err(PolicyDenied::DestinationDenied {
+                ip: dest_ip.to_string(),
+                reason: "allow_public_https permits port 443 only".into(),
+            });
+        }
+        if !common::policy::is_strictly_public_ip(dest_ip) {
+            self.counters
+                .connection_denied_total
+                .fetch_add(1, Ordering::Relaxed);
+            return Err(PolicyDenied::DestinationDenied {
+                ip: dest_ip.to_string(),
+                reason: "destination IP is not strictly public".into(),
+            });
+        }
+        if !self.policy.network.allow_outbound_tcp {
+            self.counters
+                .connection_denied_total
+                .fetch_add(1, Ordering::Relaxed);
+            return Err(PolicyDenied::NetworkDisabled { protocol: "tcp" });
+        }
+        if Self::ip_in_cidrs(dest_ip, &self.denied_cidrs_parsed) {
+            self.counters
+                .connection_denied_total
+                .fetch_add(1, Ordering::Relaxed);
+            return Err(PolicyDenied::DestinationDenied {
+                ip: dest_ip.to_string(),
+                reason: "destination in denied_cidrs".to_string(),
+            });
+        }
+        self.reserve_outbound_connection_slot()
+    }
+
+    fn reserve_outbound_connection_slot(&self) -> Result<(), PolicyDenied> {
+        let limit = self.policy.network.max_outbound_connections;
+        loop {
+            let current = self
+                .counters
+                .outbound_connections_active
+                .load(Ordering::Acquire);
+            if current >= limit {
+                self.counters
+                    .connection_denied_total
+                    .fetch_add(1, Ordering::Relaxed);
+                return Err(PolicyDenied::ConnectionLimitExceeded { current, limit });
+            }
+            if self
+                .counters
+                .outbound_connections_active
+                .compare_exchange(current, current + 1, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                self.local_outbound_connections_active
+                    .fetch_add(1, Ordering::AcqRel);
+                return Ok(());
+            }
+        }
+    }
+
     fn check_outbound_connect(
         &self,
         dest_ip: IpAddr,
@@ -70,31 +151,7 @@ impl PolicyEnforcer {
             });
         }
 
-        let limit = self.policy.network.max_outbound_connections;
-        loop {
-            let current = self
-                .counters
-                .outbound_connections_active
-                .load(Ordering::Acquire);
-            if current >= limit {
-                self.counters
-                    .connection_denied_total
-                    .fetch_add(1, Ordering::Relaxed);
-                return Err(PolicyDenied::ConnectionLimitExceeded { current, limit });
-            }
-            if self
-                .counters
-                .outbound_connections_active
-                .compare_exchange(current, current + 1, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-            {
-                self.local_outbound_connections_active
-                    .fetch_add(1, Ordering::AcqRel);
-                break;
-            }
-        }
-
-        Ok(())
+        self.reserve_outbound_connection_slot()
     }
 
     /// Record that an outbound connection was established.

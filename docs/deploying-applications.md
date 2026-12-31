@@ -1041,9 +1041,46 @@ Raw endpoint entries are IP/port literals with nonzero ports, not names or
 CIDRs. They deliberately grant transport access to that exact endpoint without
 HTTP hostname binding; omit them from HTTP-only tools and gateways. An egress
 profile requires nonempty allowed CIDRs and at least one HTTP name or raw TCP
-endpoint. `/0` ranges and an unlimited egress budget are rejected. Defaults for
-restrictive profiles declare a 16 MiB budget. Raw TCP payloads now consume that
-budget, including responses written on accepted sockets by CLI services.
+endpoint unless `allow_public_https = true` is explicitly enabled. `/0` ranges
+and an unlimited egress budget are rejected. Defaults for restrictive profiles
+declare a 16 MiB budget. Raw TCP payloads now consume that budget, including
+responses written on accepted sockets by CLI services.
+
+#### Public HTTPS collection (`allow_public_https = true`)
+
+Isolated web-collection components (WASI P2/P3 `wasi:http`) can opt into
+`allow_public_https = true` (default `false`, preserving the strict allowlist):
+
+```toml
+[policy.network]
+profile = "egress-allowlist"
+allow_public_https = true
+max_egress_bytes = 67108864
+max_outbound_connections = 16
+```
+
+When `allow_public_https = true`:
+
+- Only outbound `https://` requests on port `443` to valid public DNS hostnames
+  are permitted via the public-HTTPS path. Plaintext `http://`, ports other than
+  `443`, IPv4/IPv6 literals, single-label hostnames, and reserved local/private
+  domains (`.local`, `.localhost`, `.internal`, `.lan`, `.home.arpa`) are
+  rejected before any DNS lookup or TCP connect.
+- **Anti-SSRF & anti-DNS-rebinding**: DNS is resolved on the WCP host before
+  opening a socket; any resolved IP that is not strictly globally routable
+  (loopback `127.0.0.0/8` / `::1`, RFC 1918 `10/8` / `172.16/12` / `192.168/16`,
+  CGNAT `100.64/10`, link-local / metadata `169.254/16` / `fe80::/10`, ULA
+  `fc00::/7`, multicast, unspecified, documentation/reserved ranges, and
+  IPv4-mapped IPv6 privates) is rejected immediately before socket creation. The
+  TCP connection is opened directly to the validated public IP while TLS SNI and
+  certificate verification use the original DNS hostname.
+- Existing `max_egress_bytes`, `max_outbound_connections`, request/socket
+  timeouts, and node-level `denied_cidrs` remain enforced. Redirects are never
+  auto-followed by the host transport, so any subsequent hop is re-checked.
+- If `allowed_http_hosts` / `allowed_cidrs` are also configured (for example,
+  `127.0.0.1/32` for the node-local `.internal` mesh or an explicit internal
+  service), those explicit targets remain honored alongside public HTTPS.
+  `isolated` and `mesh-only` profiles reject `allow_public_https = true`.
 
 Restrictive profiles deny loopback except the exact mesh address, link-local,
 unspecified, multicast, IPv4 `0.0.0.0/8` and `240.0.0.0/4`, and the metadata address

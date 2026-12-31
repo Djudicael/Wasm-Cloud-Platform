@@ -139,6 +139,19 @@ fn display_network_policy(policy: &serde_json::Value) {
         .unwrap_or_else(|| "allowed (default)".green());
     println!("  dns: {}", dns);
 
+    let public_https = policy
+        .get("allow_public_https")
+        .and_then(|v| v.as_bool())
+        .map(|b| {
+            if b {
+                "allowed (https:443 strictly public IPs)".green()
+            } else {
+                "denied".red()
+            }
+        })
+        .unwrap_or_else(|| "denied (default)".red());
+    println!("  public_https: {}", public_https);
+
     let allowed_cidrs = policy
         .get("allowed_cidrs")
         .and_then(|v| v.as_array())

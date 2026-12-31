@@ -42,6 +42,77 @@ pub fn is_mesh_address(address: SocketAddr) -> bool {
         && address.port() == crate::INTERNAL_GATEWAY_PORT
 }
 
+const RESERVED_PUBLIC_HTTPS_SUFFIXES: &[&str] =
+    &[".local", ".localhost", ".internal", ".lan", ".home.arpa"];
+
+/// Validate that `host` is a canonical public DNS name eligible for
+/// `allow_public_https = true` (rejects IP literals, single-label hosts,
+/// and local/private domains `.local`, `.localhost`, `.internal`, `.lan`,
+/// and `.home.arpa`).
+pub fn is_public_https_hostname(host: &str) -> Result<String, &'static str> {
+    let canonical = canonical_http_host(host).map_err(|_| "invalid public HTTPS hostname")?;
+    let Some((_, tld)) = canonical.rsplit_once('.') else {
+        return Err("single-label hostname is prohibited for allow_public_https");
+    };
+    // RFC 3696 §2 / ICANN: public DNS TLDs are either alphabetic (>= 2 chars)
+    // or punycode (`xn--...`). This rejects octal/hex/shorthand IPv4 literals
+    // such as `0177.0.0.1`, `127.1`, `0x7f.0.0.1`, or `1.1` before DNS.
+    let valid_tld =
+        tld.len() >= 2 && (tld.bytes().all(|b| b.is_ascii_alphabetic()) || tld.starts_with("xn--"));
+    if !valid_tld {
+        return Err("numeric or non-public TLD is prohibited for allow_public_https");
+    }
+    if matches!(
+        canonical.as_str(),
+        "localhost" | "local" | "internal" | "lan" | "home.arpa"
+    ) || RESERVED_PUBLIC_HTTPS_SUFFIXES
+        .iter()
+        .any(|suffix| canonical.ends_with(suffix))
+    {
+        return Err("local or internal domain is prohibited for allow_public_https");
+    }
+    Ok(canonical)
+}
+
+/// Returns true only if the canonicalized IP is strictly globally routable on
+/// the public Internet (rejects loopback, RFC 1918, CGNAT 100.64/10,
+/// link-local/metadata, ULA fc00::/7, multicast, unspecified, documentation,
+/// benchmarking, 6to4/Teredo/ORCHID/NAT64, reserved ranges, and IPv4-mapped
+/// IPv6 private/reserved addresses).
+pub fn is_strictly_public_ip(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => {
+            let octets = v4.octets();
+            !(v4.is_private()
+                || v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || v4.is_unspecified()
+                || v4.is_documentation()
+                || octets[0] == 0 // 0.0.0.0/8 "this network"
+                || octets[0] >= 240 // 240.0.0.0/4 reserved
+                || (octets[0] == 100 && (octets[1] & 0b1100_0000) == 64) // 100.64.0.0/10 CGNAT & 100.100.100.200
+                || octets[..3] == [192, 0, 0] // 192.0.0.0/24 IETF protocol assignments
+                || octets[..3] == [192, 88, 99] // 192.88.99.0/24 deprecated 6to4 relay anycast (RFC 7526)
+                || (octets[0] == 198 && (octets[1] & 0b1111_1110) == 18)) // 198.18.0.0/15 benchmarking
+        }
+        IpAddr::V6(v6) => {
+            let segs = v6.segments();
+            // Only IANA global unicast 2000::/3, minus special-purpose sub-blocks.
+            let in_global_unicast = (segs[0] & 0xe000) == 0x2000;
+            let is_special = (segs[0] == 0x2001 && segs[1] == 0x0000) // 2001::/32 Teredo
+                || (segs[0] == 0x2001 && segs[1] == 0x0002 && segs[2] == 0) // 2001:2::/48 benchmarking
+                || (segs[0] == 0x2001 && (segs[1] & 0xfff0) == 0x0010) // 2001:10::/28 ORCHID
+                || (segs[0] == 0x2001 && (segs[1] & 0xfff0) == 0x0020) // 2001:20::/28 ORCHIDv2 (RFC 7343)
+                || (segs[0] == 0x2001 && segs[1] == 0x0db8) // 2001:db8::/32 documentation
+                || (segs[0] == 0x3fff && (segs[1] & 0xf000) == 0x0000) // 3fff::/20 documentation (RFC 9637)
+                || segs[0] == 0x2002; // 2002::/16 6to4
+            in_global_unicast && !is_special
+        }
+    }
+}
+
 /// Returns true if the canonicalized IP belongs to a reserved, loopback,
 /// link-local, metadata, ULA, CGNAT, NAT64, 6to4, or unspecified range.
 pub fn is_reserved_or_metadata_ip(ip: IpAddr) -> bool {
@@ -86,12 +157,27 @@ impl NetworkPolicy {
             return Err("unspecified destination address is prohibited");
         }
         let Some(profile) = self.profile else {
+            if self.allow_public_https && !http {
+                if self.allowed_cidrs.is_empty() {
+                    return Err(
+                        "allow_public_https denies direct raw socket connections without allowed_cidrs",
+                    );
+                }
+                if !is_mesh_address(address) && is_reserved_or_metadata_ip(ip) {
+                    return Err("allow_public_https prohibits reserved or metadata destination");
+                }
+            }
             return Ok(());
         };
         if profile == NetworkProfile::Isolated {
             return Err("isolated profile denies outbound traffic");
         }
         if is_mesh_address(address) {
+            if profile == NetworkProfile::EgressAllowlist && self.allowed_cidrs.is_empty() {
+                return Err(
+                    "egress-allowlist requires 127.0.0.1/32 in allowed_cidrs to access local mesh",
+                );
+            }
             return Ok(());
         }
         if profile == NetworkProfile::MeshOnly {
@@ -131,6 +217,12 @@ impl NetworkPolicy {
             return Err("restrictive profiles prohibit raw WASI DNS; approved HTTP names resolve inside the HTTP transport".into());
         }
         match profile {
+            NetworkProfile::Isolated if self.allow_public_https => {
+                return Err("isolated profile cannot enable allow_public_https".into())
+            }
+            NetworkProfile::MeshOnly if self.allow_public_https => {
+                return Err("mesh-only profile cannot enable allow_public_https".into())
+            }
             NetworkProfile::Isolated if self.allow_outbound_tcp || self.allow_dns => {
                 return Err("isolated profile prohibits outbound TCP and DNS".into())
             }
@@ -141,11 +233,14 @@ impl NetworkPolicy {
                 )
             }
             NetworkProfile::EgressAllowlist => {
-                if self.allowed_cidrs.is_empty()
-                    || self.allowed_http_hosts.is_empty() && self.allowed_tcp_endpoints.is_empty()
+                let has_explicit_targets =
+                    !self.allowed_http_hosts.is_empty() || !self.allowed_tcp_endpoints.is_empty();
+                if (!self.allow_public_https
+                    && (self.allowed_cidrs.is_empty() || !has_explicit_targets))
+                    || (has_explicit_targets && self.allowed_cidrs.is_empty())
                 {
                     return Err(
-                        "egress-allowlist requires allowed_cidrs and HTTP hosts or exact TCP endpoints".into(),
+                        "egress-allowlist requires allowed_cidrs and HTTP hosts or exact TCP endpoints (or allow_public_https = true)".into(),
                     );
                 }
                 if self.allowed_cidrs.iter().any(|cidr| {
@@ -517,5 +612,187 @@ mod endpoint_tests {
                 .check_profile_destination(address.parse().unwrap(), false)
                 .is_err());
         }
+    }
+
+    #[test]
+    fn allow_public_https_hostname_and_ip_classifiers_reject_private_and_local_targets() {
+        for valid in [
+            "example.com",
+            "Sub.Example.ORG.",
+            "api-v2.news.co.uk",
+            "xn--bcher-kva.xn--p1ai",
+        ] {
+            assert!(
+                is_public_https_hostname(valid).is_ok(),
+                "expected valid public hostname: {valid}"
+            );
+        }
+        for invalid in [
+            "127.0.0.1",
+            "169.254.169.254",
+            "10.0.0.1",
+            "::1",
+            "1.1.1.1",
+            "93.184.216.34",
+            "0177.0.0.1",
+            "127.1",
+            "10.1",
+            "1.1",
+            "0x7f.0.0.1",
+            "0x01.0x01.0x01.0x01",
+            "169.254.43518",
+            "localhost",
+            "localhost.",
+            "sub.localhost",
+            "printer.local",
+            "svc.agents.internal",
+            "foo.internal",
+            "box.lan",
+            "router.home.arpa",
+            "home.arpa",
+            "metadata",
+            "*.example.com",
+        ] {
+            assert!(
+                is_public_https_hostname(invalid).is_err(),
+                "expected rejected hostname: {invalid}"
+            );
+        }
+
+        for public_ip in [
+            "1.1.1.1",
+            "8.8.8.8",
+            "93.184.216.34",
+            "::ffff:93.184.216.34",
+            "2606:2800:220:1:248:1893:25c8:1946",
+        ] {
+            assert!(
+                is_strictly_public_ip(public_ip.parse().unwrap()),
+                "expected strictly public IP: {public_ip}"
+            );
+        }
+        for non_public_ip in [
+            "127.0.0.1",
+            "127.255.255.254",
+            "::1",
+            "10.0.0.1",
+            "172.16.0.1",
+            "172.31.255.254",
+            "192.168.1.1",
+            "100.64.0.1",
+            "100.100.100.200",
+            "100.127.255.254",
+            "169.254.169.254",
+            "fe80::1",
+            "fc00::1",
+            "fd00:ec2::254",
+            "224.0.0.1",
+            "ff02::1",
+            "0.0.0.0",
+            "0.1.2.3",
+            "::",
+            "240.0.0.1",
+            "255.255.255.255",
+            "192.0.0.1",
+            "192.0.2.1",
+            "192.88.99.1",
+            "198.18.0.1",
+            "198.51.100.1",
+            "203.0.113.1",
+            "2001:db8::1",
+            "2001:20::1",
+            "3fff::1",
+            "64:ff9b::10.0.0.1",
+            "2002:7f00:1::1",
+            "2001::1",
+            "::ffff:127.0.0.1",
+            "::ffff:10.0.0.1",
+            "::ffff:172.16.0.1",
+            "::ffff:192.168.1.1",
+            "::ffff:100.64.0.1",
+            "::ffff:169.254.169.254",
+            "::ffff:0.0.0.0",
+        ] {
+            assert!(
+                !is_strictly_public_ip(non_public_ip.parse().unwrap()),
+                "expected non-public IP to be rejected: {non_public_ip}"
+            );
+        }
+    }
+
+    #[test]
+    fn allow_public_https_profile_validation_and_defaults() {
+        // Default is false.
+        let default_net = PolicyConfig::default().resolve(8080).unwrap().network;
+        assert!(!default_net.allow_public_https);
+
+        // EgressAllowlist + allow_public_https works without explicit CIDRs/hosts,
+        // keeps DNS/UDP disabled, requires positive egress cap, and blocks raw TCP + mesh.
+        let public_only = PolicyConfig {
+            network: Some(NetworkPolicyConfig {
+                profile: Some(NetworkProfile::EgressAllowlist),
+                allow_public_https: Some(true),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+        .resolve(8080)
+        .unwrap()
+        .network;
+        assert!(public_only.allow_public_https);
+        assert!(!public_only.allow_dns);
+        assert!(!public_only.allow_outbound_udp);
+        assert!(public_only.max_egress_bytes > 0);
+        assert!(public_only
+            .check_profile_destination("127.0.0.1:9080".parse().unwrap(), true)
+            .is_err());
+        assert!(public_only
+            .check_profile_destination("93.184.216.34:443".parse().unwrap(), false)
+            .is_err());
+
+        // Combining explicit allowed_http_hosts with allow_public_https still requires allowed_cidrs.
+        let missing_cidrs = PolicyConfig {
+            network: Some(NetworkPolicyConfig {
+                profile: Some(NetworkProfile::EgressAllowlist),
+                allow_public_https: Some(true),
+                allowed_http_hosts: Some(vec!["internal.corp.test".into()]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(missing_cidrs.resolve(8080).is_err());
+
+        // Isolated and MeshOnly profiles reject allow_public_https.
+        for forbidden_profile in [NetworkProfile::Isolated, NetworkProfile::MeshOnly] {
+            let bad = PolicyConfig {
+                network: Some(NetworkPolicyConfig {
+                    profile: Some(forbidden_profile),
+                    allow_public_https: Some(true),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            assert!(
+                bad.resolve(8080).is_err(),
+                "{forbidden_profile:?} must reject allow_public_https"
+            );
+        }
+
+        // Standalone allow_public_https without profile disables raw DNS and raw TCP by default.
+        let standalone = PolicyConfig {
+            network: Some(NetworkPolicyConfig {
+                allow_public_https: Some(true),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+        .resolve(8080)
+        .unwrap()
+        .network;
+        assert!(standalone.allow_public_https);
+        assert!(!standalone.allow_dns);
+        assert!(standalone
+            .check_profile_destination("93.184.216.34:443".parse().unwrap(), false)
+            .is_err());
     }
 }

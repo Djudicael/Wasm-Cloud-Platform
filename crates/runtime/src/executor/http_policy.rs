@@ -2,11 +2,15 @@
 //! socket addresses are passed to connect; TLS still verifies the URI hostname.
 
 use super::{
-    socket_policy::compose_http_addr_check, SocketAddrCheckFn, SocketAddrUse, SocketPolicyCheck,
+    socket_policy::{compose_http_addr_check, compose_public_https_addr_check},
+    SocketAddrCheckFn, SocketAddrUse, SocketPolicyCheck,
 };
 use crate::policy_tracker::PolicyEnforcer;
 use bytes::Bytes;
-use common::policy::{canonical_http_host, is_mesh_address, is_mesh_http_host, NetworkProfile};
+use common::policy::{
+    canonical_http_host, is_mesh_address, is_mesh_http_host, is_public_https_hostname,
+    NetworkProfile,
+};
 use futures::future::poll_fn;
 use http_body_util::BodyExt;
 use hyper::body::{Body, Frame, Incoming, SizeHint};
@@ -200,7 +204,10 @@ impl OutboundMtlsClient {
 pub(super) struct PolicyHttpHooks {
     enforcer: PolicyEnforcer,
     check: SocketAddrCheckFn,
+    public_https_check: SocketAddrCheckFn,
     resolver: Resolver,
+    #[cfg(test)]
+    dial_override: Option<Arc<dyn Fn(SocketAddr) -> SocketAddr + Send + Sync>>,
     tls: Arc<rustls::ClientConfig>,
     outbound_mtls: Option<Arc<OutboundMtlsClient>>,
     limits: HttpLimits,
@@ -246,14 +253,15 @@ impl PolicyHttpHooks {
     }
 
     pub(super) fn new(enforcer: PolicyEnforcer, extra: Option<SocketAddrCheckFn>) -> Self {
-        let check = compose_http_addr_check(
-            SocketPolicyCheck::from_instance_policy(&enforcer.policy),
-            enforcer.clone(),
-            extra,
-        );
+        let policy_snapshot = SocketPolicyCheck::from_instance_policy(&enforcer.policy);
+        let check =
+            compose_http_addr_check(policy_snapshot.clone(), enforcer.clone(), extra.clone());
+        let public_https_check =
+            compose_public_https_addr_check(policy_snapshot, enforcer.clone(), extra);
         Self {
             enforcer,
             check,
+            public_https_check,
             resolver: Arc::new(|host, port| {
                 Box::pin(async move {
                     tokio::net::lookup_host((host.as_str(), port))
@@ -261,6 +269,8 @@ impl PolicyHttpHooks {
                         .map(Iterator::collect)
                 })
             }),
+            #[cfg(test)]
+            dial_override: None,
             tls: shared_default_tls_config(),
             outbound_mtls: None,
             limits: HttpLimits::default(),
@@ -272,29 +282,115 @@ impl PolicyHttpHooks {
         self
     }
 
-    async fn connect(&self, host: &str, port: u16) -> Result<PolicyStream, Error> {
+    async fn dial_validated(
+        &self,
+        address: SocketAddr,
+        slot: ConnectionSlot,
+    ) -> Result<PolicyStream, Error> {
+        #[cfg(test)]
+        let target = self
+            .dial_override
+            .as_ref()
+            .map(|override_fn| override_fn(address))
+            .unwrap_or(address);
+        #[cfg(not(test))]
+        let target = address;
+
+        let socket = if target.is_ipv4() {
+            TcpSocket::new_v4()
+        } else {
+            TcpSocket::new_v6()
+        }
+        .map_err(Error::Connect)?;
+        let bind = if target.is_ipv4() {
+            "0.0.0.0:0"
+        } else {
+            "[::]:0"
+        };
+        socket
+            .bind(bind.parse().expect("literal bind address"))
+            .map_err(Error::Connect)?;
+        let source_port = socket.local_addr().map_err(Error::Connect)?.port();
+        if !self
+            .enforcer
+            .counters
+            .track_host_tcp_close(source_port, target.port())
+        {
+            self.enforcer
+                .counters
+                .connection_denied_total
+                .fetch_add(1, Ordering::Relaxed);
+            return Err(Error::ConnectionLimitReached);
+        }
+        let stream = socket.connect(target).await.map_err(Error::Connect)?;
+        let _ = stream.set_nodelay(true);
+        Ok(PolicyStream { stream, slot })
+    }
+
+    async fn connect(&self, host: &str, port: u16, tls: bool) -> Result<PolicyStream, Error> {
         let profile = self.enforcer.policy.network.profile;
+        let allow_public_https = self.enforcer.policy.network.allow_public_https;
         let literal = host
             .parse::<IpAddr>()
             .ok()
             .map(|ip| SocketAddr::new(ip, port));
         let local_mesh = literal.is_some_and(is_mesh_address);
-        let mesh_name = profile.is_some() && is_mesh_http_host(host);
+        let mesh_name = (profile.is_some() || allow_public_https) && is_mesh_http_host(host);
         if mesh_name && port != common::INTERNAL_GATEWAY_PORT {
             return Err(Error::DestinationIpProhibited);
         }
         if profile == Some(NetworkProfile::MeshOnly) && !mesh_name && !local_mesh {
             return Err(Error::HttpRequestDenied);
         }
+        if allow_public_https
+            && (mesh_name || local_mesh)
+            && self.enforcer.policy.network.allowed_cidrs.is_empty()
+        {
+            return Err(Error::HttpRequestDenied);
+        }
+
         let allowed_hosts = &self.enforcer.policy.network.allowed_http_hosts;
+        let explicitly_allowed_host = !allowed_hosts.is_empty()
+            && canonical_http_host(host).is_ok_and(|h| allowed_hosts.contains(&h));
+
+        if allow_public_https && !mesh_name && !local_mesh && !explicitly_allowed_host {
+            if !tls || port != 443 {
+                return Err(Error::HttpRequestDenied);
+            }
+            let canonical_host =
+                is_public_https_hostname(host).map_err(|_| Error::HttpRequestDenied)?;
+            self.enforcer
+                .counters
+                .dns_lookups_total
+                .fetch_add(1, Ordering::Relaxed);
+            let addresses =
+                (self.resolver)(canonical_host, 443)
+                    .await
+                    .map_err(|_| Error::DnsError {
+                        rcode: None,
+                        info_code: None,
+                    })?;
+            let mut last_error = Error::DestinationIpProhibited;
+            for raw_addr in addresses {
+                let address = SocketAddr::new(raw_addr.ip().to_canonical(), 443);
+                if !(self.public_https_check)(address, SocketAddrUse::TcpConnect).await {
+                    continue;
+                }
+                let slot = ConnectionSlot(self.enforcer.clone());
+                match self.dial_validated(address, slot).await {
+                    Ok(stream) => return Ok(stream),
+                    Err(err) => last_error = err,
+                }
+            }
+            return Err(last_error);
+        }
+
         if (!allowed_hosts.is_empty() || profile == Some(NetworkProfile::EgressAllowlist))
             && !mesh_name
             && !local_mesh
+            && !explicitly_allowed_host
         {
-            let host = canonical_http_host(host).map_err(|_| Error::HttpRequestDenied)?;
-            if !allowed_hosts.contains(&host) {
-                return Err(Error::HttpRequestDenied);
-            }
+            return Err(Error::HttpRequestDenied);
         }
         let addresses = if mesh_name {
             vec![SocketAddr::from((
@@ -305,7 +401,9 @@ impl PolicyHttpHooks {
             match host.parse::<IpAddr>() {
                 Ok(ip) => vec![SocketAddr::new(ip, port)],
                 Err(_) => {
-                    if profile == Some(NetworkProfile::EgressAllowlist) {
+                    if profile == Some(NetworkProfile::EgressAllowlist)
+                        || (allow_public_https && explicitly_allowed_host)
+                    {
                         // The exact hostname was authorized above. Raw WASI
                         // DNS remains disabled, preventing an alternate DNS
                         // exfiltration path around the HTTP hostname list.
@@ -335,38 +433,9 @@ impl PolicyHttpHooks {
             // The composed check reserves exactly one slot; every subsequent
             // error/cancellation releases it, even before a TCP socket exists.
             let slot = ConnectionSlot(self.enforcer.clone());
-            let socket = if address.is_ipv4() {
-                TcpSocket::new_v4()
-            } else {
-                TcpSocket::new_v6()
-            }
-            .map_err(Error::Connect)?;
-            let bind = if address.is_ipv4() {
-                "0.0.0.0:0"
-            } else {
-                "[::]:0"
-            };
-            socket
-                .bind(bind.parse().expect("literal bind address"))
-                .map_err(Error::Connect)?;
-            let source_port = socket.local_addr().map_err(Error::Connect)?.port();
-            if !self
-                .enforcer
-                .counters
-                .track_host_tcp_close(source_port, address.port())
-            {
-                self.enforcer
-                    .counters
-                    .connection_denied_total
-                    .fetch_add(1, Ordering::Relaxed);
-                return Err(Error::ConnectionLimitReached);
-            }
-            match socket.connect(address).await {
-                Ok(stream) => {
-                    let _ = stream.set_nodelay(true);
-                    return Ok(PolicyStream { stream, slot });
-                }
-                Err(err) => last_error = Error::Connect(err),
+            match self.dial_validated(address, slot).await {
+                Ok(stream) => return Ok(stream),
+                Err(err) => last_error = err,
             }
         }
         Err(last_error)
@@ -418,13 +487,14 @@ impl PolicyHttpHooks {
             }
             None => return Err(Error::HttpRequestUriInvalid),
         };
-        let stream = timeout_at(connect_deadline, self.connect(host, port))
+        let stream = timeout_at(connect_deadline, self.connect(host, port, tls))
             .await
             .map_err(|_| Error::ConnectionTimeout)??;
         // Always derive TLS identity from the original authority, never the
         // approved address or a caller-supplied Host header.
         let (stream, negotiated_h2): (Box<dyn HttpStream>, bool) = if tls {
-            let name = rustls::pki_types::ServerName::try_from(host.to_owned())
+            let sni_host = host.strip_suffix('.').unwrap_or(host);
+            let name = rustls::pki_types::ServerName::try_from(sni_host.to_owned())
                 .map_err(|_| Error::HttpRequestUriInvalid)?;
             let tls_config = self
                 .outbound_mtls

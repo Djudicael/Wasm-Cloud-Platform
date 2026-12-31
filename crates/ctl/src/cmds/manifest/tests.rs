@@ -492,3 +492,52 @@ egress_drain_timeout_secs = 45
     let decoded: DeployManifest = toml::from_str(&encoded).unwrap();
     assert_eq!(decoded.to_app_config().policy, cfg.policy);
 }
+
+#[test]
+fn allow_public_https_policy_round_trips_through_manifest_and_defaults_false() {
+    let public_toml = r#"
+[app]
+name = "web-collector"
+version = "v1"
+namespace = "agents"
+
+[policy.network]
+profile = "egress-allowlist"
+allow_public_https = true
+max_egress_bytes = 67108864
+max_outbound_connections = 16
+"#;
+    let manifest: DeployManifest = toml::from_str(public_toml).unwrap();
+    let cfg = manifest.to_app_config();
+    let resolved = cfg.policy.as_ref().unwrap().resolve(8080).unwrap();
+    assert!(resolved.network.allow_public_https);
+    assert!(!resolved.network.allow_dns);
+    assert!(!resolved.network.allow_outbound_udp);
+    assert_eq!(resolved.network.max_egress_bytes, 67_108_864);
+    assert_eq!(resolved.network.max_outbound_connections, 16);
+
+    let exported = super::conversion::manifest_from_config(&cfg, None, &[]);
+    let encoded = toml::to_string(&exported).unwrap();
+    let decoded: DeployManifest = toml::from_str(&encoded).unwrap();
+    assert_eq!(decoded.to_app_config().policy, cfg.policy);
+
+    let default_toml = r#"
+[app]
+name = "strict-app"
+version = "v1"
+
+[policy.network]
+profile = "egress-allowlist"
+allowed_http_hosts = ["models.example.com"]
+allowed_cidrs = ["203.0.113.0/24"]
+"#;
+    let default_manifest: DeployManifest = toml::from_str(default_toml).unwrap();
+    let default_resolved = default_manifest
+        .to_app_config()
+        .policy
+        .as_ref()
+        .unwrap()
+        .resolve(8080)
+        .unwrap();
+    assert!(!default_resolved.network.allow_public_https);
+}

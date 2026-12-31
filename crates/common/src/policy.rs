@@ -7,12 +7,16 @@ use serde::{Deserialize, Serialize};
 use std::path::{Component, Path};
 mod network_profiles;
 pub use network_profiles::{
-    canonical_http_host, is_mesh_address, is_mesh_http_host, is_reserved_or_metadata_ip,
-    NetworkAdmissionConfig, NetworkProfile,
+    canonical_http_host, is_mesh_address, is_mesh_http_host, is_public_https_hostname,
+    is_reserved_or_metadata_ip, is_strictly_public_ip, NetworkAdmissionConfig, NetworkProfile,
 };
 
 fn is_zero_u64(value: &u64) -> bool {
     *value == 0
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// Optional host-managed outbound mTLS client identity for external HTTPS calls.
@@ -71,6 +75,11 @@ impl OutboundMtlsPolicy {
 pub struct NetworkPolicy {
     #[serde(default)]
     pub profile: Option<NetworkProfile>,
+    /// Allow outbound HTTPS (port 443 only) to strictly public DNS hostnames
+    /// whose host-resolved IP addresses are globally routable (anti-SSRF /
+    /// anti-DNS-rebinding). Defaults to `false` to preserve strict allowlist behavior.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub allow_public_https: bool,
     #[serde(default)]
     pub allowed_http_hosts: Vec<String>,
     #[serde(default)]
@@ -137,6 +146,7 @@ impl Default for NetworkPolicy {
     fn default() -> Self {
         NetworkPolicy {
             profile: None,
+            allow_public_https: false,
             allowed_http_hosts: Vec::new(),
             allowed_tcp_endpoints: Vec::new(),
             allow_outbound_tcp: true,
@@ -285,6 +295,8 @@ pub struct PolicyConfig {
 pub struct NetworkPolicyConfig {
     #[serde(default)]
     pub profile: Option<NetworkProfile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_public_https: Option<bool>,
     pub allowed_http_hosts: Option<Vec<String>>,
     pub allowed_tcp_endpoints: Option<Vec<String>>,
     pub allow_outbound_tcp: Option<bool>,
@@ -334,6 +346,15 @@ impl PolicyConfig {
             if profile == NetworkProfile::MeshOnly {
                 net_default.allowed_cidrs = vec!["127.0.0.1/32".into()];
             }
+        } else if self
+            .network
+            .as_ref()
+            .and_then(|net| net.allow_public_https)
+            .unwrap_or(false)
+        {
+            // Host-side HTTP transport resolves DNS internally; disable raw
+            // WASI DNS by default so guests cannot bypass public-HTTPS checks.
+            net_default.allow_dns = false;
         }
         let fs_default = FilesystemPolicy::default();
 
@@ -354,6 +375,9 @@ impl PolicyConfig {
                 }
                 NetworkPolicy {
                     profile: cfg.profile,
+                    allow_public_https: cfg
+                        .allow_public_https
+                        .unwrap_or(net_default.allow_public_https),
                     allowed_http_hosts: cfg.allowed_http_hosts.clone().unwrap_or_default(),
                     allowed_tcp_endpoints: cfg
                         .allowed_tcp_endpoints

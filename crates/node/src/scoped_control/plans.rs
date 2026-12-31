@@ -391,6 +391,7 @@ fn enforce_scoped_policy_non_widening(
     if (next_net.allow_outbound_tcp && !base_net.allow_outbound_tcp)
         || (next_net.allow_outbound_udp && !base_net.allow_outbound_udp)
         || (next_net.allow_dns && !base_net.allow_dns)
+        || (next_net.allow_public_https && !base_net.allow_public_https)
     {
         return Err(StatusCode::FORBIDDEN);
     }
@@ -692,5 +693,36 @@ mod field_tests {
             &json!({"values":[{"unknown":1}]}),
             &json!({"values":[{}]})
         ));
+    }
+
+    #[test]
+    fn scoped_policy_non_widening_blocks_enabling_allow_public_https() {
+        let mut base = AppConfig::default_for(AppId::new_namespaced("agents", "collector", "v1"));
+        base.policy = Some(common::policy::PolicyConfig {
+            network: Some(common::policy::NetworkPolicyConfig {
+                profile: Some(common::policy::NetworkProfile::EgressAllowlist),
+                allowed_http_hosts: Some(vec!["models.example.com".into()]),
+                allowed_cidrs: Some(vec!["93.184.216.0/24".into()]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+
+        let mut widened = base.clone();
+        widened
+            .policy
+            .as_mut()
+            .unwrap()
+            .network
+            .as_mut()
+            .unwrap()
+            .allow_public_https = Some(true);
+
+        assert_eq!(
+            enforce_scoped_policy_non_widening(Some(&base), &widened),
+            Err(StatusCode::FORBIDDEN)
+        );
+        assert!(enforce_scoped_policy_non_widening(Some(&widened), &widened).is_ok());
+        assert!(enforce_scoped_policy_non_widening(Some(&widened), &base).is_ok());
     }
 }
