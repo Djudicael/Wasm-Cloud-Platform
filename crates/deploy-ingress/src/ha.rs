@@ -94,42 +94,86 @@ async fn replicate_artifact_locally(
     Ok(())
 }
 
+fn apply_node_load(store: &Store, event: Event, seen_at: u64) {
+    if let Event::NodeLoad {
+        node_id,
+        active_instances,
+        proxy_address,
+        ..
+    } = event
+    {
+        let mut record = store
+            .load_cluster_node(&node_id)
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| ClusterNodeRecord {
+                node_id: node_id.clone(),
+                last_seen_unix_secs: seen_at,
+                joined_at_unix_secs: Some(seen_at),
+                health_status: NodeHealthStatus::Healthy,
+                proxy_address: Some(proxy_address.clone()),
+                artifact_server_url: None,
+                protocol_version: Some(PROTOCOL_VERSION),
+                binary_version: None,
+                secret_transport_public_key: None,
+                accepting_requests: Some(true),
+                active_instances: Some(active_instances),
+                deployed_apps: None,
+            });
+        // Preserve monotonic last_seen so a replayed JetStream snapshot never
+        // overwrites a fresher live heartbeat.
+        if seen_at >= record.last_seen_unix_secs {
+            record.last_seen_unix_secs = seen_at;
+            record.proxy_address = Some(proxy_address);
+            record.active_instances = Some(active_instances);
+        }
+        let _ = store.save_cluster_node(&record);
+    }
+}
+
+fn apply_node_joined(store: &Store, event: Event, seen_at: u64) {
+    if let Event::NodeJoined {
+        node_id,
+        artifact_server_url,
+        protocol_version,
+        binary_version,
+        ..
+    } = event
+    {
+        let mut record = store
+            .load_cluster_node(&node_id)
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| ClusterNodeRecord {
+                node_id: node_id.clone(),
+                last_seen_unix_secs: seen_at,
+                joined_at_unix_secs: Some(seen_at),
+                health_status: NodeHealthStatus::Healthy,
+                proxy_address: None,
+                artifact_server_url: Some(artifact_server_url.clone()),
+                protocol_version: Some(protocol_version),
+                binary_version: Some(binary_version.clone()),
+                secret_transport_public_key: None,
+                accepting_requests: Some(true),
+                active_instances: Some(0),
+                deployed_apps: Some(0),
+            });
+        record.last_seen_unix_secs = record.last_seen_unix_secs.max(seen_at);
+        record.artifact_server_url = Some(artifact_server_url);
+        record.protocol_version = Some(protocol_version);
+        if !binary_version.trim().is_empty() {
+            record.binary_version = Some(binary_version);
+        }
+        let _ = store.save_cluster_node(&record);
+    }
+}
+
 pub async fn subscribe_cluster_updates(bus: &NatsBus, store: Store) -> Result<(), PlatformError> {
     let store_for_load = store.clone();
     bus.subscribe("node.load.>", move |event| {
         let store = store_for_load.clone();
         async move {
-            if let Event::NodeLoad {
-                node_id,
-                active_instances,
-                proxy_address,
-                ..
-            } = event
-            {
-                let now = now_unix_secs();
-                let mut record = store
-                    .load_cluster_node(&node_id)
-                    .ok()
-                    .flatten()
-                    .unwrap_or_else(|| ClusterNodeRecord {
-                        node_id: node_id.clone(),
-                        last_seen_unix_secs: now,
-                        joined_at_unix_secs: Some(now),
-                        health_status: NodeHealthStatus::Healthy,
-                        proxy_address: Some(proxy_address.clone()),
-                        artifact_server_url: None,
-                        protocol_version: Some(PROTOCOL_VERSION),
-                        binary_version: None,
-                        secret_transport_public_key: None,
-                        accepting_requests: Some(true),
-                        active_instances: Some(active_instances),
-                        deployed_apps: None,
-                    });
-                record.last_seen_unix_secs = now;
-                record.proxy_address = Some(proxy_address);
-                record.active_instances = Some(active_instances);
-                let _ = store.save_cluster_node(&record);
-            }
+            apply_node_load(&store, event, now_unix_secs());
         }
     })
     .await?;
@@ -138,44 +182,39 @@ pub async fn subscribe_cluster_updates(bus: &NatsBus, store: Store) -> Result<()
     bus.subscribe("cluster.node_joined.>", move |event| {
         let store = store_for_join.clone();
         async move {
-            if let Event::NodeJoined {
-                node_id,
-                artifact_server_url,
-                protocol_version,
-                binary_version,
-                ..
-            } = event
-            {
-                let now = now_unix_secs();
-                let mut record = store
-                    .load_cluster_node(&node_id)
-                    .ok()
-                    .flatten()
-                    .unwrap_or_else(|| ClusterNodeRecord {
-                        node_id: node_id.clone(),
-                        last_seen_unix_secs: now,
-                        joined_at_unix_secs: Some(now),
-                        health_status: NodeHealthStatus::Healthy,
-                        proxy_address: None,
-                        artifact_server_url: Some(artifact_server_url.clone()),
-                        protocol_version: Some(protocol_version),
-                        binary_version: Some(binary_version.clone()),
-                        secret_transport_public_key: None,
-                        accepting_requests: Some(true),
-                        active_instances: Some(0),
-                        deployed_apps: Some(0),
-                    });
-                record.last_seen_unix_secs = now;
-                record.artifact_server_url = Some(artifact_server_url);
-                record.protocol_version = Some(protocol_version);
-                if !binary_version.trim().is_empty() {
-                    record.binary_version = Some(binary_version);
-                }
-                let _ = store.save_cluster_node(&record);
-            }
+            apply_node_joined(&store, event, now_unix_secs());
         }
     })
     .await?;
+
+    // Hydrate cluster membership immediately from the latest per-node events
+    // already persisted in the NODE JetStream stream so newly started or
+    // promoted deploy-ingress instances do not miss nodes that joined earlier.
+    let replay_timeout = std::time::Duration::from_millis(500);
+    for filter in ["cluster.node_joined.>", "node.load.>"] {
+        match bus
+            .fetch_last_per_subject("NODE", filter, 1024, replay_timeout)
+            .await
+        {
+            Ok(events) => {
+                for (event, published_secs) in events {
+                    let seen_at = published_secs.unwrap_or_else(now_unix_secs);
+                    match &event {
+                        Event::NodeJoined { .. } => apply_node_joined(&store, event, seen_at),
+                        Event::NodeLoad { .. } => apply_node_load(&store, event, seen_at),
+                        _ => {}
+                    }
+                }
+            }
+            Err(err) => {
+                warn!(
+                    filter = %filter,
+                    error = %err,
+                    "failed to hydrate deploy-ingress cluster registry from JetStream"
+                );
+            }
+        }
+    }
 
     Ok(())
 }

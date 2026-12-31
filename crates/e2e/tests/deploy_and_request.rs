@@ -215,11 +215,14 @@ struct DeployIngressHealth {
     is_leader: bool,
     leader_ingress_id: Option<String>,
     leader_artifact_server_url: Option<String>,
+    #[serde(default)]
+    active_target_nodes: Vec<String>,
 }
 
-async fn wait_for_deploy_ingress_role(
+async fn wait_for_deploy_ingress_role_and_nodes(
     deploy_port: u16,
     expected_is_leader: bool,
+    expected_nodes: &[&str],
 ) -> Result<DeployIngressHealth, Box<dyn std::error::Error>> {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(5))
@@ -231,7 +234,11 @@ async fn wait_for_deploy_ingress_role(
         match client.get(&url).send().await {
             Ok(response) if response.status() == StatusCode::OK => {
                 let health = response.json::<DeployIngressHealth>().await?;
-                if health.is_leader == expected_is_leader {
+                if health.is_leader == expected_is_leader
+                    && expected_nodes
+                        .iter()
+                        .all(|node| health.active_target_nodes.iter().any(|seen| seen == node))
+                {
                     return Ok(health);
                 }
             }
@@ -240,13 +247,20 @@ async fn wait_for_deploy_ingress_role(
 
         if tokio::time::Instant::now() >= deadline {
             return Err(format!(
-                "deploy ingress on port {deploy_port} did not reach expected leader state {expected_is_leader}"
+                "deploy ingress on port {deploy_port} did not reach expected leader state {expected_is_leader} with active nodes {expected_nodes:?}"
             )
             .into());
         }
 
         sleep(Duration::from_millis(250)).await;
     }
+}
+
+async fn wait_for_deploy_ingress_role(
+    deploy_port: u16,
+    expected_is_leader: bool,
+) -> Result<DeployIngressHealth, Box<dyn std::error::Error>> {
+    wait_for_deploy_ingress_role_and_nodes(deploy_port, expected_is_leader, &[]).await
 }
 
 #[tokio::test]
@@ -1017,9 +1031,13 @@ async fn test_promoted_deploy_ingress_fanout_covers_multiple_active_nodes() {
 
     leader.stop().ok();
 
-    wait_for_deploy_ingress_role(follower.deploy_port, true)
-        .await
-        .expect("Follower did not promote to leader after leader exit");
+    wait_for_deploy_ingress_role_and_nodes(
+        follower.deploy_port,
+        true,
+        &[node_a.node_id.as_str(), node_b.node_id.as_str()],
+    )
+    .await
+    .expect("Follower did not promote to leader with both active nodes registered");
 
     let deploy_request = common::deploy::DeployIntentRequest {
         app_id: common::types::AppId(deployed_app_id.to_string()),

@@ -67,11 +67,12 @@ async fn wait_for_registry(
                     return Err("cluster registry returned invalid active_staleness_secs=0".into());
                 }
 
-                let ids: Vec<&str> = nodes.iter().map(|node| node.node_id.as_str()).collect();
-                if expected_node_ids
-                    .iter()
-                    .all(|expected| ids.contains(expected))
-                {
+                let all_ready = expected_node_ids.iter().all(|expected| {
+                    nodes
+                        .iter()
+                        .any(|node| node.node_id == *expected && node.proxy_address.is_some())
+                });
+                if all_ready {
                     return Ok(nodes);
                 }
             }

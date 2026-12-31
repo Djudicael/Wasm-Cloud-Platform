@@ -49,6 +49,16 @@ pub fn router(state: AppState) -> Router {
 
 async fn health(State(state): State<AppState>) -> impl IntoResponse {
     let leader_state = state.leader_state.read().await.clone();
+    let mut active_target_nodes = state
+        .store
+        .list_cluster_nodes()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|node| !node.is_stale(CLUSTER_NODE_STALE_AFTER_SECS))
+        .map(|node| node.node_id)
+        .filter(|node_id| node_id != &state.ingress_id)
+        .collect::<Vec<_>>();
+    active_target_nodes.sort();
     Json(serde_json::json!({
         "status": "ok",
         "ingress_id": state.ingress_id,
@@ -56,6 +66,7 @@ async fn health(State(state): State<AppState>) -> impl IntoResponse {
         "is_leader": leader_state.is_leader,
         "leader_ingress_id": leader_state.leader_ingress_id,
         "leader_artifact_server_url": leader_state.leader_artifact_server_url,
+        "active_target_nodes": active_target_nodes,
     }))
 }
 

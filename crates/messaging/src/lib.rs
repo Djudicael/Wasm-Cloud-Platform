@@ -311,6 +311,81 @@ impl NatsBus {
         Ok(())
     }
 
+    /// Fetch the latest message per matching subject from a JetStream stream
+    /// using an ephemeral `LastPerSubject` pull consumer, returning each
+    /// authenticated event alongside its JetStream publish timestamp (Unix secs).
+    pub async fn fetch_last_per_subject(
+        &self,
+        stream_name: &str,
+        filter_subject: &str,
+        max_messages: usize,
+        timeout: Duration,
+    ) -> Result<Vec<(Event, Option<u64>)>, PlatformError> {
+        let js = jetstream::new(self.client.clone());
+        let stream = match js.get_stream(stream_name).await {
+            Ok(s) => s,
+            Err(_) => return Ok(Vec::new()),
+        };
+
+        let consumer = stream
+            .create_consumer(jetstream::consumer::pull::Config {
+                durable_name: None,
+                filter_subject: filter_subject.to_string(),
+                deliver_policy: jetstream::consumer::DeliverPolicy::LastPerSubject,
+                ack_policy: jetstream::consumer::AckPolicy::None,
+                inactive_threshold: Duration::from_secs(15),
+                ..Default::default()
+            })
+            .await
+            .map_err(|e| {
+                PlatformError::messaging(format!(
+                    "create LastPerSubject consumer on {stream_name} ({filter_subject}): {e}"
+                ))
+            })?;
+
+        let mut messages = consumer
+            .fetch()
+            .max_messages(max_messages)
+            .expires(timeout)
+            .messages()
+            .await
+            .map_err(|e| {
+                PlatformError::messaging(format!(
+                    "fetch LastPerSubject from {stream_name} ({filter_subject}): {e}"
+                ))
+            })?;
+
+        let mut results = Vec::new();
+        while let Some(msg_res) = messages.next().await {
+            let msg = match msg_res {
+                Ok(m) => m,
+                Err(e) => {
+                    tracing::warn!(
+                        stream = %stream_name,
+                        filter = %filter_subject,
+                        error = %e,
+                        "error reading replayed JetStream message"
+                    );
+                    break;
+                }
+            };
+            let published_secs = msg
+                .info()
+                .ok()
+                .and_then(|info| u64::try_from(info.published.unix_timestamp()).ok());
+            match Self::deserialize_event(&msg.payload, &msg.subject, self.hmac_key.as_ref()) {
+                Ok(event) => results.push((event, published_secs)),
+                Err(e) => tracing::warn!(
+                    stream = %stream_name,
+                    msg_subject = %msg.subject,
+                    error = %e,
+                    "skipping unauthenticated or malformed replayed JetStream message"
+                ),
+            }
+        }
+        Ok(results)
+    }
+
     /// Create durable JetStream subjects for deployment events.
     pub async fn setup_jetstream(&self) -> Result<(), PlatformError> {
         const MAX_ATTEMPTS: usize = 60;
