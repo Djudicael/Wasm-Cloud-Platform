@@ -1209,10 +1209,21 @@ Fuel, memory, body/connection/egress limits, DNS/TLS and network authorization
 remain independently enforced. This option neither disables interruption nor
 imposes a fixed lifetime on CLI-style long-lived services; their service Store
 continues using its existing fuel and supervisor lifecycle. External gateways,
-clients and front doors need their own compatible bounded deadlines. The
-current Pingora peer has no default read timeout; its behavior is preserved,
-while the receiving HTTP Store supplies the application deadline. This field
-is preserved by manifest/config/export round trips and old stored configs
+clients and front doors need their own compatible bounded deadlines. On the node's embedded Pingora proxy, `proxy.upstream_read_timeout_secs`
+(default `60s`, ceiling `proxy.max_upstream_read_timeout_secs`, default `320s`,
+bounded `1..=3600s`; env `WASM_NODE_PROXY_UPSTREAM_READ_TIMEOUT_SECS` /
+`WASM_NODE_PROXY_MAX_UPSTREAM_READ_TIMEOUT_SECS`, CLI
+`--proxy-upstream-read-timeout-secs` / `--proxy-max-upstream-read-timeout-secs`)
+is separate from the client upload `proxy.request_body_read_timeout_secs`
+(default `30s`; env `WASM_NODE_PROXY_REQUEST_BODY_READ_TIMEOUT_SECS`, CLI
+`--proxy-request-body-read-timeout-secs`, enforced on both HTTP/1.1 downstream
+reads and streaming `request_body_filter` with `408 Request Timeout`). When a
+route targets an application with an explicit `request_timeout_ms`, Pingora
+aligns `peer.options.read_timeout` to
+`min(max(upstream_read_timeout, app_timeout + 5s [+ 10s remote-steer]), max_upstream_read_timeout)`
+so long-running AI/LLM handlers (up to the maximum `300s` + margins) are not cut
+off prematurely at 30 seconds. This field is preserved by manifest/config/export
+round trips (including `/admin/apps/{app_id}/manifest` and `wasm-ctl deploy --request-timeout-ms`) and old stored configs
 deserialize as the legacy default. Schedule trigger declarations keep their
 separate explicit trigger timeout, with the request Store's budget also active.
 Rust integrations constructing `AppConfig` literals must supply the new
@@ -1390,8 +1401,54 @@ all trigger declarations. Unknown trigger kinds and options are rejected.
 | `max_concurrency` | 1-32 in-flight deliveries per trigger on each node |
 | `timeout` | 10ms-5m for guest execution and response draining |
 
-There are at most eight triggers per application. Cron expressions and NATS
-message triggers are not implemented in this increment.
+There are at most eight triggers per application (combining `schedule` and
+`nats` triggers). Cron expressions are not implemented.
+
+### Event-driven NATS triggers (`kind = "nats"`)
+
+A `wasi:http` application (P2 or P3) can also subscribe to NATS subjects for
+low-latency event-driven invocations with native multi-node load distribution
+via `queue_group`:
+
+```toml
+[[triggers]]
+id = "background-runs"
+kind = "nats"
+subject = "app.product.app-api.run-ready"
+queue_group = "product-app-api-background-runs" # optional; auto-derived if omitted
+route = "/_platform/triggers/background-runs"
+method = "POST"
+max_concurrency = 4
+timeout = "120s"
+max_payload_bytes = 65536 # default 64 KiB, max 256 KiB
+jetstream = false         # optional: use shared JetStream durable consumer
+# stream = "APP_EVENTS"   # optional when jetstream = true (reserved platform streams forbidden)
+# nak_delay_ms = 1000     # optional when jetstream = true (10..=60000ms)
+# max_deliver = 5         # optional when jetstream = true (1..=100, default 5)
+```
+
+```mermaid
+flowchart LR
+    NATS["NATS Core queue_group / JetStream durable pull (fetch 1)"] --> Runner[Node NatsTriggerRunner]
+    Runner --> Admission[Supervisor admission & cold start]
+    Admission --> Channel[Native in-memory TriggerHandle]
+    Channel --> Runtime[P2/P3 wasi:http executor & warm pool]
+    Runtime --> Handler["POST /_platform/triggers/<id>"]
+    Public["Public proxy / internal mesh"] --> Edge403[403 before cold-start + runtime 403]
+```
+
+| Setting | Supported contract |
+| --- | --- |
+| `subject` | Exact ASCII NATS subject (`>= 2` tokens, no `*` or `>`, no `$*`/`_INBOX.*`/control-plane prefixes). Must start with `app.<namespace>.<app>.` or be explicitly granted in `[policy.network] allowed_trigger_subjects` |
+| `queue_group` | Optional ASCII identifier (1–128 chars); scoped internally by the platform as `wcp_app_<sha256(ns,app,group)>_<hint>` so applications can never collide with platform consumers (`node-*`) or hijack another tenant's consumer. In multi-node (`every_node`) clusters, all nodes for the same app share the same scoped group so only one node receives each message |
+| `route` / `method` | Strictly `/_platform/triggers/<id>` and `POST`; external HTTP and internal mesh access always return `403` before cold-start and strip caller `x-trigger-*` headers |
+| `max_concurrency` / `timeout` | `1..=32` in-flight deliveries per node; `10ms..=5m` execution timeout |
+| `max_payload_bytes` | `1..=262144` (256 KiB cap, default 65536). Oversized payloads are rejected before guest invocation (and terminated in JetStream mode) |
+| `jetstream` / `stream` / `nak_delay_ms` / `max_deliver` | When `jetstream = true`, attaches a shared durable pull consumer (reserved platform streams `DEPLOY`/`CONTROL`/`NODE`/`HEALTH`/`PLATFORM`/`EBPF`/`QUARANTINE`/`KV_*`/`OBJ_*` are rejected, and existing consumer `filter_subject` is verified fail-closed). Concurrency permits are acquired before pulling 1 message (`fetch(1)`) with `AckKind::Progress` heartbeats: `2xx` → `ack`, permanent `4xx` (except `408`/`429`) → `term`, `408`/`429`/`5xx`/timeout/error → `nak` with `nak_delay_ms` (`10..=60000`, default `1000ms`) up to `max_deliver` (`1..=100`, default `5`), node drain/cancellation → immediate `nak(None)` for peer failover |
+
+Internal headers supplied to the guest `POST` handler (body = raw NATS payload):
+`x-trigger-name`, `x-trigger-id`, `x-trigger-node`, `x-trigger-subject`, and
+`content-type` (sanitized NATS `Content-Type` header or `application/octet-stream`).
 
 ```mermaid
 flowchart LR

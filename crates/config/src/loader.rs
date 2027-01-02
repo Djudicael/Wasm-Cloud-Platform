@@ -94,6 +94,9 @@ pub(crate) fn merge_config(base: NodeConfig, overlay: NodeConfig) -> NodeConfig 
             mtls_client_auth: overlay.proxy.mtls_client_auth,
             mtls_forward_client_cert_header: overlay.proxy.mtls_forward_client_cert_header,
             workload_trust_domain: overlay.proxy.workload_trust_domain,
+            request_body_read_timeout_secs: overlay.proxy.request_body_read_timeout_secs,
+            upstream_read_timeout_secs: overlay.proxy.upstream_read_timeout_secs,
+            max_upstream_read_timeout_secs: overlay.proxy.max_upstream_read_timeout_secs,
         },
         admin: AdminSection {
             port: overlay.admin.port,
@@ -526,6 +529,27 @@ pub(crate) fn apply_env_overrides(mut config: NodeConfig) -> NodeConfig {
     if let Ok(v) = std::env::var("WASM_NODE_PROXY_WORKLOAD_TRUST_DOMAIN") {
         config.proxy.workload_trust_domain = v;
     }
+    if let Ok(v) = std::env::var("WASM_NODE_PROXY_REQUEST_BODY_READ_TIMEOUT_SECS") {
+        if let Ok(secs) = v.parse() {
+            config.proxy.request_body_read_timeout_secs = secs;
+        } else {
+            tracing::warn!(value = %v, "ignoring invalid WASM_NODE_PROXY_REQUEST_BODY_READ_TIMEOUT_SECS");
+        }
+    }
+    if let Ok(v) = std::env::var("WASM_NODE_PROXY_UPSTREAM_READ_TIMEOUT_SECS") {
+        if let Ok(secs) = v.parse() {
+            config.proxy.upstream_read_timeout_secs = secs;
+        } else {
+            tracing::warn!(value = %v, "ignoring invalid WASM_NODE_PROXY_UPSTREAM_READ_TIMEOUT_SECS");
+        }
+    }
+    if let Ok(v) = std::env::var("WASM_NODE_PROXY_MAX_UPSTREAM_READ_TIMEOUT_SECS") {
+        if let Ok(secs) = v.parse() {
+            config.proxy.max_upstream_read_timeout_secs = secs;
+        } else {
+            tracing::warn!(value = %v, "ignoring invalid WASM_NODE_PROXY_MAX_UPSTREAM_READ_TIMEOUT_SECS");
+        }
+    }
     if let Ok(v) = std::env::var("WASM_NODE_ADMIN_PORT") {
         if let Ok(port) = v.parse() {
             config.admin.port = port;
@@ -789,6 +813,15 @@ pub(crate) fn apply_cli_overrides(mut config: NodeConfig, cli: &CliOverrides) ->
     }
     if let Some(v) = &cli.proxy_workload_trust_domain {
         config.proxy.workload_trust_domain = v.clone();
+    }
+    if let Some(v) = cli.proxy_request_body_read_timeout_secs {
+        config.proxy.request_body_read_timeout_secs = v;
+    }
+    if let Some(v) = cli.proxy_upstream_read_timeout_secs {
+        config.proxy.upstream_read_timeout_secs = v;
+    }
+    if let Some(v) = cli.proxy_max_upstream_read_timeout_secs {
+        config.proxy.max_upstream_read_timeout_secs = v;
     }
     if let Some(v) = cli.admin_port {
         config.admin.port = v;

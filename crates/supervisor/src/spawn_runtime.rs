@@ -105,7 +105,7 @@ impl Supervisor {
     pub fn check_resource_limits(&self, config: &AppConfig) -> Result<(), PlatformError> {
         common::types::request_timeout_duration(config.request_timeout_ms)
             .map_err(|message| PlatformError::ConfigValidation(message.into()))?;
-        common::triggers::validate(&config.triggers).map_err(PlatformError::ConfigValidation)?;
+        common::triggers::validate_app_config(config).map_err(PlatformError::ConfigValidation)?;
         self.network_admission
             .validate_app(config)
             .map_err(PlatformError::ConfigValidation)?;
@@ -814,6 +814,12 @@ impl Supervisor {
                         ComponentExecutionModel::WasiHttpIncomingHandler
                     ),
                 },
+            )
+            .await;
+        self.upstream_registry
+            .set_app_timeout(
+                app_id,
+                proxy::upstream::app_timeout_from_ms(config.request_timeout_ms),
             )
             .await;
 

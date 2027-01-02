@@ -111,6 +111,18 @@ pub(crate) struct Args {
     #[arg(long, env = "WASM_NODE_PROXY_WORKLOAD_TRUST_DOMAIN")]
     pub(crate) proxy_workload_trust_domain: Option<String>,
 
+    /// Maximum time (seconds) to receive a client HTTP request body (default: 30).
+    #[arg(long, env = "WASM_NODE_PROXY_REQUEST_BODY_READ_TIMEOUT_SECS")]
+    pub(crate) proxy_request_body_read_timeout_secs: Option<u64>,
+
+    /// Base Pingora upstream response read timeout in seconds (default: 60).
+    #[arg(long, env = "WASM_NODE_PROXY_UPSTREAM_READ_TIMEOUT_SECS")]
+    pub(crate) proxy_upstream_read_timeout_secs: Option<u64>,
+
+    /// Hard operator ceiling (seconds) for app-aligned Pingora upstream read timeout (default: 320).
+    #[arg(long, env = "WASM_NODE_PROXY_MAX_UPSTREAM_READ_TIMEOUT_SECS")]
+    pub(crate) proxy_max_upstream_read_timeout_secs: Option<u64>,
+
     #[arg(long)]
     pub(crate) admin_port: Option<u16>,
 

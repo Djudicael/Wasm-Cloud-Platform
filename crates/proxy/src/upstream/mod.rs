@@ -10,6 +10,14 @@ use std::{
 };
 use tokio::sync::RwLock;
 
+/// Convert an application's optional `request_timeout_ms` into a positive
+/// `Duration` for Pingora upstream read-timeout alignment.
+pub fn app_timeout_from_ms(request_timeout_ms: Option<u32>) -> Option<std::time::Duration> {
+    request_timeout_ms
+        .filter(|&ms| ms > 0)
+        .map(|ms| std::time::Duration::from_millis(u64::from(ms)))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UpstreamEndpoint {
     pub addr: SocketAddr,
@@ -86,6 +94,9 @@ pub struct UpstreamRegistry {
     /// Per-endpoint `(app_id, addr)` health state so unhealthy instances are
     /// skipped individually without taking down healthy sibling instances.
     endpoint_health: Arc<RwLock<HashMap<(String, SocketAddr), AppHealthState>>>,
+    /// Optional per-application declared request execution budget (`request_timeout_ms`),
+    /// used by Pingora to align `peer.options.read_timeout` without hard-cutting slow apps.
+    app_timeouts: Arc<RwLock<HashMap<String, std::time::Duration>>>,
     /// Callback to update the app health registry.
     pub app_health_registry: Arc<RwLock<crate::health::AppHealthRegistry>>,
 }
@@ -152,6 +163,25 @@ impl UpstreamRegistry {
     pub async fn count(&self, app_id: &AppId) -> usize {
         let map = self.inner.read().await;
         map.get(&app_id.0).map(|(_, v)| v.len()).unwrap_or(0)
+    }
+
+    /// Record or clear an application's declared request timeout budget so
+    /// Pingora can align upstream read timeouts with the application contract.
+    pub async fn set_app_timeout(&self, app_id: &AppId, timeout: Option<std::time::Duration>) {
+        let mut map = self.app_timeouts.write().await;
+        match timeout {
+            Some(duration) => {
+                map.insert(app_id.0.clone(), duration);
+            }
+            None => {
+                map.remove(&app_id.0);
+            }
+        }
+    }
+
+    /// Read an application's declared request timeout budget, if configured.
+    pub async fn app_timeout(&self, app_id: &AppId) -> Option<std::time::Duration> {
+        self.app_timeouts.read().await.get(&app_id.0).copied()
     }
 
     // ── Health Check Integration ─────────────────────────────────────

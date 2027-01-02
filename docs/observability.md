@@ -1041,7 +1041,14 @@ curl http://node:9090/readyz | jq '.dependencies'
 ## Schedule telemetry
 
 `wasm_schedule_events_total{outcome="..."}` is a cumulative node counter for
-periodic triggers. Outcomes are a fixed set: `activated`, `invoked`, `success`,
+periodic triggers. Event-driven NATS triggers (`kind = "nats"`) report on the
+dedicated counter `wasm_nats_trigger_events_total{outcome="..."}` (outcomes:
+`activated`, `invoked`, `success`, `failure`, `rejected_4xx`, `timeout`,
+`payload_too_large`, `skipped_concurrency`, `skipped_capacity`, `rate_limited`,
+`circuit_open`, `cancelled`) and emit audit events with type
+`nats_trigger_event` (actor `platform:nats-trigger`, with high-frequency drop
+outcomes rate-limited and statistics coalesced in redb). Outcomes for periodic
+schedules are a fixed set: `activated`, `invoked`, `success`,
 `failure`, `timeout`, `missed`, `skipped_concurrency`, `skipped_capacity`,
 `rate_limited`, `circuit_open`, and `cancelled`. A missed event increments by
 the number of elapsed buckets that were discarded. Activation identifies a

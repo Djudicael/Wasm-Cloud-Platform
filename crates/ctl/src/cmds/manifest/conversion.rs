@@ -9,7 +9,8 @@ impl DeployManifest {
             .map_err(|e| anyhow::anyhow!("Cannot read manifest {}: {}", path, e))?;
         let manifest: DeployManifest = toml::from_str(&content)
             .map_err(|e| anyhow::anyhow!("Invalid manifest TOML: {}", e))?;
-        common::triggers::validate(&manifest.triggers).map_err(anyhow::Error::msg)?;
+        let config_preview = manifest.to_app_config();
+        common::triggers::validate_app_config(&config_preview).map_err(anyhow::Error::msg)?;
         common::types::request_timeout_duration(manifest.fuel.request_timeout_ms)
             .map_err(anyhow::Error::msg)?;
         Ok(manifest)

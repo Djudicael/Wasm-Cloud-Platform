@@ -184,6 +184,19 @@ fn display_network_policy(policy: &serde_json::Value) {
         .unwrap_or_else(|| "(none)".to_string());
     println!("  denied_cidrs: {}", denied_cidrs.yellow());
 
+    if let Some(subjects) = policy
+        .get("allowed_trigger_subjects")
+        .and_then(|v| v.as_array())
+        .filter(|arr| !arr.is_empty())
+    {
+        let joined = subjects
+            .iter()
+            .filter_map(|v| v.as_str().map(String::from))
+            .collect::<Vec<_>>()
+            .join(", ");
+        println!("  allowed_trigger_subjects: {}", joined.cyan());
+    }
+
     let max_conn = policy
         .get("max_outbound_connections")
         .and_then(|v| v.as_u64())

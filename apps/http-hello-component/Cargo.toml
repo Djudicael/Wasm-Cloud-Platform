@@ -1,6 +1,6 @@
 [package]
 name = "http-hello-component"
-version = "0.1.12"
+version = "0.1.13"
 license.workspace = true
 edition = "2021"
 

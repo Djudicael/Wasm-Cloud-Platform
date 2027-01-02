@@ -743,4 +743,21 @@ mod test_helpers {
             println!("{} -> {:?}", name, std::mem::discriminant(&event));
         }
     }
+
+    #[test]
+    fn all_control_plane_streams_and_subjects_are_rejected_for_app_nats_triggers() {
+        for (stream, patterns) in crate::JETSTREAM_STREAM_SUBJECT_SPECS {
+            assert!(
+                common::triggers::validate_jetstream_stream_name(stream).is_err(),
+                "platform JetStream stream '{stream}' must be rejected for app NATS triggers"
+            );
+            for pattern in *patterns {
+                let concrete = pattern.replace(['>', '*'], "test");
+                assert!(
+                    common::triggers::validate_nats_subject(&concrete).is_err(),
+                    "control-plane subject '{concrete}' (from '{pattern}') must be rejected for app NATS triggers"
+                );
+            }
+        }
+    }
 }

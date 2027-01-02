@@ -102,11 +102,11 @@ The proxy crate serves as the front-door to the Wasm Cloud Platform. It handles 
 
 - Local upstream selection runs before overload steering. If a healthy local endpoint exists, the request stays local even when the node is above the remote-steering threshold.
 - `HostRouter::resolve()` takes an asynchronous read lock on each request. This is correct but remains a potential contention point at very high route lookup rates.
-- `ProxyTimeouts` records the intended header, body, keepalive, and connection limits, but Pingora's public configuration does not expose all corresponding transport controls. The server logs these values and otherwise uses Pingora's transport defaults.
+- `ProxyTimeouts` enforces `keepalive_idle_timeout` (including `h2_idle_timeout` on HTTP/TLS listeners), `max_header_size` (`431`), `request_body_read_timeout` (downstream `set_read_timeout` + streaming `request_body_filter` `408`), and per-application `upstream_read_timeout` aligned to `min(max(upstream_read_timeout, app_timeout + 5s [+ 10s remote-steer]), max_upstream_read_timeout)`.
 
 ### Request limits
 
-- The proxy rejects a request when a valid `Content-Length` exceeds `max_body_size_bytes` (10 MiB in node startup). It does not currently count streamed bytes, so a chunked request without `Content-Length` is not bounded by this check.
+- The proxy enforces `max_body_size_bytes` (10 MiB in node startup) both on `Content-Length` headers and on streamed chunked / HTTP/2 bodies in `request_body_filter` (`413`), and rejects slow uploads exceeding `request_body_read_timeout` with `408`.
 - The local rate limiter prunes idle per-IP buckets every five minutes. Per-app buckets and success counters remain until application removal calls the cleanup path.
 - `CircuitBreakerManager::prune_removed_apps()` exists, but lifecycle callers must invoke it with the active application set; the manager has no independent background pruning loop.
 

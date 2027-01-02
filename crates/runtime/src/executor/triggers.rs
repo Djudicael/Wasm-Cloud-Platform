@@ -1,7 +1,7 @@
 //! Native-only invocation on the instance's dedicated, eBPF-registered thread.
 use super::*;
-use common::triggers::ScheduleTrigger;
-use http_body_util::{BodyExt, Empty};
+use common::triggers::{NatsTrigger, ScheduleTrigger, Trigger};
+use http_body_util::{BodyExt, Empty, Full};
 use tokio::sync::{mpsc, oneshot, Semaphore};
 
 pub(super) fn denied_response() -> hyper::Response<ManagedOutgoingBody> {
@@ -15,9 +15,22 @@ pub(super) fn denied_response() -> hyper::Response<ManagedOutgoingBody> {
         .expect("fixed denial response")
 }
 
+pub enum InvocationKind {
+    Schedule {
+        declaration: ScheduleTrigger,
+        scheduled_at_ms: u64,
+    },
+    Nats {
+        declaration: NatsTrigger,
+        message_id: String,
+        subject: String,
+        payload: bytes::Bytes,
+        content_type: Option<String>,
+    },
+}
+
 pub struct Invocation {
-    pub declaration: ScheduleTrigger,
-    pub scheduled_at_ms: u64,
+    pub kind: InvocationKind,
     pub node: String,
     pub reply: oneshot::Sender<Result<u16, String>>,
 }
@@ -36,8 +49,10 @@ impl TriggerHandle {
         let (reply, result) = oneshot::channel();
         self.0
             .try_send(Invocation {
-                declaration,
-                scheduled_at_ms,
+                kind: InvocationKind::Schedule {
+                    declaration,
+                    scheduled_at_ms,
+                },
                 node,
                 reply,
             })
@@ -45,6 +60,125 @@ impl TriggerHandle {
         result
             .await
             .map_err(|_| "trigger instance stopped".to_string())?
+    }
+
+    pub async fn invoke_nats(
+        &self,
+        declaration: NatsTrigger,
+        message_id: String,
+        subject: String,
+        payload: bytes::Bytes,
+        content_type: Option<String>,
+        node: String,
+    ) -> Result<u16, String> {
+        let (reply, result) = oneshot::channel();
+        self.0
+            .try_send(Invocation {
+                kind: InvocationKind::Nats {
+                    declaration,
+                    message_id,
+                    subject,
+                    payload,
+                    content_type,
+                },
+                node,
+                reply,
+            })
+            .map_err(|_| "trigger adapter unavailable or saturated".to_string())?;
+        result
+            .await
+            .map_err(|_| "trigger instance stopped".to_string())?
+    }
+}
+
+fn match_trigger_index(triggers: &[Trigger], kind: &InvocationKind) -> Result<usize, String> {
+    let matched = match kind {
+        InvocationKind::Schedule { declaration, .. } => triggers
+            .iter()
+            .position(|t| t.as_schedule() == Some(declaration)),
+        InvocationKind::Nats {
+            declaration,
+            payload,
+            ..
+        } => {
+            if payload.len() > declaration.max_payload_bytes {
+                return Err(format!(
+                    "NATS trigger payload ({} bytes) exceeds max_payload_bytes ({})",
+                    payload.len(),
+                    declaration.max_payload_bytes
+                ));
+            }
+            triggers
+                .iter()
+                .position(|t| t.as_nats() == Some(declaration))
+        }
+    };
+    matched.ok_or_else(|| {
+        "trigger declaration differs from running instance; redeploy required".to_string()
+    })
+}
+
+fn invocation_timeout_str(kind: &InvocationKind) -> &str {
+    match kind {
+        InvocationKind::Schedule { declaration, .. } => &declaration.timeout,
+        InvocationKind::Nats { declaration, .. } => &declaration.timeout,
+    }
+}
+
+fn build_trigger_request<B>(
+    app_id: &str,
+    kind: &InvocationKind,
+    node: &str,
+    body: B,
+) -> Result<hyper::Request<B>, String> {
+    match kind {
+        InvocationKind::Schedule {
+            declaration,
+            scheduled_at_ms,
+        } => hyper::Request::builder()
+            .method(declaration.method.as_str())
+            .uri(format!("http://localhost{}", declaration.route))
+            .header(
+                "x-trigger-id",
+                format!("{}:{}:{}", app_id, declaration.id, scheduled_at_ms),
+            )
+            .header("x-trigger-name", &declaration.id)
+            .header("x-trigger-scheduled-at-ms", scheduled_at_ms.to_string())
+            .header("x-trigger-node", node)
+            .body(body)
+            .map_err(|e| e.to_string()),
+        InvocationKind::Nats {
+            declaration,
+            message_id,
+            subject,
+            payload,
+            content_type,
+        } => {
+            let ct = content_type
+                .as_deref()
+                .filter(|v| {
+                    !v.is_empty() && v.len() <= 128 && v.bytes().all(|b| (0x20..=0x7E).contains(&b))
+                })
+                .unwrap_or("application/octet-stream");
+            hyper::Request::builder()
+                .method(declaration.method.as_str())
+                .uri(format!("http://localhost{}", declaration.route))
+                .header("x-trigger-id", message_id.as_str())
+                .header("x-trigger-name", &declaration.id)
+                .header("x-trigger-node", node)
+                .header("x-trigger-subject", subject.as_str())
+                .header("content-type", ct)
+                .header("content-length", payload.len().to_string())
+                .body(body)
+                .map_err(|e| e.to_string())
+        }
+    }
+}
+
+fn invocation_payload(kind: &InvocationKind) -> bytes::Bytes {
+    match kind {
+        InvocationKind::Schedule { .. } => bytes::Bytes::new(),
+        InvocationKind::Nats { payload, .. } => payload.clone(),
     }
 }
 
@@ -63,8 +197,7 @@ pub(super) struct Context {
 
 pub(super) async fn invoke(context: Arc<Context>, invocation: Invocation) {
     let Invocation {
-        declaration,
-        scheduled_at_ms,
+        kind,
         node,
         mut reply,
     } = invocation;
@@ -74,25 +207,15 @@ pub(super) async fn invoke(context: Arc<Context>, invocation: Invocation) {
             .http_activity
             .begin()
             .ok_or("trigger instance retiring")?;
-        let index = context
-            .config
-            .triggers
-            .iter()
-            .position(|t| t.schedule() == &declaration)
-            .ok_or_else(|| {
-                "trigger declaration differs from running instance; redeploy required".to_string()
-            })?;
+        let index = match_trigger_index(&context.config.triggers, &kind)?;
         let _permit = context.limits[index]
             .clone()
             .try_acquire_owned()
             .map_err(|_| "trigger concurrency exceeded".to_string())?;
-        let deadline = common::triggers::duration(&declaration.timeout)?;
-        tokio::time::timeout(
-            deadline,
-            execute(&context, &declaration, scheduled_at_ms, &node),
-        )
-        .await
-        .map_err(|_| "trigger execution timeout".to_string())?
+        let deadline = common::triggers::duration(invocation_timeout_str(&kind))?;
+        tokio::time::timeout(deadline, execute(&context, &kind, &node))
+            .await
+            .map_err(|_| "trigger execution timeout".to_string())?
     };
     tokio::select! {
         biased;
@@ -101,12 +224,7 @@ pub(super) async fn invoke(context: Arc<Context>, invocation: Invocation) {
     }
 }
 
-async fn execute(
-    context: &Context,
-    s: &ScheduleTrigger,
-    scheduled_at_ms: u64,
-    node: &str,
-) -> Result<u16, String> {
+async fn execute(context: &Context, kind: &InvocationKind, node: &str) -> Result<u16, String> {
     let state = build_store_state(
         &context.config,
         &context.env,
@@ -118,7 +236,8 @@ async fn execute(
     .map_err(|e| e.to_string())?;
     let mut store = Store::new(&context.engine, state);
     store.limiter(|s| &mut s.limiter);
-    let deadline = common::triggers::duration(&s.timeout).map_err(|e| e.to_string())?;
+    let deadline =
+        common::triggers::duration(invocation_timeout_str(kind)).map_err(|e| e.to_string())?;
     crate::limits::configure_async_trigger_store(&mut store, context.config.fuel_quota, deadline)
         .map_err(|e| e.to_string())?;
     let mut store = observations::ObservedStore::new(
@@ -129,18 +248,12 @@ async fn execute(
     let response_status = store.status.clone();
     let mut is_trap = false;
     let result = async {
-        let request = hyper::Request::builder()
-            .method(s.method.as_str())
-            .uri(format!("http://localhost{}", s.route))
-            .header(
-                "x-trigger-id",
-                format!("{}:{}:{}", context.config.id.0, s.id, scheduled_at_ms),
-            )
-            .header("x-trigger-name", &s.id)
-            .header("x-trigger-scheduled-at-ms", scheduled_at_ms.to_string())
-            .header("x-trigger-node", node)
-            .body(Empty::<bytes::Bytes>::new())
-            .map_err(|e| e.to_string())?;
+        let request = build_trigger_request(
+            &context.config.id.0,
+            kind,
+            node,
+            Full::new(invocation_payload(kind)),
+        )?;
         let request = store
             .data_mut()
             .http()
@@ -217,8 +330,7 @@ pub(super) struct P3Context {
 
 pub(super) async fn invoke_p3(context: Arc<P3Context>, invocation: Invocation) {
     let Invocation {
-        declaration,
-        scheduled_at_ms,
+        kind,
         node,
         mut reply,
     } = invocation;
@@ -228,25 +340,15 @@ pub(super) async fn invoke_p3(context: Arc<P3Context>, invocation: Invocation) {
             .http_activity
             .begin()
             .ok_or("trigger instance retiring")?;
-        let index = context
-            .config
-            .triggers
-            .iter()
-            .position(|t| t.schedule() == &declaration)
-            .ok_or_else(|| {
-                "trigger declaration differs from running instance; redeploy required".to_string()
-            })?;
+        let index = match_trigger_index(&context.config.triggers, &kind)?;
         let _permit = context.limits[index]
             .clone()
             .try_acquire_owned()
             .map_err(|_| "trigger concurrency exceeded".to_string())?;
-        let deadline = common::triggers::duration(&declaration.timeout)?;
-        tokio::time::timeout(
-            deadline,
-            execute_p3(&context, &declaration, scheduled_at_ms, &node),
-        )
-        .await
-        .map_err(|_| "trigger execution timeout".to_string())?
+        let deadline = common::triggers::duration(invocation_timeout_str(&kind))?;
+        tokio::time::timeout(deadline, execute_p3(&context, &kind, &node))
+            .await
+            .map_err(|_| "trigger execution timeout".to_string())?
     };
     tokio::select! {
         biased;
@@ -255,12 +357,7 @@ pub(super) async fn invoke_p3(context: Arc<P3Context>, invocation: Invocation) {
     }
 }
 
-async fn execute_p3(
-    context: &P3Context,
-    s: &ScheduleTrigger,
-    scheduled_at_ms: u64,
-    node: &str,
-) -> Result<u16, String> {
+async fn execute_p3(context: &P3Context, kind: &InvocationKind, node: &str) -> Result<u16, String> {
     let memory_limit_bytes = context.config.memory_limit.to_bytes();
     let reused_slot = p3::pop_warm_slot(
         &context.warm_pool,
@@ -292,7 +389,8 @@ async fn execute_p3(
             (store, None, Instant::now(), 0)
         }
     };
-    let deadline = common::triggers::duration(&s.timeout).map_err(|e| e.to_string())?;
+    let deadline =
+        common::triggers::duration(invocation_timeout_str(kind)).map_err(|e| e.to_string())?;
     crate::limits::configure_async_trigger_store(&mut store, context.config.fuel_quota, deadline)
         .map_err(|e| e.to_string())?;
     let mut store = observations::ObservedStore::new(
@@ -303,21 +401,13 @@ async fn execute_p3(
     let response_status = store.status.clone();
     let mut is_trap = false;
     let result = async {
-        let request = hyper::Request::builder()
-            .method(s.method.as_str())
-            .uri(format!("http://localhost{}", s.route))
-            .header(
-                "x-trigger-id",
-                format!("{}:{}:{}", context.config.id.0, s.id, scheduled_at_ms),
-            )
-            .header("x-trigger-name", &s.id)
-            .header("x-trigger-scheduled-at-ms", scheduled_at_ms.to_string())
-            .header("x-trigger-node", node)
-            .body(
-                Empty::<bytes::Bytes>::new()
-                    .map_err(|never| -> wasmtime_wasi_http::Error { match never {} }),
-            )
-            .map_err(|e| e.to_string())?;
+        let request = build_trigger_request(
+            &context.config.id.0,
+            kind,
+            node,
+            Full::new(invocation_payload(kind))
+                .map_err(|never| -> wasmtime_wasi_http::Error { match never {} }),
+        )?;
         let service = match active_service.as_ref() {
             Some(service) => service,
             None => {

@@ -251,6 +251,16 @@ pub struct ProxySection {
     /// X.509 workload certificates (`spiffe://<trust_domain>/ns/<ns>/app/<name>:<ver>`).
     #[serde(default = "default_workload_trust_domain")]
     pub workload_trust_domain: String,
+    /// Maximum seconds allowed for reading a client's HTTP request body (default: 30s).
+    #[serde(default = "default_request_body_read_timeout_secs")]
+    pub request_body_read_timeout_secs: u64,
+    /// Default maximum seconds Pingora waits for upstream WASI response reads (default: 60s).
+    #[serde(default = "default_upstream_read_timeout_secs")]
+    pub upstream_read_timeout_secs: u64,
+    /// Operator ceiling in seconds for Pingora upstream response reads even when
+    /// an application configures a larger `request_timeout_ms` (default: 320s).
+    #[serde(default = "default_max_upstream_read_timeout_secs")]
+    pub max_upstream_read_timeout_secs: u64,
 }
 
 fn default_http_port() -> u16 {
@@ -281,6 +291,18 @@ fn default_workload_trust_domain() -> String {
     "cluster.local".to_string()
 }
 
+fn default_request_body_read_timeout_secs() -> u64 {
+    30
+}
+
+fn default_upstream_read_timeout_secs() -> u64 {
+    60
+}
+
+fn default_max_upstream_read_timeout_secs() -> u64 {
+    320
+}
+
 impl Default for ProxySection {
     fn default() -> Self {
         ProxySection {
@@ -301,6 +323,9 @@ impl Default for ProxySection {
             mtls_client_auth: default_mtls_client_auth(),
             mtls_forward_client_cert_header: true,
             workload_trust_domain: default_workload_trust_domain(),
+            request_body_read_timeout_secs: default_request_body_read_timeout_secs(),
+            upstream_read_timeout_secs: default_upstream_read_timeout_secs(),
+            max_upstream_read_timeout_secs: default_max_upstream_read_timeout_secs(),
         }
     }
 }

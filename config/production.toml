@@ -51,6 +51,13 @@ https_port = 443
 # TLS certificate and private key paths (required when https_port > 0).
 tls_cert = "/etc/wasm-node/tls/server.crt"
 tls_key = "/etc/wasm-node/tls/server.key"
+# Proxy timeout tuning (all bounded 1..=3600 seconds):
+# - request_body_read_timeout_secs: bounds client HTTP upload duration (default: 30)
+# - upstream_read_timeout_secs: base Pingora upstream response read timeout (default: 60)
+# - max_upstream_read_timeout_secs: hard operator ceiling for app-aligned read timeouts (default: 320)
+# request_body_read_timeout_secs = 30
+# upstream_read_timeout_secs = 60
+# max_upstream_read_timeout_secs = 320
 
 [admin]
 # Admin API port (metrics, health, config changes).

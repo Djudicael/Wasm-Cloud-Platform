@@ -22,8 +22,10 @@ pub(super) async fn request_filter(
     session: &mut Session,
     ctx: &mut RequestCtx,
 ) -> PingoraResult<bool> {
-    // Enforce configured keepalive idle timeout and header size ceiling.
+    // Enforce configured keepalive idle timeout, downstream upload read timeout,
+    // and header size ceiling.
     session.set_keepalive(Some(proxy.timeouts.keepalive_idle_timeout.as_secs()));
+    session.set_read_timeout(Some(proxy.timeouts.request_body_read_timeout));
     if proxy.timeouts.max_header_size > 0 {
         let header_bytes: usize = session
             .req_header()
@@ -117,6 +119,20 @@ pub(super) async fn request_filter(
     };
     ctx.normalized_path = Some(path.clone());
 
+    // Fail-closed edge block: reject external calls to `/_platform/triggers/*`
+    // before route resolution or cold-start (defense-in-depth alongside runtime 403).
+    if common::triggers::reserved_network_path(raw_path)
+        || common::triggers::reserved_network_path(&path)
+    {
+        tracing::warn!(
+            raw_path,
+            path,
+            "rejecting external access to reserved trigger path"
+        );
+        session.respond_error(403).await?;
+        return Ok(true);
+    }
+
     if path == "/_platform/health" {
         let (status, body): (u16, &'static [u8]) = if proxy.backpressure.is_accepting() {
             (200, b"ok")
@@ -167,6 +183,44 @@ pub(super) async fn request_filter(
     if ctx.app_id.is_none() {
         tracing::warn!(host, normalized_host, path, "no route found for host+path");
         session.respond_error(502).await?;
+        return Ok(true);
+    }
+
+    // Also verify post-`strip_prefix` and post-transform `path_prefix` paths
+    // cannot reach `/_platform/triggers/*` before triggering cold-start.
+    let mut effective_upstream_path = path.clone();
+    if ctx.strip_prefix {
+        if let Some(prefix) = ctx.matched_prefix.as_deref() {
+            let trimmed_prefix = prefix.trim_end_matches('/');
+            if !trimmed_prefix.is_empty() {
+                if let Some(stripped) = effective_upstream_path.strip_prefix(trimmed_prefix) {
+                    effective_upstream_path = if stripped.is_empty() {
+                        "/".to_string()
+                    } else {
+                        stripped.to_string()
+                    };
+                }
+            }
+        }
+    }
+    if let Some(transform_prefix) = ctx
+        .route_config
+        .as_ref()
+        .and_then(|cfg| cfg.transform.as_ref())
+        .and_then(|t| t.path_prefix.as_deref())
+    {
+        let prefix = transform_prefix.trim_end_matches('/');
+        if !prefix.is_empty() {
+            effective_upstream_path = format!("{prefix}{effective_upstream_path}");
+        }
+    }
+    if common::triggers::reserved_network_path(&effective_upstream_path) {
+        tracing::warn!(
+            path,
+            effective_upstream_path,
+            "rejecting route rewrite alias to reserved trigger path"
+        );
+        session.respond_error(403).await?;
         return Ok(true);
     }
 

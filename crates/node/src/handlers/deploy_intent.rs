@@ -850,6 +850,10 @@ fn validate_deploy_intent_request(
                 .map_err(PlatformError::config_validation)?;
         }
     }
+    common::types::request_timeout_duration(request.config.request_timeout_ms)
+        .map_err(PlatformError::config_validation)?;
+    common::triggers::validate_app_config(&request.config)
+        .map_err(PlatformError::config_validation)?;
     if request.artifact.reference.is_none() && request.artifact.sha256.trim().is_empty() {
         return Err(PlatformError::config_validation(
             "remote HTTP artifact sources require sha256",

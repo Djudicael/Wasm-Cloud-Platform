@@ -780,3 +780,107 @@ async fn p3_allow_public_https_enforces_ssrf_and_protocol_boundaries() {
     .await
     .expect("P3 allow_public_https SSRF test timed out");
 }
+
+/// Requires `cargo build --target wasm32-wasip3 -p http-p3-probe` first.
+#[tokio::test]
+#[ignore = "requires the explicitly built P3 WASI probe"]
+async fn p3_nats_trigger_delivers_payload_and_headers_while_blocking_public_http() {
+    let _shared = TELEMETRY_ISOLATION.read().await;
+    let artifact = compiled_p3_probe();
+    tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        let runtime = WasmRuntime::new().unwrap();
+        let app_id = AppId("product/app-api:v1".into());
+        let mut config = AppConfig::default_for(app_id.clone());
+        config.fuel_quota = FuelQuota(2_000_000_000);
+        config.memory_limit = MemoryPages(2048);
+        let nats_trigger = common::triggers::NatsTrigger {
+            id: "nats-echo".into(),
+            subject: "app.product.app-api.run-ready".into(),
+            queue_group: None,
+            route: "/_platform/triggers/nats-echo".into(),
+            method: "POST".into(),
+            max_concurrency: 2,
+            timeout: "10s".into(),
+            max_payload_bytes: 128,
+            jetstream: false,
+            stream: None,
+            nak_delay_ms: None,
+            max_deliver: None,
+        };
+        config
+            .triggers
+            .push(common::triggers::Trigger::Nats(nats_trigger.clone()));
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        let prepared = runtime.prepare(artifact, config).unwrap();
+        let server = prepared
+            .spawn_http_server(vec![], addr, None, None)
+            .unwrap();
+
+        // 1. Public HTTP access to /_platform/triggers/* stays strictly 403.
+        assert_eq!(request(addr, "/_platform/triggers/nats-echo").await.0, 403);
+        // Forged x-trigger-* headers on normal routes remain stripped.
+        assert_eq!(
+            request(addr, "/probe/trigger-identity").await,
+            (200, "none".into())
+        );
+
+        // 2. Native NATS trigger invocation delivers headers + payload to warm P3 guest.
+        let status = server
+            .trigger_handle
+            .invoke_nats(
+                nats_trigger.clone(),
+                "msg-42".into(),
+                "app.product.app-api.run-ready".into(),
+                bytes::Bytes::from_static(br#"{"run_id":"r-1"}"#),
+                Some("application/json".into()),
+                "node-a".into(),
+            )
+            .await
+            .expect("nats trigger invocation must succeed");
+        assert_eq!(status, 200);
+        assert_eq!(
+            request(addr, "/probe/last-nats-trigger").await,
+            (
+                200,
+                r#"nats-echo|msg-42|node-a|app.product.app-api.run-ready|{"run_id":"r-1"}"#.into()
+            )
+        );
+
+        // 3. Oversized payload (> max_payload_bytes) is rejected fail-closed.
+        let oversized = server
+            .trigger_handle
+            .invoke_nats(
+                nats_trigger.clone(),
+                "msg-big".into(),
+                "app.product.app-api.run-ready".into(),
+                bytes::Bytes::from(vec![b'x'; 129]),
+                None,
+                "node-a".into(),
+            )
+            .await;
+        assert!(oversized.is_err(), "oversized payload must be rejected");
+
+        // 4. Handler returning 500 propagates status 500 cleanly (for JetStream nak).
+        let status_500 = server
+            .trigger_handle
+            .invoke_nats(
+                nats_trigger,
+                "msg-fail".into(),
+                "app.product.app-api.run-ready".into(),
+                bytes::Bytes::from_static(b"fail-500"),
+                None,
+                "node-a".into(),
+            )
+            .await
+            .expect("500 response should return Ok(500)");
+        assert_eq!(status_500, 500);
+
+        let _ = server.shutdown_tx.send(());
+        assert!(server.task.await.unwrap().trap.is_none());
+    })
+    .await
+    .expect("P3 NATS trigger test timed out");
+}

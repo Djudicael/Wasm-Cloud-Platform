@@ -405,6 +405,34 @@ pub(crate) fn validate_config(config: &NodeConfig) -> Result<(), PlatformError> 
     if config.proxy.tls_cert.is_some() != config.proxy.tls_key.is_some() {
         errors.push("tls_cert and tls_key must both be set or both be unset".to_string());
     }
+    const MAX_PROXY_TIMEOUT_SECS: u64 = 3600;
+    if config.proxy.request_body_read_timeout_secs == 0
+        || config.proxy.request_body_read_timeout_secs > MAX_PROXY_TIMEOUT_SECS
+    {
+        errors.push(format!(
+            "proxy.request_body_read_timeout_secs must be in 1..={MAX_PROXY_TIMEOUT_SECS}"
+        ));
+    }
+    if config.proxy.upstream_read_timeout_secs == 0
+        || config.proxy.upstream_read_timeout_secs > MAX_PROXY_TIMEOUT_SECS
+    {
+        errors.push(format!(
+            "proxy.upstream_read_timeout_secs must be in 1..={MAX_PROXY_TIMEOUT_SECS}"
+        ));
+    }
+    if config.proxy.max_upstream_read_timeout_secs == 0
+        || config.proxy.max_upstream_read_timeout_secs > MAX_PROXY_TIMEOUT_SECS
+    {
+        errors.push(format!(
+            "proxy.max_upstream_read_timeout_secs must be in 1..={MAX_PROXY_TIMEOUT_SECS}"
+        ));
+    }
+    if config.proxy.upstream_read_timeout_secs > config.proxy.max_upstream_read_timeout_secs {
+        errors.push(
+            "proxy.upstream_read_timeout_secs must be <= proxy.max_upstream_read_timeout_secs"
+                .to_string(),
+        );
+    }
     if config.proxy.https_port > 0 && config.proxy.tls_cert.is_none() {
         errors.push("https_port requires tls_cert and tls_key".to_string());
     }

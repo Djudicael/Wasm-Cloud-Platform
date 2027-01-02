@@ -32,6 +32,10 @@ https_port = 0
 # TLS certificate and key (uncomment for direct TLS termination).
 # tls_cert = "/etc/wasm-node/tls/server.crt"
 # tls_key = "/etc/wasm-node/tls/server.key"
+# Proxy timeout tuning (1..=3600 seconds):
+# request_body_read_timeout_secs = 30
+# upstream_read_timeout_secs = 60
+# max_upstream_read_timeout_secs = 320
 
 [admin]
 # Admin API port (metrics, health, config changes).

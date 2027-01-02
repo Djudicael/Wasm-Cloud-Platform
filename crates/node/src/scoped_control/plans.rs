@@ -342,10 +342,12 @@ fn enforce_scoped_policy_non_widening(
 
     let Some(base) = existing else {
         // Initial scoped deploy without an operator-created base config may
-        // not request host filesystem preopens or create/delete capabilities.
+        // not request host filesystem preopens, create/delete capabilities,
+        // or out-of-scope NATS trigger subjects.
         if !next_policy.filesystem.allowed_paths.is_empty()
             || next_policy.filesystem.allow_file_create
             || next_policy.filesystem.allow_file_delete
+            || !next_policy.network.allowed_trigger_subjects.is_empty()
         {
             return Err(StatusCode::FORBIDDEN);
         }
@@ -426,6 +428,18 @@ fn enforce_scoped_policy_non_widening(
             return Err(StatusCode::FORBIDDEN);
         }
     }
+    let base_subjects: BTreeSet<&str> = base_net
+        .allowed_trigger_subjects
+        .iter()
+        .map(String::as_str)
+        .collect();
+    if next_net
+        .allowed_trigger_subjects
+        .iter()
+        .any(|s| !base_subjects.contains(s.as_str()))
+    {
+        return Err(StatusCode::FORBIDDEN);
+    }
 
     Ok(())
 }
@@ -478,7 +492,7 @@ fn validate_change(
             }
         }
         Change::Trigger { id, .. } => {
-            if !c.triggers.iter().any(|t| t.schedule().id == *id) {
+            if !c.triggers.iter().any(|t| t.id() == id) {
                 return Err(StatusCode::NOT_FOUND);
             }
         }

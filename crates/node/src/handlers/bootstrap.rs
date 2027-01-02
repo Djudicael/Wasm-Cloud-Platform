@@ -292,7 +292,7 @@ pub(crate) async fn handle_state_snapshot(
     artifact_fetches: Vec<BootstrapArtifactFetchAuthorization>,
     artifact_hashes: Vec<(String, String)>,
 ) -> Result<(), PlatformError> {
-    let _ = (&ctx.supervisor, &ctx.upstream);
+    let _ = &ctx.supervisor;
     info!(
         session = %bootstrap_session_id,
         apps = configs.len(),
@@ -345,6 +345,12 @@ pub(crate) async fn handle_state_snapshot(
 
     for config in &configs {
         ctx.store.save_config(config)?;
+        ctx.upstream
+            .set_app_timeout(
+                &config.id,
+                proxy::upstream::app_timeout_from_ms(config.request_timeout_ms),
+            )
+            .await;
     }
 
     for route in &routes {

@@ -552,13 +552,13 @@ impl PreparedModule {
         module: Component,
         config: AppConfig,
     ) -> Result<Self, PlatformError> {
-        common::triggers::validate(&config.triggers).map_err(PlatformError::ConfigValidation)?;
+        common::triggers::validate_app_config(&config).map_err(PlatformError::ConfigValidation)?;
         let execution_model = detect_component_execution_model(&engine, &module, &config)?;
         if !config.triggers.is_empty()
             && execution_model != ComponentExecutionModel::WasiHttpIncomingHandler
         {
             return Err(PlatformError::ConfigValidation(
-                "schedule triggers require wasi:http".into(),
+                "triggers require wasi:http".into(),
             ));
         }
         Ok(PreparedModule {
@@ -696,7 +696,7 @@ impl PreparedModule {
                 observer,
             );
         }
-        common::triggers::validate(&self.config.triggers)
+        common::triggers::validate_app_config(&self.config)
             .map_err(PlatformError::ConfigValidation)?;
         if self.execution_model != ComponentExecutionModel::WasiHttpIncomingHandler {
             return Err(PlatformError::runtime(
@@ -717,7 +717,7 @@ impl PreparedModule {
         let observer = Some(observations::accounting(observer, policy_counters.clone()));
         let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel::<()>();
         let task_policy_counters = policy_counters.clone();
-        let (trigger_tx, mut trigger_rx) = tokio::sync::mpsc::channel::<triggers::Invocation>(32);
+        let (trigger_tx, mut trigger_rx) = tokio::sync::mpsc::channel::<triggers::Invocation>(256);
 
         let runtime_error_config = config.clone();
         let task = spawn_dedicated_current_thread(
@@ -821,9 +821,7 @@ impl PreparedModule {
                         .triggers
                         .iter()
                         .map(|t| {
-                            Arc::new(tokio::sync::Semaphore::new(
-                                t.schedule().max_concurrency as usize,
-                            ))
+                            Arc::new(tokio::sync::Semaphore::new(t.max_concurrency() as usize))
                         })
                         .collect(),
                 });
@@ -1236,7 +1234,7 @@ fn detect_component_execution_model(
     config: &AppConfig,
 ) -> Result<ComponentExecutionModel, PlatformError> {
     if p3::is_service(engine, module) {
-        common::triggers::validate(&config.triggers).map_err(PlatformError::ConfigValidation)?;
+        common::triggers::validate_app_config(config).map_err(PlatformError::ConfigValidation)?;
         let linker = p3::linker(engine)?;
         let pre = linker
             .instantiate_pre(module)

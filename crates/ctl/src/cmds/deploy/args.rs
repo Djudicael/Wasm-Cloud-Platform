@@ -75,6 +75,10 @@ pub struct DeployArgs {
     #[arg(long, default_value = "500000000")]
     pub fuel: u64,
 
+    /// Explicit per-request execution timeout in milliseconds (1000..=300000)
+    #[arg(long)]
+    pub request_timeout_ms: Option<u32>,
+
     /// Memory limit in MB
     #[arg(long, default_value = "128")]
     pub memory_mb: u32,

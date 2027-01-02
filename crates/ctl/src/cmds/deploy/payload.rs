@@ -23,6 +23,9 @@ pub(super) fn build_deploy_payload(
         if args.fuel != 500_000_000 {
             config.fuel_quota = FuelQuota(args.fuel);
         }
+        if let Some(ms) = args.request_timeout_ms {
+            config.request_timeout_ms = Some(ms);
+        }
         if args.memory_mb != 128 {
             config.memory_limit = MemoryPages(args.memory_mb * 16);
         }
@@ -53,6 +56,9 @@ pub(super) fn build_deploy_payload(
         config
             .resolve_instance_policy(config.wasm_bind_port)
             .map_err(anyhow::Error::msg)?;
+        common::types::request_timeout_duration(config.request_timeout_ms)
+            .map_err(anyhow::Error::msg)?;
+        common::triggers::validate_app_config(&config).map_err(anyhow::Error::msg)?;
         (
             config,
             gateway_config,
@@ -65,7 +71,7 @@ pub(super) fn build_deploy_payload(
         let config = AppConfig {
             id: app_id.clone(),
             fuel_quota: FuelQuota(args.fuel),
-            request_timeout_ms: None,
+            request_timeout_ms: args.request_timeout_ms,
             memory_limit: MemoryPages(args.memory_mb * 16),
             max_instances: args.max_instances,
             idle_timeout_secs: args.idle_timeout,
@@ -83,6 +89,8 @@ pub(super) fn build_deploy_payload(
             local_dependencies: Vec::new(),
             triggers: Vec::new(),
         };
+        common::types::request_timeout_duration(config.request_timeout_ms)
+            .map_err(anyhow::Error::msg)?;
         (config, gateway_config, Vec::new(), Vec::new())
     })
 }

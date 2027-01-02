@@ -11,8 +11,9 @@ instructions.
 - [Deployment levels](deployment-levels.md) selects an operating profile and
   links each level's requirements.
 - [Deploying applications](deploying-applications.md) covers artifacts,
-  manifests, routes, policy, secrets, updates, removal, and
-  [periodic triggers](deploying-applications.md#periodic-triggers).
+  manifests, routes, policy, secrets, updates, removal,
+  [periodic triggers](deploying-applications.md#periodic-triggers), and
+  [event-driven NATS triggers](deploying-applications.md#event-driven-nats-triggers-kind--nats).
 - [Full-stack example](full-stack-example.md) connects applications, PostgreSQL,
   OIDC, and the node-local internal mesh.
 - [gRPC compatibility](grpc-compatibility.md) defines the tested native and

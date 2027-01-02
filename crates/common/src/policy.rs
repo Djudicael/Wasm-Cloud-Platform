@@ -82,6 +82,10 @@ pub struct NetworkPolicy {
     pub allow_public_https: bool,
     #[serde(default)]
     pub allowed_http_hosts: Vec<String>,
+    /// Explicit NATS subjects authorized for `kind = "nats"` triggers beyond
+    /// the default app-scoped prefix `app.<namespace>.<app>.*`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_trigger_subjects: Vec<String>,
     #[serde(default)]
     pub allowed_tcp_endpoints: Vec<std::net::SocketAddr>,
     /// Allow outbound TCP connections.
@@ -148,6 +152,7 @@ impl Default for NetworkPolicy {
             profile: None,
             allow_public_https: false,
             allowed_http_hosts: Vec::new(),
+            allowed_trigger_subjects: Vec::new(),
             allowed_tcp_endpoints: Vec::new(),
             allow_outbound_tcp: true,
             allow_outbound_udp: false,
@@ -298,6 +303,8 @@ pub struct NetworkPolicyConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allow_public_https: Option<bool>,
     pub allowed_http_hosts: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_trigger_subjects: Option<Vec<String>>,
     pub allowed_tcp_endpoints: Option<Vec<String>>,
     pub allow_outbound_tcp: Option<bool>,
     pub allow_outbound_udp: Option<bool>,
@@ -379,6 +386,16 @@ impl PolicyConfig {
                         .allow_public_https
                         .unwrap_or(net_default.allow_public_https),
                     allowed_http_hosts: cfg.allowed_http_hosts.clone().unwrap_or_default(),
+                    allowed_trigger_subjects: cfg
+                        .allowed_trigger_subjects
+                        .as_deref()
+                        .unwrap_or_default()
+                        .iter()
+                        .map(|subject| {
+                            crate::triggers::validate_nats_subject(subject)?;
+                            Ok(subject.clone())
+                        })
+                        .collect::<Result<_, String>>()?,
                     allowed_tcp_endpoints: cfg
                         .allowed_tcp_endpoints
                         .as_deref()

@@ -261,7 +261,7 @@ pub(super) fn spawn(
     hook: Option<HttpServerThreadStartHook>,
     observer: Option<HttpExecutionObserver>,
 ) -> Result<HttpServerInstance, PlatformError> {
-    common::triggers::validate(&prepared.config.triggers)
+    common::triggers::validate_app_config(&prepared.config)
         .map_err(PlatformError::ConfigValidation)?;
     let pre = linker(&prepared.engine)?
         .instantiate_pre(&prepared.module)
@@ -281,7 +281,7 @@ pub(super) fn spawn(
     let task_counters = counters.clone();
     let error_config = config.clone();
     let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel();
-    let (trigger_tx, mut trigger_rx) = tokio::sync::mpsc::channel::<triggers::Invocation>(32);
+    let (trigger_tx, mut trigger_rx) = tokio::sync::mpsc::channel::<triggers::Invocation>(256);
     let task = spawn_dedicated_current_thread(
         hook,
         move || async move {
@@ -303,11 +303,7 @@ pub(super) fn spawn(
                 limits: config
                     .triggers
                     .iter()
-                    .map(|t| {
-                        Arc::new(tokio::sync::Semaphore::new(
-                            t.schedule().max_concurrency as usize,
-                        ))
-                    })
+                    .map(|t| Arc::new(tokio::sync::Semaphore::new(t.max_concurrency() as usize)))
                     .collect(),
             });
             let mut trigger_tasks = tokio::task::JoinSet::new();

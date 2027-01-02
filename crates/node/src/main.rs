@@ -1325,6 +1325,9 @@ async fn async_main() -> anyhow::Result<()> {
         proxy_mtls_client_auth,
         proxy_mtls_forward_client_cert_header: args.proxy_mtls_forward_client_cert_header,
         proxy_workload_trust_domain: args.proxy_workload_trust_domain.clone(),
+        proxy_request_body_read_timeout_secs: args.proxy_request_body_read_timeout_secs,
+        proxy_upstream_read_timeout_secs: args.proxy_upstream_read_timeout_secs,
+        proxy_max_upstream_read_timeout_secs: args.proxy_max_upstream_read_timeout_secs,
         admin_port: args.admin_port,
         artifact_port: args.artifact_port,
         deploy_ingress_port: args.deploy_ingress_port,
@@ -2196,7 +2199,7 @@ async fn async_main() -> anyhow::Result<()> {
         }
     }
 
-    // 3b. Load API keys from storage into gateway validators
+    // 3b. Load API keys and per-app request timeouts from storage
     match store.list_apps() {
         Ok(app_ids) => {
             for app_id in app_ids {
@@ -2212,6 +2215,24 @@ async fn async_main() -> anyhow::Result<()> {
         }
         Err(e) => {
             tracing::warn!(error = %e, "failed to load app list for api keys");
+        }
+    }
+    match store.list_deployed_apps() {
+        Ok(deployed_ids) => {
+            for app_id in deployed_ids {
+                if let Ok(Some(app_cfg)) = store.load_config(&app_id) {
+                    upstream_registry
+                        .set_app_timeout(
+                            &app_id,
+                            proxy::upstream::app_timeout_from_ms(app_cfg.request_timeout_ms),
+                        )
+                        .await;
+                }
+            }
+            tracing::info!("deployed app request timeouts loaded from storage");
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "failed to load deployed app list for request timeouts");
         }
     }
 
@@ -2315,6 +2336,19 @@ async fn async_main() -> anyhow::Result<()> {
     .trusted_proxy_nets()
     .map_err(|e| anyhow::anyhow!("invalid auth.trusted_proxies configuration: {e}"))?;
 
+    let proxy_timeouts = proxy::config::ProxyTimeouts {
+        request_body_read_timeout: std::time::Duration::from_secs(
+            config.proxy.request_body_read_timeout_secs,
+        ),
+        upstream_read_timeout: std::time::Duration::from_secs(
+            config.proxy.upstream_read_timeout_secs,
+        ),
+        max_upstream_read_timeout: std::time::Duration::from_secs(
+            config.proxy.max_upstream_read_timeout_secs,
+        ),
+        ..proxy::config::ProxyTimeouts::default()
+    };
+
     let wasm_proxy = proxy::service::WasmProxy {
         router: host_router.clone(),
         upstream: upstream_registry.clone(),
@@ -2327,7 +2361,7 @@ async fn async_main() -> anyhow::Result<()> {
         gateway: gateway.clone(),
         max_body_size_bytes: 10 * 1024 * 1024, // 10 MB
         mtls_forwarding: base_mtls_forwarding,
-        timeouts: proxy::config::ProxyTimeouts::default(),
+        timeouts: proxy_timeouts.clone(),
         trusted_proxies,
     };
 
@@ -2390,7 +2424,6 @@ async fn async_main() -> anyhow::Result<()> {
         });
     }
 
-    let proxy_timeouts = proxy::config::ProxyTimeouts::default();
     let (proxy_server, mtls_ca_reloaders) = proxy::ProxyServer::build_with_tls_listeners(
         wasm_proxy,
         config.proxy.http_port,
@@ -3423,10 +3456,12 @@ async fn async_main() -> anyhow::Result<()> {
                             },
                             "fuel": {
                                 "quota": config.fuel_quota.0,
+                                "request_timeout_ms": config.request_timeout_ms,
                                 "memory_pages": config.memory_limit.0,
                                 "max_instances": config.max_instances,
                                 "idle_timeout_secs": config.idle_timeout_secs,
                             },
+                            "triggers": config.triggers,
                             "policy": config.policy,
                             "gateway": gateway_config,
                             "env": config.env_vars,
@@ -4346,7 +4381,16 @@ async fn async_main() -> anyhow::Result<()> {
         rate_limiter: rate_limiter.clone(),
         circuit_breaker: gateway.circuit_breaker.clone(),
     });
-    let schedule_task = tokio::spawn(scheduler.run(schedule_stopped));
+    let schedule_task = tokio::spawn(scheduler.run(schedule_stopped.clone()));
+
+    let nats_trigger_runner = Arc::new(supervisor::nats_triggers::NatsTriggerRunner {
+        supervisor: supervisor.clone(),
+        bus: bus.clone(),
+        metrics: prom_metrics.clone(),
+        rate_limiter: rate_limiter.clone(),
+        circuit_breaker: gateway.circuit_breaker.clone(),
+    });
+    let nats_trigger_task = tokio::spawn(nats_trigger_runner.run(schedule_stopped));
 
     // Run Pingora in background to allow graceful shutdown setup
     std::thread::spawn(move || {
@@ -4386,6 +4430,7 @@ async fn async_main() -> anyhow::Result<()> {
 
     let _ = schedule_stop.send(true);
     let _ = schedule_task.await;
+    let _ = nats_trigger_task.await;
 
     // Gracefully shutdown all instances concurrently under one shared deadline.
     let shutdown_timeout = std::time::Duration::from_secs(30);

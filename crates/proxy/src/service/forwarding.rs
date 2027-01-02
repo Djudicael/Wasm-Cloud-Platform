@@ -72,12 +72,12 @@ pub(super) async fn upstream_peer(
     let mut peer = HttpPeer::new(endpoint.addr, false, app_id.0.clone());
     peer.options.connection_timeout = Some(std::time::Duration::from_secs(5));
     peer.options.total_connection_timeout = Some(std::time::Duration::from_secs(10));
-    let io_timeout = proxy
+    let app_timeout = proxy.upstream.app_timeout(app_id).await;
+    let read_timeout = proxy
         .timeouts
-        .request_body_read_timeout
-        .max(std::time::Duration::from_secs(30));
-    peer.options.read_timeout = Some(io_timeout);
-    peer.options.write_timeout = Some(io_timeout);
+        .effective_upstream_read_timeout_for_peer(app_timeout, selected.steered_remote);
+    peer.options.read_timeout = Some(read_timeout);
+    peer.options.write_timeout = Some(read_timeout.max(proxy.timeouts.request_body_read_timeout));
     peer.options.idle_timeout = Some(proxy.timeouts.keepalive_idle_timeout);
     if endpoint.h2c {
         peer.options.set_http_version(2, 2);
@@ -253,6 +253,12 @@ pub(super) async fn upstream_response_filter(
         }
     }
 
+    if upstream_response.status == http::StatusCode::SWITCHING_PROTOCOLS {
+        // Clear the HTTP request-body read timeout once the connection upgrades
+        // (e.g. WebSocket) so idle upgraded sessions are not prematurely closed.
+        session.set_read_timeout(None);
+    }
+
     ctx.circuit_response_status = Some(upstream_response.status.as_u16());
 
     Ok(())
@@ -370,6 +376,7 @@ mod admission_error_tests {
             matched_prefix: None,
             normalized_path: None,
             body_bytes_received: 0,
+            body_read_started: None,
             trace_id: None,
             request_span: tracing::Span::none(),
             route_config: None,
@@ -433,6 +440,7 @@ mod admission_error_tests {
             matched_prefix: Some("/api".into()),
             normalized_path: Some("/api/token".into()),
             body_bytes_received: 0,
+            body_read_started: None,
             trace_id: None,
             request_span: tracing::Span::none(),
             route_config: None,

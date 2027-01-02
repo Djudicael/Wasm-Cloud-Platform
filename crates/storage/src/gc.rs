@@ -301,18 +301,25 @@ impl Store {
                     .map_err(PlatformError::storage_source)?;
             }
         }
-        let mut cursors = Vec::new();
+        let mut trigger_meta_keys = Vec::new();
+        let paused_prefix = format!("control-trigger-paused:{app}|");
         for entry in meta.iter().map_err(PlatformError::storage_source)? {
             let (key, _) = entry.map_err(PlatformError::storage_source)?;
-            if let Some(value) = key.value().strip_prefix("schedule_cursor:") {
-                let (_, id, _): (String, String, String) =
-                    serde_json::from_str(value).map_err(PlatformError::storage_source)?;
-                if id == app {
-                    cursors.push(key.value().to_owned());
+            let k = key.value();
+            if let Some(value) = k
+                .strip_prefix("schedule_cursor:")
+                .or_else(|| k.strip_prefix("schedule-stats:"))
+            {
+                if let Ok((_, id, _)) = serde_json::from_str::<(String, String, String)>(value) {
+                    if id == app {
+                        trigger_meta_keys.push(k.to_owned());
+                    }
                 }
+            } else if k.starts_with(&paused_prefix) {
+                trigger_meta_keys.push(k.to_owned());
             }
         }
-        for key in cursors {
+        for key in trigger_meta_keys {
             meta.remove(key.as_str())
                 .map_err(PlatformError::storage_source)?;
         }

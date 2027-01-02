@@ -34,12 +34,19 @@ pub struct Scheduler {
 }
 
 impl Supervisor {
-    /// Terminal for this Supervisor: prevent scheduled work before draining/upgrading.
+    /// Terminal for this Supervisor: prevent scheduled and NATS trigger work
+    /// before draining/upgrading, and wait until both runners are idle.
     pub async fn stop_schedules(&self) {
         self.trigger_stop.send_replace(true);
         let mut idle = self.trigger_idle.subscribe();
         while !*idle.borrow_and_update() {
             if idle.changed().await.is_err() {
+                break;
+            }
+        }
+        let mut nats_idle = self.nats_trigger_idle.subscribe();
+        while !*nats_idle.borrow_and_update() {
+            if nats_idle.changed().await.is_err() {
                 break;
             }
         }
@@ -84,10 +91,104 @@ impl Supervisor {
             .ok_or("application config missing")?;
         self.check_resource_limits(&config)
             .map_err(|e| e.to_string())?;
-        if !config.triggers.iter().any(|t| t.schedule() == schedule) {
+        if !config
+            .triggers
+            .iter()
+            .any(|t| t.as_schedule() == Some(schedule))
+        {
             return Err("schedule removed or changed".into());
         }
         Ok(())
+    }
+
+    pub(crate) async fn nats_trigger_is_current(
+        &self,
+        app: &AppId,
+        nats: &common::triggers::NatsTrigger,
+    ) -> Result<(), String> {
+        if self
+            .store
+            .load_meta("control-node-draining")
+            .map_err(|e| e.to_string())?
+            .as_deref()
+            == Some("true")
+            || self
+                .store
+                .load_meta("control-node-cordoned")
+                .map_err(|e| e.to_string())?
+                .as_deref()
+                == Some("true")
+        {
+            return Err("node draining or cordoned".into());
+        }
+        if *self.trigger_stop.borrow()
+            || self.paused_triggers.read().await.contains(&app.0)
+            || self
+                .store
+                .is_undeployed(&app.0)
+                .map_err(|e| e.to_string())?
+        {
+            return Err("application undeployed or draining".into());
+        }
+        if self
+            .store
+            .load_meta(&format!("control-trigger-paused:{}|{}", app.0, nats.id))
+            .map_err(|e| e.to_string())?
+            .as_deref()
+            == Some("true")
+        {
+            return Err("trigger paused by operator".into());
+        }
+        let config = self
+            .store
+            .load_config(app)
+            .map_err(|e| e.to_string())?
+            .ok_or("application config missing")?;
+        self.check_resource_limits(&config)
+            .map_err(|e| e.to_string())?;
+        if !config.triggers.iter().any(|t| t.as_nats() == Some(nats)) {
+            return Err("nats trigger removed or changed".into());
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn invoke_nats_trigger(
+        &self,
+        app: &AppId,
+        nats: common::triggers::NatsTrigger,
+        message_id: String,
+        subject: String,
+        payload: Vec<u8>,
+        content_type: Option<String>,
+        addr: std::net::SocketAddr,
+    ) -> Result<u16, String> {
+        self.nats_trigger_is_current(app, &nats).await?;
+        let handle = {
+            let mut pools = self.pools.write().await;
+            let pool = pools.get_mut(&app.0).ok_or("instance pool disappeared")?;
+            let instance = pool
+                .instances
+                .iter_mut()
+                .find(|i| i.addr == addr && matches!(i.state, InstanceState::Ready { .. }))
+                .ok_or("instance no longer ready")?;
+            instance.last_request_at = std::time::Instant::now();
+            instance.request_count = instance.request_count.saturating_add(1);
+            instance
+                .trigger_handle
+                .clone()
+                .ok_or("nats trigger requires wasi:http")?
+        };
+        handle
+            .invoke_nats(
+                nats,
+                message_id,
+                subject,
+                payload.into(),
+                content_type,
+                self.node_id.clone(),
+            )
+            .await
     }
 
     async fn invoke_schedule(
@@ -261,10 +362,12 @@ impl Scheduler {
                     if config.triggers.is_empty() {
                         continue;
                     }
-                    common::triggers::validate(&config.triggers)?;
+                    common::triggers::validate_app_config(&config)?;
                     let mut schedules = Vec::new();
                     for trigger in &config.triggers {
-                        let schedule = trigger.schedule();
+                        let Some(schedule) = trigger.as_schedule() else {
+                            continue;
+                        };
                         if store
                             .load_meta(&format!("control-trigger-paused:{}|{}", app.0, schedule.id))
                             .map_err(|e| e.to_string())?

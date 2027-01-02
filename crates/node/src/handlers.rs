@@ -69,6 +69,25 @@ fn now_unix_secs() -> u64 {
         .unwrap_or(0)
 }
 
+/// Returns `true` when an `AppConfig` update modifies execution-baked fields
+/// that require evicting warm instances so subsequent requests / triggers see
+/// the new runtime configuration. Non-runtime fields (`rate_limit`,
+/// `max_instances`, `idle_timeout_secs`, `health_check_path`, `tenant_id`,
+/// `db_max_connections`) do not require killing warm instances.
+fn runtime_config_changed(old: &common::types::AppConfig, new: &common::types::AppConfig) -> bool {
+    old.fuel_quota != new.fuel_quota
+        || old.request_timeout_ms != new.request_timeout_ms
+        || old.memory_limit != new.memory_limit
+        || old.wasm_bind_port != new.wasm_bind_port
+        || old.env_vars != new.env_vars
+        || old.secret_keys != new.secret_keys
+        || old.extended_limits != new.extended_limits
+        || old.policy != new.policy
+        || old.triggers != new.triggers
+        || old.namespace != new.namespace
+        || old.local_dependencies != new.local_dependencies
+}
+
 fn merge_cluster_node_record(
     existing: Option<ClusterNodeRecord>,
     node_id: &str,
@@ -222,7 +241,9 @@ impl EventDispatcher {
                 key,
                 target_node_id,
             } => self.handle_secret_delete(app_id, key, target_node_id).await,
-            Event::ConfigUpdate { app_id, config } => self.handle_config_update(app_id, config),
+            Event::ConfigUpdate { app_id, config } => {
+                self.handle_config_update(app_id, config).await
+            }
             Event::NodeLoad {
                 node_id,
                 cpu_percent: _,
@@ -526,6 +547,7 @@ impl EventDispatcher {
         // do not accumulate in RAM across in-place redeploys.
         self.supervisor.refresh_deployed_app(&app_id).await?;
         self.apply_rate_limit(&app_id, &config);
+        self.sync_app_timeout(&app_id, &config).await;
         info!(
             app = %app_id.0,
             "deploy complete, waiting for first request"
@@ -554,6 +576,7 @@ impl EventDispatcher {
         }
 
         self.rate_limiter.remove_app_config(&app_id.0);
+        self.upstream.set_app_timeout(&app_id, None).await;
 
         // Note: We don't immediately delete artifacts/configs anymore
         // The GC loop will purge them after the grace period
@@ -869,7 +892,7 @@ impl EventDispatcher {
         Ok(())
     }
 
-    fn handle_config_update(
+    async fn handle_config_update(
         &self,
         app_id: AppId,
         config: common::types::AppConfig,
@@ -890,10 +913,27 @@ impl EventDispatcher {
                 .map_err(PlatformError::config_validation)?;
             }
         }
+        let previous = self.store.load_config(&app_id)?;
         self.store.save_config(&config)?;
+        if previous
+            .as_ref()
+            .is_some_and(|old| runtime_config_changed(old, &config))
+        {
+            self.supervisor.refresh_deployed_app(&app_id).await?;
+        }
         self.apply_rate_limit(&app_id, &config);
+        self.sync_app_timeout(&app_id, &config).await;
         info!(app = %app_id.0, "config updated");
         Ok(())
+    }
+
+    async fn sync_app_timeout(&self, app_id: &AppId, config: &common::types::AppConfig) {
+        self.upstream
+            .set_app_timeout(
+                app_id,
+                proxy::upstream::app_timeout_from_ms(config.request_timeout_ms),
+            )
+            .await;
     }
 
     pub(crate) fn validate_local_placement(

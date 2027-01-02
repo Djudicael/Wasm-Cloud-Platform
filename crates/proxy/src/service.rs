@@ -46,6 +46,9 @@ pub struct RequestCtx {
     pub normalized_path: Option<String>,
     /// Cumulative request body bytes observed across streaming chunks.
     pub body_bytes_received: usize,
+    /// Timestamp when upstream forwarding began reading the client body
+    /// (excludes auth, JWKS, and cold-start latency).
+    pub body_read_started: Option<std::time::Instant>,
     /// Trace ID extracted from the incoming `traceparent` header, or generated.
     pub trace_id: Option<String>,
     /// Server span covering the complete Pingora request lifecycle.
@@ -141,6 +144,7 @@ impl ProxyHttp for WasmProxy {
             matched_prefix: None,
             normalized_path: None,
             body_bytes_received: 0,
+            body_read_started: None,
             trace_id: None,
             request_span: tracing::Span::none(),
             route_config: None,
@@ -162,14 +166,36 @@ impl ProxyHttp for WasmProxy {
         request_filter::request_filter(self, session, ctx).await
     }
 
-    /// Enforce maximum request body size on chunked / HTTP/2 streaming bodies.
+    /// Enforce maximum request body size and total upload read duration on
+    /// chunked / HTTP/2 streaming bodies (defense against slow-POST trickle).
     async fn request_body_filter(
         &self,
-        _session: &mut Session,
+        session: &mut Session,
         body: &mut Option<Bytes>,
-        _end_of_stream: bool,
+        end_of_stream: bool,
         ctx: &mut Self::CTX,
     ) -> PingoraResult<()> {
+        // Upgraded connections (e.g. HTTP 101 WebSocket) stream frames for the
+        // lifetime of the session and are not bounded by request upload timeouts.
+        if session.was_upgraded() {
+            return Ok(());
+        }
+        let bodyless_eof = body.is_none() && end_of_stream && ctx.body_bytes_received == 0;
+        if !bodyless_eof {
+            let started = *ctx
+                .body_read_started
+                .get_or_insert_with(std::time::Instant::now);
+            if started.elapsed() > self.timeouts.request_body_read_timeout {
+                tracing::warn!(
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    timeout_ms = self.timeouts.request_body_read_timeout.as_millis() as u64,
+                    "request body upload exceeded request_body_read_timeout, rejecting with 408"
+                );
+                return Err(pingora_core::Error::new(
+                    pingora_core::ErrorType::HTTPStatus(408),
+                ));
+            }
+        }
         if let Some(chunk) = body.as_ref() {
             ctx.body_bytes_received = ctx.body_bytes_received.saturating_add(chunk.len());
             if ctx.body_bytes_received > self.max_body_size_bytes {
@@ -203,6 +229,9 @@ impl ProxyHttp for WasmProxy {
         upstream_request: &mut pingora::http::RequestHeader,
         ctx: &mut Self::CTX,
     ) -> PingoraResult<()> {
+        // Mark the start of request-body streaming AFTER auth/JWKS/cold-start/connect
+        // so cold-start latency is never charged against `request_body_read_timeout`.
+        ctx.body_read_started = Some(std::time::Instant::now());
         let ssl_digest = session
             .digest()
             .and_then(|digest| digest.ssl_digest.as_ref());

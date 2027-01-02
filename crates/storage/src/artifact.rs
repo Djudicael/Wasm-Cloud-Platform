@@ -51,7 +51,7 @@ impl Store {
                 "deployment identity differs from config identity".into(),
             ));
         }
-        common::triggers::validate(&config.triggers).map_err(PlatformError::ConfigValidation)?;
+        common::triggers::validate_app_config(config).map_err(PlatformError::ConfigValidation)?;
         let json = serde_json::to_string(config).map_err(PlatformError::storage_source)?;
         let tx = self
             .db

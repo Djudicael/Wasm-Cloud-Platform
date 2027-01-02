@@ -189,7 +189,7 @@ Existing retained v1 receipts keep their original schema and key derivation.
 | `route` | `host`, `pathPrefix`, `stripPrefix` | `configure` |
 | `gateway` | typed `config` | `configure` |
 | `gateway_reset` | none | `configure` |
-| `trigger` | declared trigger `id`, boolean `paused` | `configure` |
+| `trigger` | declared `schedule` or `nats` trigger `id`, boolean `paused` | `configure` |
 
 Configuration overrides are restricted to `fuel_quota` (1..10 billion),
 `memory_pages` (1..8192), `max_instances` (1..100) and
@@ -211,7 +211,10 @@ full typed configuration and the canonical absent fence from `/details`.
 The legacy `GET /apps/{app}` still returns 404 for an absent application;
 `/details` returns `present:false` and the absent fence. Neither treats an
 undeployed application with still-tracked guests as cleanly absent.
-Configuration ID/namespace must match the target. Existing secret bindings and
+Configuration ID/namespace must match the target. Scoped deploys enforce
+non-widening policy checks (including forbidding new filesystem preopens,
+`allow_public_https` escalation, or new `policy.network.allowed_trigger_subjects`
+entries — including on initial scoped deploys). Existing secret bindings and
 local dependencies can be preserved. New secret bindings must be explicitly
 listed in the grant's `secretKeys`; new dependencies must be same-namespace,
 valid for local placement and independently present in its exact

@@ -844,6 +844,16 @@ async fn proxy_handler(
         );
         StatusCode::BAD_REQUEST
     })?;
+    if common::triggers::reserved_network_path(raw_path)
+        || common::triggers::reserved_network_path(&path)
+    {
+        tracing::warn!(
+            raw_path,
+            path,
+            "[INTERNAL-GW] rejecting mesh access to reserved trigger path"
+        );
+        return Err(StatusCode::FORBIDDEN);
+    }
     let req_method_str = method.as_str();
 
     if let Some(content_length) = parts

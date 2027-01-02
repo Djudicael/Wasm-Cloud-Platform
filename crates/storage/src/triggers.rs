@@ -73,6 +73,75 @@ impl Store {
         }
         tx.commit().map_err(PlatformError::storage_source)
     }
+
+    /// Persist a batch of coalesced trigger outcome increments in a single
+    /// redb write transaction to avoid per-message write amplification.
+    pub fn record_trigger_outcomes_batch(
+        &self,
+        node: &str,
+        updates: &[(&AppId, &str, &str, u64, u64)],
+    ) -> Result<(), PlatformError> {
+        if updates.is_empty() {
+            return Ok(());
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(PlatformError::storage_source)?
+            .as_millis() as u64;
+        let tx = self
+            .db
+            .begin_write()
+            .map_err(PlatformError::storage_source)?;
+        {
+            let mut table = tx
+                .open_table(SCHEMA_META)
+                .map_err(PlatformError::storage_source)?;
+            for (app, id, outcome, count, event_ts_ms) in updates {
+                let key = stats_key(node, app, id);
+                let mut value: serde_json::Value = table
+                    .get(key.as_str())
+                    .map_err(PlatformError::storage_source)?
+                    .map(|v| serde_json::from_str(v.value()))
+                    .transpose()
+                    .map_err(PlatformError::storage_source)?
+                    .unwrap_or_else(|| {
+                        serde_json::json!({
+                            "node": node,
+                            "app": app.0,
+                            "trigger": id,
+                            "counts": {},
+                            "lastFireAtMs": null,
+                            "lastCompletedAtMs": null
+                        })
+                    });
+                let n = value["counts"][*outcome]
+                    .as_u64()
+                    .unwrap_or(0)
+                    .checked_add(*count)
+                    .ok_or_else(|| PlatformError::storage("trigger counter exhausted"))?;
+                value["counts"][*outcome] = serde_json::json!(n);
+                let prev_event = value["lastEventAtMs"].as_u64().unwrap_or(0);
+                value["lastEventAtMs"] = serde_json::json!(prev_event.max(*event_ts_ms).max(now));
+                value["lastOutcome"] = serde_json::json!(outcome);
+                if *outcome == "invoked" {
+                    let prev_fire = value["lastFireAtMs"].as_u64().unwrap_or(0);
+                    value["lastFireAtMs"] = serde_json::json!(prev_fire.max(*event_ts_ms));
+                }
+                if matches!(
+                    *outcome,
+                    "success" | "failure" | "rejected_4xx" | "timeout" | "cancelled"
+                ) {
+                    let prev_completed = value["lastCompletedAtMs"].as_u64().unwrap_or(0);
+                    value["lastCompletedAtMs"] =
+                        serde_json::json!(prev_completed.max(*event_ts_ms));
+                }
+                table
+                    .insert(key.as_str(), value.to_string().as_str())
+                    .map_err(PlatformError::storage_source)?;
+            }
+        }
+        tx.commit().map_err(PlatformError::storage_source)
+    }
     /// Commit before dispatch: a crash can lose a tick but cannot replay a bucket.
     pub fn advance_trigger_cursor(
         &self,

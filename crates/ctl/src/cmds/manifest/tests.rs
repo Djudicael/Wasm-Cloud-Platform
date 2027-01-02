@@ -541,3 +541,53 @@ allowed_cidrs = ["203.0.113.0/24"]
         .unwrap();
     assert!(!default_resolved.network.allow_public_https);
 }
+
+#[test]
+fn nats_triggers_round_trip_through_manifest_and_enforce_subject_and_route_rules() {
+    let manifest_toml = r#"
+[app]
+name = "app-api"
+version = "v1"
+namespace = "product"
+
+[[triggers]]
+id = "background-runs"
+kind = "nats"
+subject = "app.product.app-api.run-ready"
+route = "/_platform/triggers/background-runs"
+method = "POST"
+max_concurrency = 4
+timeout = "120s"
+max_payload_bytes = 65536
+"#;
+    let manifest: DeployManifest = toml::from_str(manifest_toml).unwrap();
+    let cfg = manifest.to_app_config();
+    common::triggers::validate_app_config(&cfg).unwrap();
+    let nats = cfg.triggers[0].as_nats().expect("nats trigger");
+    let qg = nats.effective_queue_group(&cfg.id);
+    assert!(qg.starts_with("wcp_app_"), "scoped queue group: {qg}");
+    assert!(qg.ends_with("_background-runs"), "{qg}");
+    assert!(qg.len() <= 128);
+    let exported = super::conversion::manifest_from_config(&cfg, None, &[]);
+    let encoded = toml::to_string(&exported).unwrap();
+    let decoded: DeployManifest = toml::from_str(&encoded).unwrap();
+    assert_eq!(decoded.to_app_config().triggers, cfg.triggers);
+
+    // Wildcard subject is rejected.
+    let bad_wildcard = manifest_toml.replace("app.product.app-api.run-ready", "app.product.>");
+    let bad_manifest: DeployManifest = toml::from_str(&bad_wildcard).unwrap();
+    assert!(common::triggers::validate_app_config(&bad_manifest.to_app_config()).is_err());
+
+    // Route outside /_platform/triggers/ is rejected.
+    let bad_route = manifest_toml.replace("/_platform/triggers/background-runs", "/internal/runs");
+    let bad_route_manifest: DeployManifest = toml::from_str(&bad_route).unwrap();
+    assert!(common::triggers::validate_app_config(&bad_route_manifest.to_app_config()).is_err());
+
+    // Cross-namespace subject without allowed_trigger_subjects is rejected.
+    let cross_ns = manifest_toml.replace(
+        "app.product.app-api.run-ready",
+        "app.other.secret.run-ready",
+    );
+    let cross_ns_manifest: DeployManifest = toml::from_str(&cross_ns).unwrap();
+    assert!(common::triggers::validate_app_config(&cross_ns_manifest.to_app_config()).is_err());
+}

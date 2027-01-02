@@ -87,6 +87,7 @@ pub enum AuditEventType {
     TokenRotated,
     InternalGatewayRequest,
     ScheduleEvent,
+    NatsTriggerEvent,
     CrossNamespaceDenied,
     NamespaceSecurityIncident,
 }

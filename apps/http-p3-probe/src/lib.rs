@@ -4,7 +4,7 @@ mod guest {
     use bytes::Bytes;
     use http_body_util::{BodyExt, Full};
     use std::sync::atomic::{AtomicU64, Ordering};
-    use std::sync::OnceLock;
+    use std::sync::{Mutex, OnceLock};
     use wasip3::http::types::{ErrorCode, Request, Response};
     use wasip3::http_compat::{
         http_from_wasi_request, http_from_wasi_response, http_into_wasi_request,
@@ -13,6 +13,7 @@ mod guest {
     static ONCE_INIT: OnceLock<u64> = OnceLock::new();
     static INIT_CALLS: AtomicU64 = AtomicU64::new(0);
     static REQ_COUNT: AtomicU64 = AtomicU64::new(0);
+    static LAST_NATS_TRIGGER: OnceLock<Mutex<String>> = OnceLock::new();
     wasip3::http::service::export!(Probe);
     struct Probe;
     impl wasip3::exports::http::handler::Guest for Probe {
@@ -130,6 +131,59 @@ mod guest {
                 "/probe/trap" | "/_platform/triggers/trap" => {
                     unreachable!("intentional probe trap");
                 }
+                "/_platform/triggers/nats-echo" => {
+                    let name = request
+                        .headers()
+                        .get("x-trigger-name")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("none")
+                        .to_string();
+                    let id = request
+                        .headers()
+                        .get("x-trigger-id")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("none")
+                        .to_string();
+                    let node = request
+                        .headers()
+                        .get("x-trigger-node")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("none")
+                        .to_string();
+                    let subject = request
+                        .headers()
+                        .get("x-trigger-subject")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("none")
+                        .to_string();
+                    let body_bytes = request.into_body().collect().await?.to_bytes();
+                    let payload = String::from_utf8_lossy(&body_bytes).into_owned();
+                    let record = format!("{name}|{id}|{node}|{subject}|{payload}");
+                    *LAST_NATS_TRIGGER
+                        .get_or_init(|| Mutex::new(String::new()))
+                        .lock()
+                        .unwrap() = record.clone();
+                    if payload == "fail-500" {
+                        let response = http::Response::builder()
+                            .status(500)
+                            .body(Full::new(Bytes::from(record)))
+                            .unwrap();
+                        return http_into_wasi_response(response);
+                    }
+                    if payload == "bad-400" {
+                        let response = http::Response::builder()
+                            .status(400)
+                            .body(Full::new(Bytes::from(record)))
+                            .unwrap();
+                        return http_into_wasi_response(response);
+                    }
+                    record
+                }
+                "/probe/last-nats-trigger" => LAST_NATS_TRIGGER
+                    .get_or_init(|| Mutex::new("none".to_string()))
+                    .lock()
+                    .unwrap()
+                    .clone(),
                 "/probe/cpu" => {
                     let mut acc: u64 = 0x9e37_79b9_7f4a_7c15;
                     for i in 0..1_000_000u64 {

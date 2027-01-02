@@ -1026,3 +1026,52 @@ fn proxy_mtls_config_validation_enforces_ca_ports_and_headers() {
     dedicated.proxy.cert_header_name = "bad header name".into();
     assert!(validate_config(&dedicated).is_err());
 }
+
+#[test]
+fn proxy_timeout_validation_and_overrides() {
+    let mut cfg = NodeConfig::default();
+    assert_eq!(cfg.proxy.request_body_read_timeout_secs, 30);
+    assert_eq!(cfg.proxy.upstream_read_timeout_secs, 60);
+    assert_eq!(cfg.proxy.max_upstream_read_timeout_secs, 320);
+    assert!(validate_config(&cfg).is_ok());
+
+    // Zero values are rejected.
+    cfg.proxy.request_body_read_timeout_secs = 0;
+    assert!(validate_config(&cfg).is_err());
+    cfg.proxy.request_body_read_timeout_secs = 30;
+
+    cfg.proxy.upstream_read_timeout_secs = 0;
+    assert!(validate_config(&cfg).is_err());
+    cfg.proxy.upstream_read_timeout_secs = 60;
+
+    cfg.proxy.max_upstream_read_timeout_secs = 0;
+    assert!(validate_config(&cfg).is_err());
+
+    // upstream_read_timeout_secs > max_upstream_read_timeout_secs is rejected.
+    cfg.proxy.upstream_read_timeout_secs = 120;
+    cfg.proxy.max_upstream_read_timeout_secs = 60;
+    assert!(validate_config(&cfg).is_err());
+
+    // Upper bound (> 3600s) is rejected to prevent timer overflow.
+    cfg.proxy.upstream_read_timeout_secs = 60;
+    cfg.proxy.max_upstream_read_timeout_secs = 3601;
+    assert!(validate_config(&cfg).is_err());
+
+    cfg.proxy.max_upstream_read_timeout_secs = 3600;
+    assert!(validate_config(&cfg).is_ok());
+
+    // CLI overrides propagate cleanly.
+    let overridden = apply_cli_overrides(
+        NodeConfig::default(),
+        &CliOverrides {
+            proxy_request_body_read_timeout_secs: Some(15),
+            proxy_upstream_read_timeout_secs: Some(90),
+            proxy_max_upstream_read_timeout_secs: Some(305),
+            ..Default::default()
+        },
+    );
+    assert_eq!(overridden.proxy.request_body_read_timeout_secs, 15);
+    assert_eq!(overridden.proxy.upstream_read_timeout_secs, 90);
+    assert_eq!(overridden.proxy.max_upstream_read_timeout_secs, 305);
+    assert!(validate_config(&overridden).is_ok());
+}

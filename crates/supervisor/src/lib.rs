@@ -8,6 +8,7 @@ pub mod db_proxy;
 pub mod deployment;
 mod health_provider;
 mod health_runtime;
+pub mod nats_triggers;
 pub mod triggers;
 
 mod control;
@@ -150,6 +151,7 @@ pub struct Supervisor {
     node_control_gate: tokio::sync::RwLock<()>,
     trigger_stop: tokio::sync::watch::Sender<bool>,
     trigger_idle: tokio::sync::watch::Sender<bool>,
+    nats_trigger_idle: tokio::sync::watch::Sender<bool>,
 
     /// Channel to publish events to NATS
     event_tx: mpsc::Sender<Event>,
@@ -241,6 +243,7 @@ impl Supervisor {
             node_control_gate: tokio::sync::RwLock::new(()),
             trigger_stop: tokio::sync::watch::channel(false).0,
             trigger_idle: tokio::sync::watch::channel(true).0,
+            nats_trigger_idle: tokio::sync::watch::channel(true).0,
             event_tx,
             log_tx: None,
             policy_metrics: std::sync::RwLock::new(None),

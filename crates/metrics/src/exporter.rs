@@ -20,6 +20,7 @@ pub struct Metrics {
     pub platform_info: IntGaugeVec,
     pub policy: PolicyMetrics,
     pub schedule_events_total: IntCounterVec,
+    pub nats_trigger_events_total: IntCounterVec,
     pub prepared_modules_loaded: IntGauge,
     pub p3_warm_slots_retained: IntGauge,
     pub p3_warm_slots_memory_bytes: IntGauge,
@@ -121,6 +122,18 @@ impl Metrics {
             .register(Box::new(schedule_events_total.clone()))
             .unwrap();
 
+        let nats_trigger_events_total = IntCounterVec::new(
+            Opts::new(
+                "wasm_nats_trigger_events_total",
+                "Event-driven NATS trigger delivery outcomes and drops",
+            ),
+            &["outcome"],
+        )
+        .unwrap();
+        registry
+            .register(Box::new(nats_trigger_events_total.clone()))
+            .unwrap();
+
         let prepared_modules_loaded = IntGauge::new(
             "wasm_prepared_modules_loaded",
             "Number of AOT-compiled PreparedModule instances currently resident",
@@ -177,6 +190,7 @@ impl Metrics {
 
         Metrics {
             schedule_events_total,
+            nats_trigger_events_total,
             registry: Arc::new(registry),
             scrape_lock: Arc::default(),
             requests_total,

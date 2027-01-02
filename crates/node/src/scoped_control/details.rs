@@ -11,9 +11,9 @@ pub(super) fn paused_triggers(
 ) -> Result<Value, StatusCode> {
     let mut out = serde_json::Map::new();
     for trigger in &config.triggers {
-        let id = &trigger.schedule().id;
+        let id = trigger.id();
         out.insert(
-            id.clone(),
+            id.to_string(),
             json!(
                 store
                     .load_meta(&pause_key(app, id))
@@ -71,28 +71,34 @@ async fn detail(state: &Control, app: &str) -> Result<Value, StatusCode> {
     let paused = paused_triggers(store, app, &c)?;
     let mut triggers = Vec::new();
     for t in &c.triggers {
-        let schedule = t.schedule();
-        let cursor = store
-            .load_meta(&storage::triggers::cursor_key(
-                &state.dispatcher.node_id,
-                &id,
-                &schedule.id,
-            ))
-            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
-            .map(|s| serde_json::from_str::<Value>(&s))
-            .transpose()
-            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        let trigger_id = t.id();
+        let cursor = if t.as_schedule().is_some() {
+            store
+                .load_meta(&storage::triggers::cursor_key(
+                    &state.dispatcher.node_id,
+                    &id,
+                    trigger_id,
+                ))
+                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+                .map(|s| serde_json::from_str::<Value>(&s))
+                .transpose()
+                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+        } else {
+            None
+        };
         let stats = store
             .load_meta(&storage::triggers::stats_key(
                 &state.dispatcher.node_id,
                 &id,
-                &schedule.id,
+                trigger_id,
             ))
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
             .map(|s| serde_json::from_str::<Value>(&s))
             .transpose()
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-        triggers.push(json!({"declaration":t,"paused":paused[&schedule.id],"cursor":cursor,"statistics":stats}));
+        triggers.push(
+            json!({"declaration":t,"paused":paused[trigger_id],"cursor":cursor,"statistics":stats}),
+        );
     }
     let runtime = state.dispatcher.supervisor.execution_snapshot(&id).await;
     let routes = store

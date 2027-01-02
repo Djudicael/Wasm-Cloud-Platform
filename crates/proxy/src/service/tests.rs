@@ -311,6 +311,7 @@ fn edge_forwards_verified_identity_without_a_route_transform() {
             matched_prefix: None,
             normalized_path: None,
             body_bytes_received: 0,
+            body_read_started: None,
             trace_id: None,
             request_span: tracing::Span::none(),
             route_config: Some(crate::gateway::config::GatewayRouteConfig::default()),

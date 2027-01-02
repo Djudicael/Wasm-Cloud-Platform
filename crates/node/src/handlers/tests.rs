@@ -72,6 +72,7 @@ async fn config_update_rejects_an_application_pool_above_the_node_budget() {
 
     let error = dispatcher
         .handle_config_update(app_id.clone(), config)
+        .await
         .expect_err("oversized application pool must be rejected before persistence");
     assert!(error.to_string().contains("exceeds node budget"));
     assert!(store.load_config(&app_id).unwrap().is_none());
@@ -1236,4 +1237,57 @@ async fn test_route_webhook_uses_peer_ips_from_node_load_updates() {
     assert_eq!(payload.hostname, "hello.example.com");
     assert_eq!(payload.app_id, "hello:v1");
     assert_eq!(payload.node_ips, vec!["10.0.0.42".to_string()]);
+}
+
+#[tokio::test]
+async fn config_update_and_state_snapshot_hydrate_upstream_app_timeout() {
+    let temp = NamedTempFile::new().unwrap();
+    let store = Store::open(temp.path()).unwrap();
+    let mut dispatcher = build_test_dispatcher(store.clone(), None, None).await;
+
+    // 1. StateSnapshot hydrates upstream app_timeouts immediately on bootstrap.
+    let session_id = "boot-session-timeout".to_string();
+    let nonce = "boot-nonce-timeout".to_string();
+    dispatcher.bootstrap_session = Some(Arc::new(tokio::sync::Mutex::new(BootstrapSessionState {
+        session_id: session_id.clone(),
+        nonce: nonce.clone(),
+        keypair: secrets::BootstrapKeyPair::generate(),
+        applied: false,
+    })));
+    let app_id = AppId("product/llm-svc:v1".to_string());
+    let mut boot_cfg = AppConfig::default_for(app_id.clone());
+    boot_cfg.request_timeout_ms = Some(180_000);
+    dispatcher
+        .handle(Event::StateSnapshot {
+            for_node_id: dispatcher.node_id.clone(),
+            bootstrap_session_id: session_id,
+            bootstrap_nonce: nonce,
+            configs: vec![boot_cfg.clone()],
+            routes: vec![],
+            encrypted_secrets: vec![],
+            gateway_configs: vec![],
+            api_keys: vec![],
+            artifact_fetches: vec![],
+            artifact_hashes: vec![],
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        dispatcher.upstream.app_timeout(&app_id).await,
+        Some(std::time::Duration::from_secs(180)),
+        "StateSnapshot must hydrate upstream app_timeout for remote steering"
+    );
+
+    // 2. ConfigUpdate updates upstream app_timeout and persists the new config.
+    let mut updated_cfg = boot_cfg;
+    updated_cfg.request_timeout_ms = Some(90_000);
+    dispatcher
+        .handle_config_update(app_id.clone(), updated_cfg)
+        .await
+        .unwrap();
+    assert_eq!(
+        dispatcher.upstream.app_timeout(&app_id).await,
+        Some(std::time::Duration::from_secs(90)),
+        "ConfigUpdate must immediately update upstream app_timeout"
+    );
 }

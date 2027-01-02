@@ -300,11 +300,25 @@ impl NetworkAdmissionConfig {
             .protected_namespaces
             .iter()
             .any(|ns| ns == config.id.namespace())
-            && policy.network.profile.is_none()
         {
-            return Err(
-                "protected namespace requires an explicit restrictive network profile".into(),
-            );
+            if policy.network.profile.is_none() {
+                return Err(
+                    "protected namespace requires an explicit restrictive network profile".into(),
+                );
+            }
+            for subject in &policy.network.allowed_trigger_subjects {
+                if let Some(rest) = subject.strip_prefix("app.") {
+                    if let Some((target_ns, _)) = rest.split_once('.') {
+                        if target_ns != config.id.namespace() {
+                            return Err(format!(
+                                "protected namespace '{}' cannot subscribe to cross-namespace application trigger subject '{}'",
+                                config.id.namespace(),
+                                subject
+                            ));
+                        }
+                    }
+                }
+            }
         }
         if !policy.filesystem.allowed_paths.is_empty() && !self.allowed_preopen_roots.is_empty() {
             for path in &policy.filesystem.allowed_paths {

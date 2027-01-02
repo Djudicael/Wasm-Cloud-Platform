@@ -62,6 +62,9 @@ pub fn validate_placement_contract(config: &AppConfig) -> Result<(), PlatformErr
     if let Err(message) = common::types::request_timeout_duration(config.request_timeout_ms) {
         invalid_fields.push(message.to_string());
     }
+    if let Err(message) = common::triggers::validate_app_config(config) {
+        invalid_fields.push(message);
+    }
     let mut dependencies = std::collections::HashSet::new();
     for dependency in &config.local_dependencies {
         if dependency == &config.id {
